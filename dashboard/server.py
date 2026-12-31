@@ -266,6 +266,62 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
             "total_predictions": cal.total_predictions,
         }
 
+    # Metacognition — five-dimensional probe (iter-034)
+    metacognition = None
+    if agent.cognition is not None and hasattr(agent.cognition, "metacognitive_profile"):
+        try:
+            metacognition = agent.cognition.metacognitive_profile()
+        except Exception:
+            metacognition = None
+
+    # Delegation gate — metacognition-aware decisions (iter-035)
+    delegation = None
+    gate = None
+    praxis = getattr(agent, "praxis", None)
+    if praxis is not None:
+        orchestrator = getattr(praxis, "orchestrator", None)
+        gate = getattr(orchestrator, "_delegation_gate", None) if orchestrator is not None else None
+        if gate is None:
+            gate = getattr(praxis, "_delegation_gate", None)
+    if gate is not None and hasattr(gate, "stats"):
+        try:
+            gate_stats = dict(gate.stats)
+            recent_records = []
+            for rec in list(getattr(gate, "records", ()))[-12:]:
+                recent_records.append({
+                    "action_id": str(rec.action_id),
+                    "description": rec.action_description[:80],
+                    "risk": rec.action_risk,
+                    "mode": rec.mode.name,
+                    "decision": rec.decision.name,
+                    "ece": round(rec.ece, 4),
+                    "bias": round(rec.bias, 4),
+                    "reason": rec.reason,
+                    "weak_dimensions": list(rec.weak_dimensions),
+                    "escalated": bool(rec.escalated),
+                })
+            delegation = {
+                "mode": gate_stats.get("mode", "UNKNOWN"),
+                "calibration_mode": gate_stats.get("calibration_mode", "UNKNOWN"),
+                "attached": bool(gate_stats.get("metacognitive_attached", False)),
+                "total_checks": gate_stats.get("total_checks", 0),
+                "total_delegated": gate_stats.get("total_delegated", 0),
+                "total_executed": gate_stats.get("total_executed", 0),
+                "total_skipped": gate_stats.get("total_skipped", 0),
+                "delegation_rate": round(gate_stats.get("delegation_rate", 0.0), 4),
+                "ece": gate_stats.get("ece", 0.0),
+                "ece_threshold": gate_stats.get("ece_threshold", 0.0),
+                "weak_dimensions": list(gate_stats.get("weak_metacognitive_dimensions", [])),
+                "escalations": gate_stats.get("metacognitive_escalations", 0),
+                "metacognitive_threshold": gate_stats.get("metacognitive_threshold", 0.0),
+                "metacognitive_risk_threshold": gate_stats.get("metacognitive_risk_threshold", 0),
+                "delegation_accuracy": gate_stats.get("delegation_accuracy", 0.0),
+                "threshold_adaptations": gate_stats.get("threshold_adaptations", 0),
+                "recent_records": recent_records,
+            }
+        except Exception:
+            delegation = None
+
     # Task type homeostasis
     tth = agent.task_type_homeostasis
     profiles = {}
@@ -444,6 +500,8 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "attention": attention,
         "mneme": mneme_stats,
         "calibration": calibration,
+        "metacognition": metacognition,
+        "delegation": delegation,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
         "event_log": event_log_data,
@@ -494,6 +552,38 @@ class LiveAgent:
         # Seed initial attention and memory state
         self._seed_attention()
         self._seed_mneme()
+        # Wire a delegation gate so the delegation panel has a real gate to show.
+        # The probe's embedded calibrator is used as the gate's ECE channel so
+        # both panels report from the same confidence stream.
+        probe = getattr(self.agent.cognition, "metacognition", None)
+        probe_calibrator = getattr(probe, "calibrator", None)
+        if probe_calibrator is not None and self.agent.praxis is not None:
+            self.agent.praxis.set_delegation_gate(calibrator=probe_calibrator)
+        self._seed_metacognition()
+
+    def _seed_metacognition(self):
+        """Seed the five-dimensional probe so the metacognition panel is live."""
+        probe = getattr(self.agent.cognition, "metacognition", None)
+        if probe is None:
+            return
+        rng = random.Random(1337)
+        task_types = ["reasoning", "retrieval", "planning"]
+        for i in range(36):
+            confidence = rng.uniform(0.35, 0.95)
+            correct = rng.random() < (confidence - 0.12)
+            probe.record_trial(
+                confidence=confidence,
+                correct=correct,
+                task_type=task_types[i % len(task_types)],
+                chain_flag=rng.random() < 0.6,
+            )
+        for _ in range(12):
+            known = rng.random() < 0.5
+            probe.record_boundary_probe(
+                self_reported_known=known,
+                correct=known if rng.random() < 0.8 else not known,
+            )
+        self.agent._sync_metacognitive_profile()
 
     def _seed_attention(self):
         if self.agent.cognition and self.agent.cognition.attention:
@@ -552,6 +642,8 @@ class LiveAgent:
 
             self.agent._tick_count += 1
             self.tick_count += 1
+            if self.tick_count % 10 == 0:
+                self.agent._sync_metacognitive_profile()
 
             if self.tick_count % 15 == 0:
                 tasks = [

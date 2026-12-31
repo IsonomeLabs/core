@@ -5,14 +5,16 @@ Real-time visualization dashboard for the isonome agent framework.
 ## Quick Start
 
 ```bash
-# Run with simulated agent activity (demo mode)
-python -m dashboard.server --demo --port 8420
-
-# Run with a live agent (no demo)
-python -m dashboard.server --port 8420
+# Start the dashboard with a live ticking demo agent
+python -m dashboard.server --port 8420 --tick-interval 1.0
 ```
 
 Then open http://localhost:8420 in your browser.
+
+The server always wraps a real `IsonomeAgent` and drives it with synthetic
+feedback (`--tick-interval` controls the tick rate; there is no separate
+demo flag). To render a state you supply yourself, call
+`dashboard.server.extract_agent_state(agent)` directly.
 
 ## Dashboard Panels
 
@@ -44,6 +46,21 @@ plus consolidation, pruning, rehearsal, and retrieval counters.
 ### 🎯 Calibration
 Confidence calibration metrics: ECE, Bias, MCE, and total predictions.
 Task type homeostasis profile count.
+
+### 🧭 Metacognition (5D)
+Five-dimensional metacognitive probe (iteration-034) on a 0–100 scale:
+Calibration, Epistemic Vigilance, Knowledge Boundary, Calibration Range, and
+Chain Validation. Shows the aggregate index, within-profile dissociation,
+trial/probe counts, ECE, meta-AUC, difficulty rank correlation, weakest and
+strongest dimensions, and chips for every dimension below 50.
+
+### 🚦 Delegation Gate
+Live `DelegationGate` (iteration-035): current mode badge (including
+`METACOGNITIVELY_BLIND`) next to the ECE-only calibration mode, checks /
+delegated / executed / skipped counters, delegation rate, metacognitive
+escalations, delegation accuracy, threshold adaptations, attached-profile
+state, weak dimensions, thresholds, and the most recent delegation records
+with decision, risk, mode, and any escalated weak dimensions.
 
 ## API Endpoints
 

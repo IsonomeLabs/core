@@ -300,6 +300,114 @@
   .cal-ece-moderate { color: var(--accent-amber); }
   .cal-ece-bad { color: var(--accent-red); }
 
+  /* ── Metacognition (5D probe, iter-034) ─────────────── */
+  .meta-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px;
+    background: var(--surface2);
+  }
+  .meta-index-value {
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+  .meta-dim-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+  }
+  .meta-dim-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+  }
+  .meta-dim-label {
+    width: 140px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .meta-dim-track {
+    flex: 1;
+    height: 9px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+  }
+  .meta-dim-fill { height: 100%; background: var(--accent-cyan); }
+  .meta-dim-fill.meta-fill-good { background: var(--accent-green); }
+  .meta-dim-fill.meta-fill-warn { background: var(--accent-amber); }
+  .meta-dim-fill.meta-fill-bad { background: var(--accent-red); }
+  .meta-dim-value { width: 44px; text-align: right; color: var(--text-bright); }
+  .meta-footnote {
+    padding: 0 8px 8px;
+    font-size: 10px;
+    color: var(--text-dim);
+  }
+  .meta-unmeasured { color: var(--text-dim); }
+  .meta-good { color: var(--accent-green); }
+  .meta-warn { color: var(--accent-amber); }
+  .meta-bad { color: var(--accent-red); }
+  .meta-chip {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    margin: 0 4px 4px 0;
+    font-size: 9px;
+    letter-spacing: 0.05em;
+  }
+  .meta-chip-weak { border-color: var(--accent-red); color: var(--accent-red); }
+
+  /* ── Delegation gate (iter-035) ──────────────────────── */
+  .deleg-badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border: 1px solid var(--border-bright);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+  }
+  .deleg-mode-good { border-color: var(--accent-green); color: var(--accent-green); }
+  .deleg-mode-moderate { border-color: var(--accent-cyan); color: var(--accent-cyan); }
+  .deleg-mode-warn { border-color: var(--accent-amber); color: var(--accent-amber); }
+  .deleg-mode-blind { border-color: var(--accent-red); color: var(--accent-red); }
+  .deleg-mode-unknown { border-color: var(--border); color: var(--text-dim); }
+  .deleg-summary {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 1px;
+    background: var(--border);
+    margin-top: 8px;
+  }
+  .deleg-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    background: var(--surface2);
+  }
+  .deleg-stat-label {
+    font-size: 9px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .deleg-stat-value { font-size: 15px; font-weight: 700; color: var(--text-bright); }
+  .deleg-records { margin-top: 8px; font-size: 10px; }
+  .deleg-record {
+    display: flex;
+    gap: 8px;
+    padding: 3px 6px;
+    border-bottom: 1px solid var(--grid);
+  }
+  .deleg-record-escalated { border-left: 2px solid var(--accent-amber); }
+  .deleg-decision-DELEGATE { color: var(--accent-amber); }
+  .deleg-decision-EXECUTE { color: var(--accent-green); }
+  .deleg-decision-SKIP { color: var(--text-dim); }
+
   /* ── Task Type Homeostasis ──────────────────────────── */
   .tth-container {
     display: flex;
@@ -1804,6 +1912,78 @@
       <div style="margin-top: 3px;">PROFILES: <span id="profiles-count" style="color:var(--text-bright)">0</span></div>
     </div>
   </div>
+  <!-- Metacognition Panel (5D probe, iter-034) -->
+  <div class="panel">
+    <div class="panel-title">METACOGNITION (5D)</div>
+    <div class="meta-header">
+      <div>
+        <div class="cal-metric-label">Index</div>
+        <div id="meta-index" class="meta-index-value meta-unmeasured">--</div>
+      </div>
+      <div style="text-align:right; font-size:10px; color: var(--text-dim);">
+        <div>DISSOCIATION: <strong id="meta-dissociation" style="color:var(--text-bright)">--</strong></div>
+        <div>TRIALS: <strong id="meta-trials" style="color:var(--text-bright)">0</strong> · PROBES: <strong id="meta-boundary-probes" style="color:var(--text-bright)">0</strong></div>
+        <div>ECE: <strong id="meta-ece" style="color:var(--text-bright)">0.000</strong> · META-AUC: <strong id="meta-auc" style="color:var(--text-bright)">--</strong></div>
+        <div>RANGE RHO: <strong id="meta-range-rho" style="color:var(--text-bright)">--</strong></div>
+      </div>
+    </div>
+    <div class="meta-dim-list" id="meta-dim-list"></div>
+    <div class="meta-footnote">
+      <div>WEAKEST: <strong id="meta-weakest" style="color:var(--text-bright)">--</strong> · STRONGEST: <strong id="meta-strongest" style="color:var(--text-bright)">--</strong></div>
+      <div id="meta-below-threshold" style="margin-top:5px;"></div>
+    </div>
+  </div>
+
+  <!-- Delegation Gate Panel (iter-035) -->
+  <div class="panel">
+    <div class="panel-title">DELEGATION GATE</div>
+    <div style="display:flex; align-items:center; gap:8px; padding:8px; background:var(--surface2);">
+      <span class="cal-metric-label">Mode</span>
+      <span id="deleg-mode" class="deleg-badge deleg-mode-unknown">--</span>
+      <span class="cal-metric-label" style="margin-left:auto;">ECE-only</span>
+      <span id="deleg-cal-mode" class="deleg-badge deleg-mode-unknown">--</span>
+    </div>
+    <div class="deleg-summary">
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Checks</span>
+        <span id="deleg-checks" class="deleg-stat-value">0</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Delegated</span>
+        <span id="deleg-delegated" class="deleg-stat-value">0</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Execute</span>
+        <span id="deleg-executed" class="deleg-stat-value">0</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Rate</span>
+        <span id="deleg-rate" class="deleg-stat-value">0%</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Escalations</span>
+        <span id="deleg-escalations" class="deleg-stat-value">0</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Accuracy</span>
+        <span id="deleg-accuracy" class="deleg-stat-value">0.00</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Skipped</span>
+        <span id="deleg-skipped" class="deleg-stat-value">0</span>
+      </div>
+      <div class="deleg-stat">
+        <span class="deleg-stat-label">Adaptations</span>
+        <span id="deleg-adaptations" class="deleg-stat-value">0</span>
+      </div>
+    </div>
+    <div class="meta-footnote" style="padding-top:8px;">
+      <div>METACOG PROFILE: <strong id="deleg-attached" style="color:var(--text-bright)">NOT ATTACHED</strong></div>
+      <div style="margin-top:3px;">WEAK DIMS: <span id="deleg-weak-dims" class="meta-unmeasured">--</span></div>
+      <div style="margin-top:3px;">THRESHOLDS: ECE <strong id="deleg-ece-thr" style="color:var(--text-bright)">--</strong> · META <strong id="deleg-meta-thr" style="color:var(--text-bright)">--</strong> · META RISK <strong id="deleg-meta-risk" style="color:var(--text-bright)">--</strong></div>
+    </div>
+    <div class="deleg-records" id="deleg-records"></div>
+  </div>
   <!-- Task Type Homeostasis Panel -->
   <div class="panel panel-wide">
     <div class="panel-title">TASK TYPE HOMEOSTASIS</div>
@@ -2153,6 +2333,8 @@ function render(state) {
   renderAttention(state);
   renderMneme(state);
   renderCalibration(state);
+  renderMetacognition(state);
+  renderDelegation(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
 }
@@ -3605,6 +3787,176 @@ function renderAxisHeatmap(state) {
   });
 
   container.innerHTML = html;
+}
+
+const META_DIMENSIONS = [
+  { key: "calibration", label: "Calibration" },
+  { key: "epistemic_vigilance", label: "Epistemic Vigilance" },
+  { key: "knowledge_boundary", label: "Knowledge Boundary" },
+  { key: "calibration_range", label: "Calibration Range" },
+  { key: "chain_validation", label: "Chain Validation" }
+];
+
+function metaTone(v) {
+  if (v === null || v === undefined) return "unmeasured";
+  if (v >= 70) return "good";
+  if (v >= 50) return "warn";
+  return "bad";
+}
+
+function renderMetacognition(state) {
+  const meta = state.metacognition;
+  const list = document.getElementById("meta-dim-list");
+  const indexEl = document.getElementById("meta-index");
+
+  if (!meta) {
+    list.innerHTML = '<div class="meta-unmeasured" style="padding:4px 0;">No metacognitive probe data</div>';
+    indexEl.textContent = "--";
+    indexEl.className = "meta-index-value meta-unmeasured";
+    document.getElementById("meta-dissociation").textContent = "--";
+    document.getElementById("meta-trials").textContent = "0";
+    document.getElementById("meta-boundary-probes").textContent = "0";
+    document.getElementById("meta-ece").textContent = "0.000";
+    document.getElementById("meta-auc").textContent = "--";
+    document.getElementById("meta-range-rho").textContent = "--";
+    document.getElementById("meta-weakest").textContent = "--";
+    document.getElementById("meta-strongest").textContent = "--";
+    document.getElementById("meta-below-threshold").innerHTML = "";
+    return;
+  }
+
+  const dims = meta.dimensions || {};
+  let html = "";
+  for (const dim of META_DIMENSIONS) {
+    const raw = dims[dim.key];
+    const has = raw !== null && raw !== undefined;
+    const pct = has ? Math.max(0, Math.min(100, raw)) : 0;
+    const tone = metaTone(raw);
+    const fillClass = tone === "unmeasured" ? "" : " meta-fill-" + tone;
+    html += '<div class="meta-dim-row">';
+    html += '<span class="meta-dim-label">' + dim.label + '</span>';
+    html += '<div class="meta-dim-track"><div class="meta-dim-fill' + fillClass + '" style="width:' + pct.toFixed(1) + '%"></div></div>';
+    html += '<span class="meta-dim-value meta-' + tone + '">' + (has ? raw.toFixed(1) : "--") + '</span>';
+    html += '</div>';
+  }
+  list.innerHTML = html;
+
+  const idx = meta.metacognition_index;
+  const idxTone = metaTone(idx);
+  indexEl.textContent = idx === null || idx === undefined ? "--" : idx.toFixed(1);
+  indexEl.className = "meta-index-value meta-" + idxTone;
+
+  document.getElementById("meta-dissociation").textContent =
+    meta.dissociation === null || meta.dissociation === undefined ? "--" : meta.dissociation.toFixed(1);
+  document.getElementById("meta-trials").textContent = meta.trials || 0;
+  document.getElementById("meta-boundary-probes").textContent = meta.boundary_probes || 0;
+  document.getElementById("meta-ece").textContent = (meta.ece || 0).toFixed(3);
+  document.getElementById("meta-auc").textContent =
+    meta.meta_auc === null || meta.meta_auc === undefined ? "--" : meta.meta_auc.toFixed(3);
+  document.getElementById("meta-range-rho").textContent =
+    meta.range_rho === null || meta.range_rho === undefined ? "--" : meta.range_rho.toFixed(3);
+
+  const prettyDim = (name) => {
+    if (!name) return "--";
+    const found = META_DIMENSIONS.find(d => d.key === name);
+    return found ? found.label : name;
+  };
+  document.getElementById("meta-weakest").textContent = prettyDim(meta.weakest_dimension);
+  document.getElementById("meta-strongest").textContent = prettyDim(meta.strongest_dimension);
+
+  const weak = meta.below_threshold || [];
+  const chipHost = document.getElementById("meta-below-threshold");
+  if (weak.length === 0) {
+    chipHost.innerHTML = '<span class="meta-good">All measured dimensions above 50</span>';
+  } else {
+    chipHost.innerHTML = weak.map(name =>
+      '<span class="meta-chip meta-chip-weak">' + prettyDim(name) + '</span>'
+    ).join("");
+  }
+}
+
+function delegModeClass(mode) {
+  switch (mode) {
+    case "WELL_CALIBRATED": return "deleg-mode-good";
+    case "MODERATE": return "deleg-mode-moderate";
+    case "METACOGNITIVELY_BLIND": return "deleg-mode-blind";
+    case "OVERCONFIDENT":
+    case "UNDERCONFIDENT": return "deleg-mode-warn";
+    default: return "deleg-mode-unknown";
+  }
+}
+
+function renderDelegation(state) {
+  const deleg = state.delegation;
+  const modeEl = document.getElementById("deleg-mode");
+  const calModeEl = document.getElementById("deleg-cal-mode");
+  const recordsEl = document.getElementById("deleg-records");
+
+  if (!deleg) {
+    modeEl.textContent = "NO GATE";
+    modeEl.className = "deleg-badge deleg-mode-unknown";
+    calModeEl.textContent = "--";
+    calModeEl.className = "deleg-badge deleg-mode-unknown";
+    for (const id of ["deleg-checks", "deleg-delegated", "deleg-executed", "deleg-skipped",
+                      "deleg-escalations", "deleg-adaptations"]) {
+      document.getElementById(id).textContent = "0";
+    }
+    document.getElementById("deleg-rate").textContent = "0%";
+    document.getElementById("deleg-accuracy").textContent = "0.00";
+    document.getElementById("deleg-attached").textContent = "NOT ATTACHED";
+    document.getElementById("deleg-weak-dims").textContent = "--";
+    document.getElementById("deleg-ece-thr").textContent = "--";
+    document.getElementById("deleg-meta-thr").textContent = "--";
+    document.getElementById("deleg-meta-risk").textContent = "--";
+    recordsEl.innerHTML = '<div class="meta-unmeasured" style="padding:4px 8px;">No delegation gate attached</div>';
+    return;
+  }
+
+  modeEl.textContent = (deleg.mode || "UNKNOWN").replace(/_/g, " ");
+  modeEl.className = "deleg-badge " + delegModeClass(deleg.mode);
+  calModeEl.textContent = (deleg.calibration_mode || "UNKNOWN").replace(/_/g, " ");
+  calModeEl.className = "deleg-badge " + delegModeClass(deleg.calibration_mode);
+
+  document.getElementById("deleg-checks").textContent = deleg.total_checks || 0;
+  document.getElementById("deleg-delegated").textContent = deleg.total_delegated || 0;
+  document.getElementById("deleg-executed").textContent = deleg.total_executed || 0;
+  document.getElementById("deleg-skipped").textContent = deleg.total_skipped || 0;
+  document.getElementById("deleg-rate").textContent =
+    ((deleg.delegation_rate || 0) * 100).toFixed(1) + "%";
+  document.getElementById("deleg-escalations").textContent = deleg.escalations || 0;
+  document.getElementById("deleg-accuracy").textContent = (deleg.delegation_accuracy || 0).toFixed(2);
+  document.getElementById("deleg-adaptations").textContent = deleg.threshold_adaptations || 0;
+
+  const attachedEl = document.getElementById("deleg-attached");
+  attachedEl.textContent = deleg.attached ? "ATTACHED" : "NOT ATTACHED";
+  attachedEl.style.color = deleg.attached ? "var(--accent-green)" : "var(--accent-amber)";
+
+  const weak = deleg.weak_dimensions || [];
+  document.getElementById("deleg-weak-dims").innerHTML = weak.length === 0
+    ? '<span class="meta-good">none</span>'
+    : weak.map(n => '<span class="meta-chip meta-chip-weak">' + n.replace(/_/g, " ") + '</span>').join("");
+
+  document.getElementById("deleg-ece-thr").textContent = (deleg.ece_threshold || 0).toFixed(3);
+  document.getElementById("deleg-meta-thr").textContent = deleg.metacognitive_threshold || "--";
+  document.getElementById("deleg-meta-risk").textContent = deleg.metacognitive_risk_threshold !== undefined
+    ? deleg.metacognitive_risk_threshold : "--";
+
+  const records = deleg.recent_records || [];
+  if (records.length === 0) {
+    recordsEl.innerHTML = '<div class="meta-unmeasured" style="padding:4px 8px;">No delegation checks yet</div>';
+    return;
+  }
+  recordsEl.innerHTML = records.slice().reverse().map(rec => {
+    const esc = rec.escalated ? " deleg-record-escalated" : "";
+    const weakStr = (rec.weak_dimensions || []).length
+      ? " [" + rec.weak_dimensions.map(w => w.replace(/_/g, " ")).join(", ") + "]" : "";
+    return '<div class="deleg-record' + esc + '">' +
+      '<span class="deleg-decision-' + rec.decision + '">' + rec.decision + '</span>' +
+      '<span>risk ' + rec.risk + '</span>' +
+      '<span>' + (rec.mode || "").replace(/_/g, " ") + '</span>' +
+      '<span style="flex:1; color: var(--text-dim);">' + (rec.description || "") + weakStr + '</span>' +
+      '</div>';
+  }).join("");
 }
 
 fetchState();
