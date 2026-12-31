@@ -1839,6 +1839,114 @@
   margin-right: 2px;
 }
 
+/* ── Fleet View (read-only) ──────────────────────────── */
+.fleet-mode-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--accent-cyan);
+  color: var(--accent-cyan);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.fleet-mode-badge.fleet-mode-coupling { border-color: var(--accent-amber); color: var(--accent-amber); }
+.fleet-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 10px;
+  color: var(--text-dim);
+  padding: 4px 0 8px 0;
+}
+.fleet-summary strong { color: var(--text-bright); font-variant-numeric: tabular-nums; }
+.fleet-warning {
+  margin: 4px 0 8px 0;
+  padding: 5px 9px;
+  border-left: 2px solid var(--accent-amber);
+  background: rgba(255, 170, 0, 0.06);
+  color: var(--accent-amber);
+  font-size: 10px;
+}
+.fleet-axis-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 8px 0;
+}
+.fleet-axis-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  font-size: 9px;
+  color: var(--text-dim);
+}
+.fleet-axis-chip.fleet-axis-selected { border-color: var(--border-bright); color: var(--text); }
+.fleet-axis-chip .fleet-weight-track {
+  width: 40px;
+  height: 4px;
+  background: var(--grid);
+  display: inline-block;
+  position: relative;
+}
+.fleet-axis-chip .fleet-weight-fill {
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  background: var(--accent-cyan);
+}
+.fleet-table-wrap { overflow-x: auto; }
+.fleet-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.fleet-table th {
+  color: var(--text-dim);
+  font-weight: 400;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 9px;
+  text-align: left;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.fleet-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--grid);
+  white-space: nowrap;
+}
+.fleet-table td.fleet-cell-heat {
+  width: 44px;
+  text-align: center;
+  color: var(--text-bright);
+  font-size: 9px;
+}
+.fleet-stress-bar {
+  display: inline-block;
+  width: 70px;
+  height: 5px;
+  background: var(--grid);
+  position: relative;
+  vertical-align: middle;
+  margin-right: 5px;
+}
+.fleet-stress-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent-green); }
+.fleet-stress-fill.fleet-stress-warn { background: var(--accent-amber); }
+.fleet-stress-fill.fleet-stress-bad { background: var(--accent-red); }
+.fleet-status-badge {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  font-size: 9px;
+  letter-spacing: 0.05em;
+}
+.fleet-status-badge.fleet-status-ok { border-color: var(--accent-green); color: var(--accent-green); }
+.fleet-status-badge.fleet-status-stuck { border-color: var(--accent-red); color: var(--accent-red); }
+.fleet-note { margin-top: 6px; font-size: 9px; color: var(--text-dim); font-style: italic; }
+
 /* ── Responsive ──────────────────────────────────────── */
 @media (max-width: 900px) {
  .dashboard { grid-template-columns: 1fr; }
@@ -2011,6 +2119,27 @@
       <div style="margin-top:3px;">CRITICAL HAIRLINE: <strong id="deleg-crit-frac" style="color:var(--text-bright)">--</strong> × threshold</div>
     </div>
     <div class="deleg-records" id="deleg-records"></div>
+  </div>
+  <!-- Fleet View Panel (read-only, direction 4 / DEP-011) -->
+  <div class="panel panel-wide" id="fleet-panel">
+    <div class="panel-title">FLEET VIEW <span class="fleet-mode-badge" id="fleet-mode">OBSERVATION ONLY</span></div>
+    <div class="fleet-summary" id="fleet-summary">
+      <span>AGENTS: <strong id="fleet-n">0</strong></span>
+      <span>COUPLING w: <strong id="fleet-coupling">0.00</strong></span>
+      <span>MEAN STRESS: <strong id="fleet-mean-stress">0.000</strong></span>
+      <span>WORST AGENT: <strong id="fleet-worst-agent">--</strong> <strong id="fleet-worst-stress">0.000</strong></span>
+      <span>STUCK: <strong id="fleet-stuck">0</strong></span>
+      <span>IDS: <strong id="fleet-ids-ok">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="fleet-warning" style="display:none;"></div>
+    <div class="fleet-axis-list" id="fleet-axis-list"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="fleet-table">
+        <thead id="fleet-thead"></thead>
+        <tbody id="fleet-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="fleet-note"></div>
   </div>
   <!-- Task Type Homeostasis Panel -->
   <div class="panel panel-wide">
@@ -4048,8 +4177,126 @@ function renderDelegation(state) {
   }).join("");
 }
 
+// ── Fleet view (read-only, direction 4 / DEP-011) ────────────────
+async function fetchFleet() {
+  try {
+    const resp = await fetch("/api/fleet");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && !data.error) renderFleet(data);
+  } catch (e) {
+    // Fleet view is optional (server may run with --fleet-size 0).
+  }
+}
+
+function fleetShortAxis(axisId) {
+  return axisId.replace(/_/g, "/");
+}
+
+function fleetHeatStyle(drift) {
+  const t = Math.min(1, drift / 0.5);
+  const r = Math.round(60 + 195 * t);
+  const g = Math.round(170 - 120 * t);
+  const b = Math.round(80 - 40 * t);
+  return "background: rgba(" + r + "," + g + "," + b + "," + (0.05 + 0.45 * t).toFixed(2) + ");";
+}
+
+function renderFleet(f) {
+  if (!f || !f.agents) return;
+  document.getElementById("fleet-n").textContent = f.n_agents;
+  document.getElementById("fleet-coupling").textContent = Number(f.coupling_w || 0).toFixed(2);
+  document.getElementById("fleet-mean-stress").textContent = Number(f.fleet_mean_stress || 0).toFixed(3);
+  document.getElementById("fleet-worst-agent").textContent = f.worst_agent || "--";
+  document.getElementById("fleet-worst-stress").textContent = Number(f.worst_agent_stress || 0).toFixed(3);
+  document.getElementById("fleet-stuck").textContent = f.n_stuck || 0;
+  const idsEl = document.getElementById("fleet-ids-ok");
+  idsEl.textContent = f.agent_ids_unique ? "UNIQUE" : "DUPLICATE";
+  idsEl.style.color = f.agent_ids_unique ? "var(--accent-green)" : "var(--accent-red)";
+
+  const mode = document.getElementById("fleet-mode");
+  if (Number(f.coupling_w || 0) === 0) {
+    mode.textContent = "OBSERVATION ONLY · coupling_w 0.00";
+    mode.className = "fleet-mode-badge";
+  } else {
+    mode.textContent = "COUPLED · w " + Number(f.coupling_w).toFixed(2);
+    mode.className = "fleet-mode-badge fleet-mode-coupling";
+  }
+
+  const warn = document.getElementById("fleet-warning");
+  if (f.hidden_outlier) {
+    warn.style.display = "block";
+    warn.textContent = "MEAN HIDES AN OUTLIER — fleet mean " +
+      Number(f.fleet_mean_stress).toFixed(3) + " vs worst agent " + f.worst_agent + " " +
+      Number(f.worst_agent_stress).toFixed(3) + " (gap +" + Number(f.mean_hides_worst || 0).toFixed(3) +
+      "). Plain mean is a rank-1 projector: read worst-agent attribution and per-axis spread.";
+  } else if ((f.stuck_agents || []).length) {
+    warn.style.display = "block";
+    warn.textContent = "STUCK: " + f.stuck_agents.join(", ") + " (stress \u2265 " +
+      Number((f.thresholds || {}).stuck_stress || 0.15).toFixed(2) + ")";
+  } else {
+    warn.style.display = "none";
+  }
+
+  // Slow-mode axis weights + spread
+  const axisList = document.getElementById("fleet-axis-list");
+  const axes = f.axes || [];
+  const perAxis = f.per_axis || {};
+  const maxWeight = Math.max(0.0001, ...axes.map(a => (perAxis[a] || {}).slow_weight || 0));
+  axisList.innerHTML = axes.map(a => {
+    const pa = perAxis[a] || {};
+    const w = Number(pa.slow_weight || 0);
+    const sel = pa.selected ? " fleet-axis-selected" : "";
+    return '<span class="fleet-axis-chip' + sel + '" title="' +
+      "spread " + Number(pa.spread || 0).toFixed(3) + ", worst " + (pa.worst_agent || "--") +
+      ", reversal " + Number(pa.mean_reversal_rate || 0).toFixed(3) + '">' +
+      '<span>' + fleetShortAxis(a) + '</span>' +
+      '<span class="fleet-weight-track"><span class="fleet-weight-fill" style="width:' +
+      (100 * w / maxWeight).toFixed(0) + '%"></span></span>' +
+      '<span>' + w.toFixed(2) + '</span>' +
+      '<span>spread ' + Number(pa.spread || 0).toFixed(2) + '</span>' +
+      '</span>';
+  }).join("");
+
+  // Per-agent table
+  const thead = document.getElementById("fleet-thead");
+  thead.innerHTML = "<tr><th>Agent</th><th>Ticks</th><th>Stress</th><th>Settled</th><th>Status</th>" +
+    axes.map(a => "<th title=\"" + a + "\">" + fleetShortAxis(a) + "</th>").join("") + "</tr>";
+
+  const tbody = document.getElementById("fleet-tbody");
+  const settling = f.settling || {};
+  tbody.innerHTML = (f.agents || []).map(row => {
+    const stress = Number(row.stress || 0);
+    const cls = stress >= 0.35 ? "fleet-stress-bad" : (stress >= 0.15 ? "fleet-stress-warn" : "");
+    const barW = Math.min(100, stress / 0.6 * 100);
+    const st = settling[row.name] || {};
+    const settledTicks = st.settled_ticks || 0;
+    const stuck = stress >= ((f.thresholds || {}).stuck_stress || 0.15);
+    const cells = axes.map(a => {
+      const ax = (row.axes || {})[a] || {drift: 0};
+      return '<td class="fleet-cell-heat" style="' + fleetHeatStyle(Number(ax.drift || 0)) + '" title="' +
+        a + " drift " + Number(ax.drift || 0).toFixed(3) + '">' +
+        Number(ax.drift || 0).toFixed(2) + '</td>';
+    }).join("");
+    return "<tr>" +
+      "<td>" + row.name + "</td>" +
+      "<td>" + (row.tick_count || 0) + "</td>" +
+      '<td><span class="fleet-stress-bar"><span class="fleet-stress-fill ' + cls +
+        '" style="width:' + barW.toFixed(0) + '%"></span></span>' + stress.toFixed(3) + "</td>" +
+      "<td>" + (settledTicks ? settledTicks + "t" : "—") + "</td>" +
+      '<td><span class="fleet-status-badge ' + (stuck ? "fleet-status-stuck" : "fleet-status-ok") + '">' +
+        (stuck ? "STUCK" : "OK") + "</span></td>" +
+      cells +
+      "</tr>";
+  }).join("");
+
+  document.getElementById("fleet-note").textContent =
+    (f.note || "") + " · selected slow-mode axes: " + (f.selected_axes || []).map(fleetShortAxis).join(", ");
+}
+
 fetchState();
+fetchFleet();
 setInterval(fetchState, POLL_INTERVAL);
+setInterval(fetchFleet, POLL_INTERVAL);
 </script>
 
 </body>

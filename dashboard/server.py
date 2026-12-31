@@ -4,7 +4,7 @@ Serves a real-time visualization dashboard for the isonome agent framework.
 Provides:
   /              — Dashboard HTML
   /api/state     — Full agent state as JSON (tensions, lifecycle, stats)
-  /api/demo      — Simulated agent with ticking for demo purposes
+  /api/fleet     — Read-only fleet view over several agents (coupling_w=0.0)
   /sim           — URDF Sim Scaffold (new)
   /api/upload-urdf — Upload URDF or ZIP bundle
   /api/sim/stream — MJPEG proxy to Isaac Sim / mock bridge
@@ -585,13 +585,18 @@ class LiveAgent:
     synthetic input is the random feedback signal that perturbs the engine.
     """
 
-    def __init__(self):
+    def __init__(self, name: str = "dashboard-agent", bias_axes: dict[str, float] | None = None):
         self.agent = IsonomeAgent(
-            name="dashboard-agent",
+            name=name,
             cognition=CognitionPillar(),
             praxis=PraxisPillar(),
             mneme=MnemePillar(),
         )
+        # Optional persistent perturbation plan: {axis_id: signal} applied every
+        # tick so a fleet member can be a genuinely stuck agent (used by the
+        # read-only fleet view; coupling_w stays 0.0 — no other agent is fed
+        # this signal).
+        self.bias_axes = dict(bias_axes or {})
         # Enable velocity tracking for momentum/velocity dashboard panel
         self.agent.engine._velocity_tracker = TensionVelocityTracker()
         for axis in self.agent.engine._axes.values():
@@ -689,6 +694,20 @@ class LiveAgent:
         with self._lock:
             from isonome.types import Feedback, Pillar
             axes = list(self.agent.engine._axes.keys())
+            for bias_axis, bias_signal in self.bias_axes.items():
+                axis_obj = self.agent.engine._axes.get(bias_axis)
+                if axis_obj is None:
+                    continue
+                sig = max(-1.0, min(1.0, bias_signal + random.gauss(0, 0.05)))
+                self.agent.engine.apply_feedback(
+                    Feedback(
+                        source=axis_obj.pillar,
+                        tension_axis_id=bias_axis,
+                        signal=sig,
+                        confidence=0.9,
+                        reason="persistent bias (fleet fixture)",
+                    )
+                )
             for _ in range(random.randint(1, 3)):
                 axis_id = random.choice(axes)
                 pillar = self.agent.engine._axes[axis_id].pillar
@@ -728,12 +747,223 @@ class LiveAgent:
             return extract_agent_state(self.agent)
 
 
+# ── Fleet view (direction 4 / DEP-011 read-only phase) ───────────
+#
+# The dashboard is the framework's only cross-agent surface, so it carries
+# the first *read-only* fleet view. Per research/multi-agent-equilibrium.md:
+#   * observation is not coupling — coupling_w is 0.0 and no agent's error
+#     term is touched, so the view cannot change behaviour;
+#   * a plain fleet mean is a rank-1 projector that hides a stuck agent, so
+#     the mean is reported for contrast only and selection uses a weighted
+#     slow-mode axis subset (lowest mean reversal rate) plus per-axis spread
+#     and worst-agent attribution;
+#   * robustness and settling speed are separate claims — both are measured
+#     (fleet mean stress vs worst single-agent stress, and per-agent settled
+#     streaks).
+
+FLEET_COUPLING_W = 0.0
+FLEET_STUCK_STRESS = 0.15   # agent stress at/above which it is "not settled"
+FLEET_HIDDEN_GAP = 0.10     # mean-vs-worst gap that counts as a hidden outlier
+
+
+def _fleet_row(agent: IsonomeAgent) -> dict[str, Any]:
+    """Lightweight per-agent row for the fleet aggregate (no mutation)."""
+    engine = agent.engine
+    vt = engine._velocity_tracker
+    axes: dict[str, dict[str, float]] = {}
+    rates: dict[str, float] = {}
+    for axis_id, axis in engine._axes.items():
+        axes[axis_id] = {
+            "position": float(axis.position),
+            "default_position": float(axis.default_position),
+            "drift": abs(float(axis.position) - float(axis.default_position)),
+        }
+        rates[axis_id] = float(vt.get_reversal_rate(axis_id)) if vt is not None else 0.0
+
+    drifts = [a["drift"] for a in axes.values()]
+    stress = math.sqrt(sum(d * d for d in drifts) / len(drifts)) if drifts else 0.0
+    worst_axis = max(axes, key=lambda k: axes[k]["drift"]) if axes else None
+    return {
+        "agent_id": str(agent.identity.id),
+        "name": agent.identity.name,
+        "tick_count": agent._tick_count,
+        "lifecycle": agent.lifecycle.value,
+        "stress": stress,
+        "worst_axis": worst_axis,
+        "worst_drift": axes[worst_axis]["drift"] if worst_axis else 0.0,
+        "axes": axes,
+        "reversal_rates": rates,
+        "settled": stress < FLEET_STUCK_STRESS,
+    }
+
+
+def extract_fleet_state(
+    agents: list[IsonomeAgent],
+    history: dict[str, list[float]] | None = None,
+    settling: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate a read-only fleet view over several real agents.
+
+    Pure read: never mutates an agent and never feeds one agent's state into
+    another's controller (``coupling_w`` = 0.0).
+    """
+    rows = [_fleet_row(a) for a in agents]
+    axis_ids = list(rows[0]["axes"].keys()) if rows else []
+    n = len(rows)
+
+    ids = [r["agent_id"] for r in rows]
+    ids_ok = bool(rows) and all(ids) and len(ids) == len(set(ids))
+
+    agent_stresses = [r["stress"] for r in rows]
+    mean_stress = sum(agent_stresses) / n if n else 0.0
+    worst_idx = max(range(n), key=lambda i: agent_stresses[i]) if n else None
+    worst_stress = agent_stresses[worst_idx] if worst_idx is not None else 0.0
+
+    stuck = [r["name"] for r in rows if r["stress"] >= FLEET_STUCK_STRESS]
+    hidden_outlier = bool(
+        n and (
+            (worst_stress >= FLEET_STUCK_STRESS and mean_stress < FLEET_STUCK_STRESS)
+            or (worst_stress - mean_stress) >= FLEET_HIDDEN_GAP
+        )
+    )
+
+    # Slow-mode selection: lowest mean reversal rates (fast/oscillating axes
+    # are the ones a shared aggregate must NOT be dominated by).
+    per_axis: dict[str, dict[str, Any]] = {}
+    for axis_id in axis_ids:
+        positions = [r["axes"][axis_id]["position"] for r in rows]
+        drifts = [r["axes"][axis_id]["drift"] for r in rows]
+        w_i = max(range(n), key=lambda i: drifts[i]) if n else None
+        mean_rate = (
+            sum(r["reversal_rates"].get(axis_id, 0.0) for r in rows) / n if n else 0.0
+        )
+        per_axis[axis_id] = {
+            "mean_position": sum(positions) / n if n else 0.0,
+            "min_position": min(positions) if positions else 0.0,
+            "max_position": max(positions) if positions else 0.0,
+            "spread": (max(positions) - min(positions)) if positions else 0.0,
+            "mean_drift": sum(drifts) / n if n else 0.0,
+            "worst_drift": drifts[w_i] if w_i is not None else 0.0,
+            "worst_agent": rows[w_i]["name"] if w_i is not None else None,
+            "worst_agent_id": rows[w_i]["agent_id"] if w_i is not None else None,
+            "hidden_drift": (drifts[w_i] - sum(drifts) / n) if (w_i is not None and n) else 0.0,
+            "mean_reversal_rate": mean_rate,
+        }
+
+    sorted_rates = sorted(per_axis[a]["mean_reversal_rate"] for a in axis_ids)
+    median_rate = sorted_rates[len(sorted_rates) // 2] if sorted_rates else 0.0
+    selected = [a for a in axis_ids if per_axis[a]["mean_reversal_rate"] <= median_rate]
+    raw_w = {
+        a: (1.0 / (1.0 + per_axis[a]["mean_reversal_rate"])) if a in selected else 0.0
+        for a in axis_ids
+    }
+    total_w = sum(raw_w.values())
+    for a in axis_ids:
+        per_axis[a]["selected"] = a in selected
+        per_axis[a]["slow_weight"] = (raw_w[a] / total_w) if total_w > 0 else 0.0
+
+    return {
+        "mode": "observation_only",
+        "coupling_w": FLEET_COUPLING_W,
+        "behaviour_changes": False,
+        "note": (
+            "read-only fleet view: coupling_w=0.0, no agent's error term is "
+            "driven by another agent; plain mean reported for contrast only"
+        ),
+        "n_agents": n,
+        "axes": axis_ids,
+        "agent_ids_unique": ids_ok,
+        "duplicate_agent_ids": bool(rows) and not ids_ok,
+        "thresholds": {
+            "stuck_stress": FLEET_STUCK_STRESS,
+            "hidden_gap": FLEET_HIDDEN_GAP,
+            "median_reversal_rate": median_rate,
+        },
+        "agents": rows,
+        "per_axis": per_axis,
+        "selected_axes": selected,
+        "fleet_mean_stress": mean_stress,
+        "worst_agent_stress": worst_stress,
+        "worst_agent": rows[worst_idx]["name"] if worst_idx is not None else None,
+        "worst_agent_id": rows[worst_idx]["agent_id"] if worst_idx is not None else None,
+        "hidden_outlier": hidden_outlier,
+        "mean_hides_worst": (worst_stress - mean_stress),
+        "stuck_agents": stuck,
+        "n_stuck": len(stuck),
+        "settled_agents": [r["name"] for r in rows if r["stress"] < FLEET_STUCK_STRESS],
+        "settling": settling or {},
+        "history": history or {"mean_stress": [], "worst_stress": []},
+    }
+
+
+class Fleet:
+    """Several real LiveAgents ticked together behind a read-only fleet view.
+
+    Member 2 carries a persistent bias on one axis so the fleet contains a
+    genuinely stuck agent — the mean is allowed to hide it, the per-axis
+    worst-agent attribution is not.
+    """
+
+    def __init__(self, size: int = 3, bias_axis: str = "explore_exploit",
+                 bias_signal: float = 0.9):
+        self.size = max(1, int(size))
+        self.bias_axis = bias_axis
+        self.members: list[LiveAgent] = []
+        for i in range(self.size):
+            bias = {bias_axis: bias_signal} if (i == 1 and self.size >= 2) else None
+            self.members.append(LiveAgent(name=f"fleet-agent-{i + 1}", bias_axes=bias))
+        self._lock = threading.Lock()
+        self.history: dict[str, list[float]] = {"mean_stress": [], "worst_stress": []}
+        self.settled_streaks: dict[str, int] = {
+            m.agent.identity.name: 0 for m in self.members
+        }
+        self.tick_count = 0
+
+    def _settling_payload(self, state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for row in state["agents"]:
+            out[row["name"]] = {
+                "settled": row["stress"] < FLEET_STUCK_STRESS,
+                "settled_ticks": self.settled_streaks.get(row["name"], 0),
+            }
+        return out
+
+    def tick(self) -> None:
+        with self._lock:
+            for member in self.members:
+                member.tick()
+            state = extract_fleet_state([m.agent for m in self.members])
+            for row in state["agents"]:
+                name = row["name"]
+                if row["stress"] < FLEET_STUCK_STRESS:
+                    self.settled_streaks[name] = self.settled_streaks.get(name, 0) + 1
+                else:
+                    self.settled_streaks[name] = 0
+            self.history["mean_stress"].append(round(state["fleet_mean_stress"], 4))
+            self.history["worst_stress"].append(round(state["worst_agent_stress"], 4))
+            self.history["mean_stress"] = self.history["mean_stress"][-60:]
+            self.history["worst_stress"] = self.history["worst_stress"][-60:]
+            self.tick_count += 1
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            state = extract_fleet_state([m.agent for m in self.members])
+            state["settling"] = self._settling_payload(state)
+            state["history"] = {
+                "mean_stress": list(self.history["mean_stress"]),
+                "worst_stress": list(self.history["worst_stress"]),
+            }
+            state["fleet_tick"] = self.tick_count
+            return state
+
+
 # ── HTTP Handler ─────────────────────────────────────────────────
 
 class DashboardHandler(SimpleHTTPRequestHandler):
     """Serves dashboard files and API endpoints."""
 
     live: LiveAgent | None = None
+    fleet: "Fleet | None" = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(Path(__file__).parent), **kwargs)
@@ -741,6 +971,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/state":
             self._serve_state()
+        elif self.path == "/api/fleet":
+            self._serve_fleet()
         elif self.path == "/sim" or self.path == "/sim/":
             self.path = "/sim.html"
             super().do_GET()
@@ -780,6 +1012,29 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             payload = json.dumps({"error": str(e)}).encode()
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    def _serve_fleet(self):
+        """Return the read-only fleet view as JSON."""
+        try:
+            if self.fleet is not None:
+                state = self.fleet.get_state()
+            else:
+                state = {"error": "No fleet configured"}
+
+            payload = json.dumps(state, default=str).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(payload)
+        except Exception as e:
+            payload = json.dumps({"error": str(e)}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
 
@@ -987,12 +1242,25 @@ def run_live_ticker(live: LiveAgent, interval: float = 1.0):
         time.sleep(interval)
 
 
+def run_fleet_ticker(fleet: Fleet, interval: float = 1.0):
+    """Background thread that ticks every fleet member."""
+    while True:
+        fleet.tick()
+        time.sleep(interval)
+
+
 # ── Main ─────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description="Isonome Framework Dashboard")
     parser.add_argument("--port", type=int, default=8420, help="HTTP port (default: 8420)")
     parser.add_argument("--tick-interval", type=float, default=1.0, help="Agent tick interval in seconds")
+    parser.add_argument(
+        "--fleet-size",
+        type=int,
+        default=3,
+        help="Number of agents in the read-only fleet view (0 disables; default: 3)",
+    )
     args = parser.parse_args()
 
     print(f"Starting live agent (tick interval: {args.tick_interval}s)")
@@ -1001,6 +1269,13 @@ def main():
     t = threading.Thread(target=run_live_ticker, args=(live, args.tick_interval), daemon=True)
     t.start()
     print("Live ticker running in background")
+
+    if args.fleet_size > 0:
+        fleet = Fleet(size=args.fleet_size)
+        DashboardHandler.fleet = fleet
+        ft = threading.Thread(target=run_fleet_ticker, args=(fleet, args.tick_interval), daemon=True)
+        ft.start()
+        print(f"Fleet view: {args.fleet_size} agents (read-only, coupling_w={FLEET_COUPLING_W:.2f})")
 
     server = ThreadingHTTPServer(("0.0.0.0", args.port), DashboardHandler)
     print(f"Dashboard running at http://localhost:{args.port}")

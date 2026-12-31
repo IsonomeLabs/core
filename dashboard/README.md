@@ -5,16 +5,21 @@ Real-time visualization dashboard for the isonome agent framework.
 ## Quick Start
 
 ```bash
-# Start the dashboard with a live ticking demo agent
+# Start the dashboard with a live ticking demo agent (default fleet of 3)
 python -m dashboard.server --port 8420 --tick-interval 1.0
-```
 
-Then open http://localhost:8420 in your browser.
+# Fleet view off (single agent only)
+python -m dashboard.server --port 8420 --fleet-size 0
+```
 
 The server always wraps a real `IsonomeAgent` and drives it with synthetic
 feedback (`--tick-interval` controls the tick rate; there is no separate
-demo flag). To render a state you supply yourself, call
-`dashboard.server.extract_agent_state(agent)` directly.
+demo flag). `--fleet-size N` (default 3) also runs N real agents in one
+process behind the read-only fleet view (`Fleet`); member 2 carries a
+persistent bias on `explore_exploit` so the fleet contains a genuinely stuck
+agent for the mean-vs-worst comparison. To render a state you supply
+yourself, call `dashboard.server.extract_agent_state(agent)` or
+`dashboard.server.extract_fleet_state(agents)` directly.
 
 ## Dashboard Panels
 
@@ -79,6 +84,31 @@ their per-dimension magnitude bars (iteration-036 `weak_dimension_scores`).
 |----------|-------------|
 | `GET /` | Dashboard HTML |
 | `GET /api/state` | Full agent state as JSON (includes `meta_persistence` and severity-graded `delegation`) |
+| `GET /api/fleet` | Read-only fleet view over the `--fleet-size` agents (`mode: observation_only`, `coupling_w: 0.0`) |
+
+### 🛰 Fleet View (read-only)
+
+First cross-agent surface for the framework (research direction 4 / DEP-011
+read-only phase). Aggregates N real `IsonomeAgent` instances without touching
+any agent's error term — `coupling_w` is `0.0` and the panel carries an
+`OBSERVATION ONLY` badge (it turns amber `COUPLED` only if a non-zero coupling
+weight is ever reported).
+
+- Per-agent table: ticks, stress bar, settled streak (ticks below the stuck
+  threshold), `OK` / `STUCK` badge, and a drive heat cell per axis.
+- Fleet summary: agents, `coupling_w`, mean stress, worst agent + stress,
+  stuck count, and an `IDS: UNIQUE / DUPLICATE` diagnostic (every row must
+  carry a distinct non-empty `agent_id` or the aggregate is invalid).
+- `MEAN HIDES AN OUTLIER` warning when the plain mean is below the stuck
+  threshold while the worst agent is above it (or the mean→worst gap exceeds
+  the hidden-gap threshold): the plain mean is a rank-1 projector, so the
+  panel points at worst-agent attribution and per-axis spread instead.
+- Slow-mode axis chips: per-axis mean reversal rate, slow-mode weight
+  (`1/(1+rate)`, normalised over the slow half of axes, zero for the fast
+  half), and position spread across agents.
+- `extract_fleet_state(agents)` is pure (never mutates an agent); `Fleet`
+  keeps the tick history (mean/worst stress, last 60 ticks) and per-agent
+  settled streaks that the panel reads.
 
 ## Architecture
 
