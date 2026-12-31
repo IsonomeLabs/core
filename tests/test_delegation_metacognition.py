@@ -15,6 +15,8 @@ escalate delegation when ECE alone would have left the gate open.
     but carries no information (meta-AUC = 0.5)
 """
 
+import json
+import time
 from uuid import uuid4
 
 import pytest
@@ -251,17 +253,33 @@ class TestBlindDelegation:
             gate.check(make_action(ActionRisk.CRITICAL)) == DelegationDecision.DELEGATE
         )
 
-    def test_low_and_trivial_execute_when_blind(self):
+    def test_low_and_trivial_execute_when_weak_but_not_critical(self):
+        # iter-036: only a *critical* dimension drops the threshold below
+        # MODERATE.  A dimension at 40/100 is weak but not critical.
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
+        )
+        assert gate.metacognitive_severity == "weak"
+        assert gate.check(make_action(ActionRisk.LOW)) == DelegationDecision.EXECUTE
+        assert gate.check(make_action(ActionRisk.TRIVIAL)) == DelegationDecision.EXECUTE
+        assert (
+            gate.check(make_action(ActionRisk.MODERATE)) == DelegationDecision.DELEGATE
+        )
+
+    def test_critical_dimension_lowers_threshold_to_low(self):
         gate = DelegationGate(
             calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
         )
-        assert gate.check(make_action(ActionRisk.LOW)) == DelegationDecision.EXECUTE
+        assert gate.metacognitive_severity == "critical"
+        assert gate.effective_metacognitive_risk_threshold == 1
+        assert gate.check(make_action(ActionRisk.LOW)) == DelegationDecision.DELEGATE
         assert gate.check(make_action(ActionRisk.TRIVIAL)) == DelegationDecision.EXECUTE
 
     def test_blind_risk_threshold_configurable(self):
         gate = DelegationGate(
             calibrator=StubCalibrator(),
-            metacognitive_profile=blind_profile(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
             metacognitive_risk_threshold=3,
         )
         assert (
@@ -292,7 +310,8 @@ class TestBlindDelegation:
 
     def test_non_escalated_execute_record_not_flagged(self):
         gate = DelegationGate(
-            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
         )
         gate.check(make_action(ActionRisk.LOW))
         record = gate.records[-1]
@@ -326,14 +345,30 @@ class TestThresholdWidening:
         assert gate.check(make_action(ActionRisk.HIGH)) == DelegationDecision.DELEGATE
 
     def test_overconfident_threshold_already_low_no_double_escalation(self):
+        # A weak-but-not-critical dimension leaves the overconfident
+        # threshold at MODERATE: nothing changes, nothing is escalated.
         gate = DelegationGate(
             calibrator=StubCalibrator(ece=0.3, is_overconfident=True),
-            metacognitive_profile=blind_profile(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
         )
         assert (
             gate.check(make_action(ActionRisk.MODERATE)) == DelegationDecision.DELEGATE
         )
         assert gate.records[-1].escalated is False
+
+    def test_overconfident_critical_dimension_escalates_to_low(self):
+        # This test used to assert ``escalated is False`` for the critical
+        # profile: the weakest dimension was 5/100 and the gate still left
+        # LOW-risk actions to the blind agent.  iter-036 grades severity, so
+        # that is now an escalation (threshold 2 → 1) and it is flagged.
+        gate = DelegationGate(
+            calibrator=StubCalibrator(ece=0.3, is_overconfident=True),
+            metacognitive_profile=blind_profile(),
+        )
+        assert (
+            gate.check(make_action(ActionRisk.LOW)) == DelegationDecision.DELEGATE
+        )
+        assert gate.records[-1].escalated is True
 
     def test_overconfident_widened_when_custom_threshold_high(self):
         gate = DelegationGate(
@@ -368,7 +403,8 @@ class TestStatsAndSerialization:
 
     def test_escalation_count_only_counts_delegations(self):
         gate = DelegationGate(
-            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
         )
         gate.check(make_action(ActionRisk.LOW))
         gate.check(make_action(ActionRisk.TRIVIAL))
@@ -594,3 +630,203 @@ class TestRealProbeIntegration:
         )
         assert gate.compute_mode() == DelegationMode.WELL_CALIBRATED
         assert gate.check(make_action(ActionRisk.HIGH)) == DelegationDecision.EXECUTE
+
+# ═══════════════════════════════════════════════════════════════════
+# Severity grading + magnitude channel (iter-036)
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestSeverityGrading:
+    def test_severity_none_weak_critical(self):
+        healthy = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=healthy_profile()
+        )
+        weak = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
+        )
+        critical = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        assert healthy.metacognitive_severity == "none"
+        assert weak.metacognitive_severity == "weak"
+        assert critical.metacognitive_severity == "critical"
+
+    def test_severity_needs_a_profile(self):
+        gate = DelegationGate(calibrator=StubCalibrator())
+        assert gate.metacognitive_severity == "none"
+        assert gate.effective_metacognitive_risk_threshold == 2
+        assert gate.weak_metacognitive_scores() == ()
+
+    def test_effective_threshold_only_drops_for_critical(self):
+        weak = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
+        )
+        critical = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        assert weak.effective_metacognitive_risk_threshold == 2
+        assert critical.effective_metacognitive_risk_threshold == 1
+
+    def test_effective_threshold_never_below_low(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=blind_profile(),
+            metacognitive_risk_threshold=1,
+        )
+        assert gate.effective_metacognitive_risk_threshold == 1
+
+    def test_critical_drops_configured_threshold_one_notch(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=blind_profile(),
+            metacognitive_risk_threshold=3,
+        )
+        assert gate.effective_metacognitive_risk_threshold == 2
+        assert (
+            gate.check(make_action(ActionRisk.MODERATE)) == DelegationDecision.DELEGATE
+        )
+
+    def test_critical_fraction_zero_disables_grading(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=blind_profile(),
+            metacognitive_critical_fraction=0.0,
+        )
+        assert gate.metacognitive_severity == "weak"
+        assert gate.effective_metacognitive_risk_threshold == 2
+        assert gate.check(make_action(ActionRisk.LOW)) == DelegationDecision.EXECUTE
+
+    def test_critical_fraction_configurable(self):
+        # threshold 50 * 0.9 = 45 → a dimension at 40 is critical
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=40.0),
+            metacognitive_critical_fraction=0.9,
+        )
+        assert gate.metacognitive_severity == "critical"
+
+    def test_boundary_is_strictly_below_hairline(self):
+        # 50 * 0.5 = 25 → exactly 25 is still only "weak"
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=25.0),
+        )
+        assert gate.metacognitive_severity == "weak"
+
+    def test_second_weak_dimension_decides_severity(self):
+        # weakest is 40 (weak), second is 5 (critical) → severity is decided
+        # by the weakest, which is 5 → critical
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(
+                epistemic_vigilance=40.0, chain_validation=5.0
+            ),
+        )
+        assert gate.metacognitive_severity == "critical"
+        assert gate.weak_metacognitive_dimensions() == (
+            "chain_validation",
+            "epistemic_vigilance",
+        )
+
+    def test_weak_scores_carry_magnitudes(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=healthy_profile(
+                knowledge_boundary=20.0, chain_validation=45.0
+            ),
+        )
+        assert gate.weak_metacognitive_scores() == (
+            ("knowledge_boundary", 20.0),
+            ("chain_validation", 45.0),
+        )
+
+    def test_record_carries_scores_and_timestamp(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        before = time.time()
+        gate.check(make_action(ActionRisk.HIGH))
+        record = gate.records[-1]
+        assert record.weak_dimension_scores == (("epistemic_vigilance", 5.0),)
+        assert record.timestamp >= before
+        assert record.timestamp > 0.0
+
+    def test_records_are_orderable_by_timestamp(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        gate.check(make_action(ActionRisk.HIGH))
+        gate.check(make_action(ActionRisk.HIGH))
+        first, second = gate.records[-2:]
+        assert second.timestamp >= first.timestamp
+
+    def test_stats_expose_severity_and_effective_threshold(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        stats = gate.stats
+        assert stats["metacognitive_severity"] == "critical"
+        assert stats["weak_metacognitive_scores"] == [["epistemic_vigilance", 5.0]]
+        assert stats["metacognitive_risk_threshold"] == 2
+        assert stats["metacognitive_risk_threshold_effective"] == 1
+        assert stats["metacognitive_critical_fraction"] == 0.5
+
+    def test_reason_states_severity(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        gate.check(make_action(ActionRisk.HIGH))
+        assert "critical" in gate.records[-1].reason
+
+    def test_roundtrip_preserves_new_fields(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(),
+            metacognitive_profile=blind_profile(),
+            metacognitive_critical_fraction=0.25,
+        )
+        gate.check(make_action(ActionRisk.HIGH))
+        data = gate.to_dict()
+        restored = DelegationGate.from_dict(data, calibrator=StubCalibrator())
+        assert restored.metacognitive_critical_fraction == 0.25
+        record = restored.records[-1]
+        assert record.weak_dimension_scores == (("epistemic_vigilance", 5.0),)
+        assert record.timestamp == gate.records[-1].timestamp
+
+    def test_legacy_payload_defaults_new_fields(self):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(), metacognitive_profile=blind_profile()
+        )
+        gate.check(make_action(ActionRisk.HIGH))
+        data = gate.to_dict()
+        data.pop("metacognitive_critical_fraction")
+        for r in data["records"]:
+            r.pop("timestamp")
+            r.pop("weak_dimension_scores")
+        restored = DelegationGate.from_dict(data, calibrator=StubCalibrator())
+        assert restored.metacognitive_critical_fraction == 0.5
+        assert restored.records[-1].timestamp == 0.0
+        assert restored.records[-1].weak_dimension_scores == ()
+        assert restored.records[-1].weak_dimensions == ("epistemic_vigilance",)
+
+    def test_restored_probe_keeps_gate_escalating_after_restart(self):
+        """End-to-end restart: persisted probe → restored profile → blind gate."""
+        probe = MetacognitiveProbe()
+        for i in range(50):
+            # constant confidence, 90% accuracy: ECE ≈ 0, meta-AUC = 0.5
+            probe.record_trial(0.9, correct=(i % 10 != 0))
+
+        snapshot = json.loads(json.dumps(probe.to_dict()))
+        restored_probe = MetacognitiveProbe.from_dict(snapshot)
+        profile = restored_probe.profile()
+
+        gate = DelegationGate(
+            calibrator=restored_probe.calibrator, metacognitive_profile=profile
+        )
+        assert gate.compute_mode() == DelegationMode.METACOGNITIVELY_BLIND
+        assert gate.check(make_action(ActionRisk.MODERATE)) == DelegationDecision.DELEGATE
+
+        # A cold probe would have produced no dimensions at all.
+        cold = MetacognitiveProbe()
+        assert cold.profile().available == {}

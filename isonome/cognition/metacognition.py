@@ -47,11 +47,20 @@ number — the profile reports ``available`` dimensions explicitly.
 
 Advisory use: ``MetacognitiveProfile.below_threshold()`` lists the dimensions
 that are weak enough that the agent should ask for help (delegation) or
-deliberate further.  The probe does not gate actions by itself; the opt-in
-consumer is ``praxis.delegation.DelegationGate.set_metacognitive_profile()``
-(iter-035), which escalates delegation when a structural dimension
-(epistemic_vigilance / knowledge_boundary / chain_validation) is below
-threshold.  ``IsonomeAgent.tick()`` refreshes that profile each tick.
+deliberate further, and ``weak_dimensions()`` returns the same list with
+scores so a consumer can grade *how* weak (iter-036).  The probe does not gate
+actions by itself; the opt-in consumer is
+``praxis.delegation.DelegationGate.set_metacognitive_profile()`` (iter-035),
+which escalates delegation when a structural dimension (epistemic_vigilance /
+knowledge_boundary / chain_validation) is below threshold.
+``IsonomeAgent.tick()`` refreshes that profile each tick.
+
+Persistence (iter-036): ``MetacognitiveProbe.to_dict()`` / ``from_dict()``
+round-trip the trial window, boundary probes and embedded calibrator, so a
+restarted process is not structurally blind for its first ``MIN_SAMPLES``
+trials.  ``MetacognitiveProfile.to_dict()`` / ``from_dict()`` persist the
+last snapshot (rounded to 2 decimals) for consumers that only need the score
+vector.
 
 Usage:
     probe = MetacognitiveProbe()
@@ -197,6 +206,23 @@ class MetacognitiveProfile:
             return None
         return max(measured, key=lambda k: measured[k])
 
+    def weak_dimensions(
+        self, threshold: float = 50.0
+    ) -> list[tuple[str, float]]:
+        """Measured dimensions under ``threshold`` with their scores.
+
+        Weakest first.  This is the magnitude channel: ``below_threshold()``
+        reports *membership* (which dimensions are weak), this reports *how*
+        weak — a dimension at 5/100 is a different failure from one at 45/100
+        and a consumer that only sees membership cannot tell them apart.
+
+        Returns:
+            List of ``(dimension, score)`` pairs sorted by score ascending.
+        """
+        weak = [(k, v) for k, v in self.available.items() if v < threshold]
+        weak.sort(key=lambda kv: kv[1])
+        return weak
+
     def below_threshold(self, threshold: float = 50.0) -> list[str]:
         """Measured dimensions scoring under ``threshold``, weakest first.
 
@@ -204,9 +230,7 @@ class MetacognitiveProfile:
         deliberate further or hand the task to a more capable delegated
         agent rather than act on its own confidence.
         """
-        weak = [(k, v) for k, v in self.available.items() if v < threshold]
-        weak.sort(key=lambda kv: kv[1])
-        return [k for k, _ in weak]
+        return [k for k, _ in self.weak_dimensions(threshold)]
 
     # ── Serialization ───────────────────────────────────────────
 
@@ -227,6 +251,9 @@ class MetacognitiveProfile:
             "weakest_dimension": self.weakest_dimension,
             "strongest_dimension": self.strongest_dimension,
             "below_threshold": self.below_threshold(),
+            "weak_dimension_scores": [
+                [k, round(v, 2)] for k, v in self.weak_dimensions()
+            ],
             "trials": self.trials,
             "boundary_probes": self.boundary_probes,
             "ece": round(self.ece, 4),
@@ -235,6 +262,41 @@ class MetacognitiveProfile:
                 round(self.range_rho, 4) if self.range_rho is not None else None
             ),
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MetacognitiveProfile:
+        """Rebuild a profile from a :meth:`to_dict` payload.
+
+        Accepts both the nested ``dimensions`` mapping written by ``to_dict``
+        and flat keys (``{"calibration": 80, ...}``).  Unmeasured dimensions
+        stay ``None`` — a payload without a dimension is *not* zero.
+
+        The snapshot is a point-in-time reading: restoring it re-establishes
+        the last known scores (so a gate that restarts does not fall back to
+        UNCALIBRATED), but it cannot re-create the trial stream behind them.
+        Use :meth:`MetacognitiveProbe.to_dict` for a lossless restore of the
+        probe itself.
+        """
+        dims = data.get("dimensions")
+        if not isinstance(dims, dict):
+            dims = {}
+        values: dict[str, float | None] = {}
+        for name in DIMENSIONS:
+            raw = dims.get(name, data.get(name))
+            values[name] = float(raw) if raw is not None else None
+
+        def _num(key: str, default: float | None) -> float | None:
+            raw = data.get(key)
+            return float(raw) if raw is not None else default
+
+        return cls(
+            **values,
+            trials=int(data.get("trials", 0) or 0),
+            boundary_probes=int(data.get("boundary_probes", 0) or 0),
+            ece=_num("ece", 0.0) or 0.0,
+            meta_auc=_num("meta_auc", None),
+            range_rho=_num("range_rho", None),
+        )
 
 
 @dataclass
@@ -440,3 +502,82 @@ class MetacognitiveProbe:
     def summary(self) -> dict[str, Any]:
         """Compact report suitable for logs, dashboards, and event payloads."""
         return self.profile().to_dict()
+
+    # ── Persistence ─────────────────────────────────────────────
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the probe's full state (trial window + calibrator).
+
+        The profile is only as good as the data behind it: a restarted probe
+        with an empty window returns ``None`` for every dimension until
+        ``min_samples`` new trials arrive, so a consumer (e.g. the delegation
+        gate) is structurally blind for its first ~10 outcomes.  Persisting
+        the windows removes that blind period.
+        """
+        return {
+            "window_size": self._window,
+            "min_samples": self._min_samples,
+            "calibrator": self._calibrator.to_dict(),
+            "trials": [
+                {
+                    "confidence": t.confidence,
+                    "correct": t.correct,
+                    "task_type": t.task_type,
+                    "chain_flag": t.chain_flag,
+                }
+                for t in self._trials
+            ],
+            "boundary": [[known, ok] for known, ok in self._boundary],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MetacognitiveProbe:
+        """Restore a probe from :meth:`to_dict` output.
+
+        The trial and boundary windows are copied verbatim (never replayed
+        through ``record_trial``, which would double-count them in the
+        calibrator).  If the calibrator payload is missing or unreadable the
+        calibrator is rebuilt by replaying the trials, so the restored probe
+        still scores the same dimensions.
+        """
+        window = int(data.get("window_size", 200) or 200)
+        min_samples = int(data.get("min_samples", cls.MIN_SAMPLES) or cls.MIN_SAMPLES)
+        probe = cls(window_size=window, min_samples=min_samples)
+
+        calibrator_data = data.get("calibrator")
+        restored_calibrator = False
+        if isinstance(calibrator_data, dict):
+            try:
+                probe._calibrator = ConfidenceCalibrator.from_dict(calibrator_data)
+                restored_calibrator = True
+            except (KeyError, TypeError, ValueError, AttributeError):
+                # Unreadable payload → fall back to replaying the trials.
+                restored_calibrator = False
+
+        for entry in data.get("trials", []) or []:
+            try:
+                conf = _clamp(float(entry["confidence"]), 0.0, 1.0)
+                correct = bool(entry["correct"])
+                task_type = entry.get("task_type")
+                chain_flag = entry.get("chain_flag")
+            except (KeyError, TypeError, ValueError):
+                continue
+            probe._trials.append(
+                _Trial(
+                    confidence=conf,
+                    correct=correct,
+                    task_type=task_type,
+                    chain_flag=chain_flag,
+                )
+            )
+            if not restored_calibrator:
+                probe._calibrator.record(conf, correct)
+
+        for entry in data.get("boundary", []) or []:
+            try:
+                known, ok = entry
+            except (TypeError, ValueError):
+                continue
+            probe._boundary.append((bool(known), bool(ok)))
+
+        return probe

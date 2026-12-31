@@ -88,6 +88,26 @@ Metacognitive augmentation (iter-035):
   The profile is advisory input, not a second gate: attaching nothing
   reproduces the iter-019 behaviour exactly.
 
+Severity grading and the magnitude channel (iter-036):
+  Membership alone cannot tell a dimension at 5/100 from one at 45/100.
+  ``weak_metacognitive_scores()`` reports (dimension, score) pairs, and the
+  gate grades them:
+
+    - ``metacognitive_severity`` is "none", "weak", or "critical";
+    - "critical" means the weakest structural dimension scores below
+      ``metacognitive_threshold * metacognitive_critical_fraction``
+      (default 0.5 → a score under 25/100);
+    - a critical profile lowers the risk threshold the metacognitive
+      channel uses by one notch (``effective_metacognitive_risk_threshold``,
+      floored at LOW = 1), so a totally blind agent delegates LOW-risk
+      actions as well.  Escalation-only: it can never raise the bar, and
+      ``metacognitive_critical_fraction=0.0`` restores the iter-035
+      membership-only behaviour.
+
+  Each ``DelegationRecord`` now carries ``weak_dimension_scores`` and a
+  ``timestamp`` (epoch seconds) so consumers can order decisions and weigh
+  how weak the dimensions were at the time.
+
 Cross-pillar integration:
   Cognition → Praxis: Calibrator ECE flows through the shared
     confidence_calibrator reference. When Praxis reads the calibrator
@@ -104,6 +124,7 @@ Cross-pillar integration:
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
@@ -182,6 +203,12 @@ class DelegationRecord:
     weak_dimensions: tuple[str, ...] = ()
     #: True when the decision was escalated above what ECE alone would allow.
     escalated: bool = False
+    #: Wall-clock time (epoch seconds) the decision was recorded.  ``0.0``
+    #: means "unset" for payloads written before iteration-036.
+    timestamp: float = 0.0
+    #: The weak dimensions with their scores, weakest first — the magnitude
+    #: channel that lets a consumer weigh a 5/100 against a 45/100.
+    weak_dimension_scores: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +286,7 @@ class DelegationGate:
         metacognitive_profile: Any = None,
         metacognitive_threshold: float = 50.0,
         metacognitive_risk_threshold: int = 2,  # ActionRisk.MODERATE.value
+        metacognitive_critical_fraction: float = 0.5,
     ):
         self._calibrator = calibrator
         self._ece_threshold = ece_threshold
@@ -275,6 +303,7 @@ class DelegationGate:
         self._metacognitive_profile = metacognitive_profile
         self._metacognitive_threshold = metacognitive_threshold
         self._metacognitive_risk_threshold = metacognitive_risk_threshold
+        self._metacognitive_critical_fraction = metacognitive_critical_fraction
         self._total_metacognitive_escalations: int = 0
 
         # Statistics
@@ -327,11 +356,22 @@ class DelegationGate:
     def metacognitive_risk_threshold(self, value: int) -> None:
         self._metacognitive_risk_threshold = max(1, min(4, value))
 
-    def weak_metacognitive_dimensions(self) -> tuple[str, ...]:
-        """Structural dimensions scoring under threshold, weakest first.
+    @property
+    def metacognitive_critical_fraction(self) -> float:
+        """Fraction of ``metacognitive_threshold`` below which a dim is critical."""
+        return self._metacognitive_critical_fraction
 
-        Returns an empty tuple when no profile is attached, when the profile
-        has no measured structural dimensions, or when all are healthy.
+    @metacognitive_critical_fraction.setter
+    def metacognitive_critical_fraction(self, value: float) -> None:
+        self._metacognitive_critical_fraction = max(0.0, min(1.0, float(value)))
+
+    def weak_metacognitive_scores(self) -> tuple[tuple[str, float], ...]:
+        """Structural dimensions under threshold **with their scores**.
+
+        Weakest first.  ``weak_metacognitive_dimensions()`` reports which
+        dimensions are broken; this reports how badly (iter-036 magnitude
+        channel).  Empty tuple when no profile is attached, nothing is
+        measured, or all structural dimensions are healthy.
         """
         profile = self._metacognitive_profile
         if profile is None:
@@ -340,12 +380,53 @@ class DelegationGate:
         if not available:
             return ()
         weak = [
-            (dim, available[dim])
+            (dim, float(available[dim]))
             for dim in STRUCTURAL_DIMENSIONS
             if dim in available and available[dim] < self._metacognitive_threshold
         ]
         weak.sort(key=lambda item: item[1])
-        return tuple(dim for dim, _ in weak)
+        return tuple(weak)
+
+    def weak_metacognitive_dimensions(self) -> tuple[str, ...]:
+        """Structural dimensions scoring under threshold, weakest first.
+
+        Returns an empty tuple when no profile is attached, when the profile
+        has no measured structural dimensions, or when all are healthy.
+        """
+        return tuple(dim for dim, _ in self.weak_metacognitive_scores())
+
+    @property
+    def metacognitive_severity(self) -> str:
+        """How bad the weakest structural dimension is: none / weak / critical.
+
+        ``critical`` means the weakest dimension scores below
+        ``metacognitive_threshold * metacognitive_critical_fraction``
+        (default: half the threshold — e.g. vigilance < 25/100, meaning
+        confidence ranks correct answers barely above chance).  A dimension
+        that is *totally* broken is a different claim than one that is
+        merely below par, and the gate acts differently on the two.
+        """
+        scores = self.weak_metacognitive_scores()
+        if not scores:
+            return "none"
+        hairline = self._metacognitive_threshold * self._metacognitive_critical_fraction
+        if self._metacognitive_critical_fraction > 0.0 and scores[0][1] < hairline:
+            return "critical"
+        return "weak"
+
+    @property
+    def effective_metacognitive_risk_threshold(self) -> int:
+        """Risk threshold the metacognitive channel actually uses.
+
+        ``metacognitive_risk_threshold`` normally.  When the weakest
+        structural dimension is ``critical`` the threshold drops one notch
+        (never below LOW = 1), so a totally blind agent delegates even
+        LOW-risk actions.  Escalation-only: it can only lower the bar.
+        """
+        base = self._metacognitive_risk_threshold
+        if self.metacognitive_severity == "critical":
+            return max(1, base - 1)
+        return base
 
     @property
     def ece_threshold(self) -> float:
@@ -447,6 +528,10 @@ class DelegationGate:
              - risk >= metacognitive_risk_threshold → DELEGATE
           5. For modes 2/3 the threshold is min(mode threshold,
              metacognitive_risk_threshold) when a structural dimension is weak.
+          6. Severity grading (iter-036): when the weakest structural
+             dimension is "critical" (below metacognitive_threshold *
+             metacognitive_critical_fraction), the metacognitive channel's
+             risk threshold drops one notch, floored at LOW (1).
 
         TRIVIAL risk (0) is always EXECUTE — no point delegating
         a no-side-effect action.
@@ -460,7 +545,10 @@ class DelegationGate:
         """
         self._total_checks += 1
         calibration_mode = self.compute_calibration_mode()
-        weak = self.weak_metacognitive_dimensions()
+        weak_scores = self.weak_metacognitive_scores()
+        weak = tuple(dim for dim, _ in weak_scores)
+        severity = self.metacognitive_severity
+        risk_threshold = self.effective_metacognitive_risk_threshold
         mode = calibration_mode
         escalated = False
 
@@ -489,23 +577,23 @@ class DelegationGate:
             reason = f"moderate miscalibration — gate open"
         elif mode == DelegationMode.METACOGNITIVELY_BLIND:
             weak_list = ", ".join(weak)
-            if risk_value >= self._metacognitive_risk_threshold:
+            if risk_value >= risk_threshold:
                 decision = DelegationDecision.DELEGATE
                 reason = (
-                    f"metacognitively blind ({weak_list} < {self._metacognitive_threshold:g})"
-                    f" + risk_value={risk_value} ≥ {self._metacognitive_risk_threshold}"
+                    f"metacognitively blind ({severity}: {weak_list} < {self._metacognitive_threshold:g})"
+                    f" + risk_value={risk_value} ≥ {risk_threshold}"
                     f" — delegate despite {calibration_mode.name} ECE"
                 )
             else:
                 decision = DelegationDecision.EXECUTE
                 reason = (
-                    f"metacognitively blind ({weak_list}) but risk_value={risk_value}"
-                    f" < {self._metacognitive_risk_threshold} — execute"
+                    f"metacognitively blind ({severity}: {weak_list}) but risk_value={risk_value}"
+                    f" < {risk_threshold} — execute"
                 )
         elif mode == DelegationMode.OVERCONFIDENT:
             threshold = self._overconfident_risk_threshold
             if weak:
-                threshold = min(threshold, self._metacognitive_risk_threshold)
+                threshold = min(threshold, risk_threshold)
                 escalated = threshold < self._overconfident_risk_threshold
             if risk_value >= threshold:
                 decision = DelegationDecision.DELEGATE
@@ -522,7 +610,7 @@ class DelegationGate:
         elif mode == DelegationMode.UNDERCONFIDENT:
             threshold = self._underconfident_risk_threshold
             if weak:
-                threshold = min(threshold, self._metacognitive_risk_threshold)
+                threshold = min(threshold, risk_threshold)
                 escalated = threshold < self._underconfident_risk_threshold
             if risk_value >= threshold:
                 decision = DelegationDecision.DELEGATE
@@ -572,6 +660,8 @@ class DelegationGate:
             reason=reason,
             weak_dimensions=weak,
             escalated=escalated and decision == DelegationDecision.DELEGATE,
+            timestamp=time.time(),
+            weak_dimension_scores=weak_scores,
         )
         self._records.append(record)
 
@@ -725,12 +815,20 @@ class DelegationGate:
             "min_predictions": self._min_predictions,
             "overconfident_risk_threshold": self._overconfident_risk_threshold,
             "underconfident_risk_threshold": self._underconfident_risk_threshold,
-            # Metacognitive augmentation (iter-035)
+            # Metacognitive augmentation (iter-035, magnitudes iter-036)
             "metacognitive_attached": self._metacognitive_profile is not None,
             "weak_metacognitive_dimensions": list(self.weak_metacognitive_dimensions()),
+            "weak_metacognitive_scores": [
+                [dim, round(score, 2)] for dim, score in self.weak_metacognitive_scores()
+            ],
+            "metacognitive_severity": self.metacognitive_severity,
             "metacognitive_escalations": self._total_metacognitive_escalations,
             "metacognitive_threshold": self._metacognitive_threshold,
             "metacognitive_risk_threshold": self._metacognitive_risk_threshold,
+            "metacognitive_risk_threshold_effective": (
+                self.effective_metacognitive_risk_threshold
+            ),
+            "metacognitive_critical_fraction": self._metacognitive_critical_fraction,
             # Outcome tracking stats (iter-020)
             "total_outcomes_recorded": self._total_outcomes_recorded,
             "total_successful_delegations": self._total_successful_delegations,
@@ -767,6 +865,7 @@ class DelegationGate:
             "outcome_window": self._outcome_window,
             "metacognitive_threshold": self._metacognitive_threshold,
             "metacognitive_risk_threshold": self._metacognitive_risk_threshold,
+            "metacognitive_critical_fraction": self._metacognitive_critical_fraction,
             "total_checks": self._total_checks,
             "total_delegated": self._total_delegated,
             "total_executed": self._total_executed,
@@ -789,6 +888,10 @@ class DelegationGate:
                     "reason": r.reason,
                     "weak_dimensions": list(r.weak_dimensions),
                     "escalated": r.escalated,
+                    "timestamp": r.timestamp,
+                    "weak_dimension_scores": [
+                        [dim, score] for dim, score in r.weak_dimension_scores
+                    ],
                 }
                 for r in self._records
             ],
@@ -833,6 +936,9 @@ class DelegationGate:
             metacognitive_risk_threshold=int(
                 data.get("metacognitive_risk_threshold", 2)
             ),
+            metacognitive_critical_fraction=float(
+                data.get("metacognitive_critical_fraction", 0.5)
+            ),
         )
 
         # Restore initial threshold (for reset)
@@ -872,6 +978,11 @@ class DelegationGate:
                     reason=r_data.get("reason", ""),
                     weak_dimensions=tuple(r_data.get("weak_dimensions", ())),
                     escalated=bool(r_data.get("escalated", False)),
+                    timestamp=float(r_data.get("timestamp", 0.0) or 0.0),
+                    weak_dimension_scores=tuple(
+                        (str(dim), float(score))
+                        for dim, score in (r_data.get("weak_dimension_scores") or ())
+                    ),
                 )
                 gate._records.append(record)
             except (KeyError, ValueError):
