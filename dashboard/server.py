@@ -53,6 +53,7 @@ from isonome.mneme.pillar import MnemePillar
 from isonome.equilibrium.velocity import TensionVelocityTracker
 from isonome.equilibrium.event_log import TensionEventLog, TensionEventType
 from isonome.equilibrium import AdaptiveDampingController
+from isonome.equilibrium.fleet import FleetTensionView
 from isonome.equilibrium.health import EquilibriumHealthScore
 from isonome.equilibrium.convergence import ConvergenceDetector
 from isonome.types import Task
@@ -764,6 +765,11 @@ class LiveAgent:
 FLEET_COUPLING_W = 0.0
 FLEET_STUCK_STRESS = 0.15   # agent stress at/above which it is "not settled"
 FLEET_HIDDEN_GAP = 0.10     # mean-vs-worst gap that counts as a hidden outlier
+#: Viability bound for the shared medium: |deviation| = 1.0 means the axis is
+#: pinned on one of its poles (positions live in [-1, 1]).  Ω_a = mean|dev|/1.0
+#: so Ω_a >= 1.0 only when every member is pinned; that is a load reading, not
+#: a direction.  Same default the framework FleetTensionView uses.
+FLEET_ENVELOPE = 1.0
 
 
 def _fleet_row(agent: IsonomeAgent) -> dict[str, Any]:
@@ -820,10 +826,15 @@ def extract_fleet_state(
     worst_stress = agent_stresses[worst_idx] if worst_idx is not None else 0.0
 
     stuck = [r["name"] for r in rows if r["stress"] >= FLEET_STUCK_STRESS]
+    hidden_gap = worst_stress - mean_stress
+    # `mean_hides_worst` is the gap rule (a bool, matching the framework's
+    # FleetTensionView stress flag); `hidden_outlier` also fires when the mean
+    # is below the stuck threshold while the worst agent is above it.
+    mean_hides_worst = bool(n) and hidden_gap >= FLEET_HIDDEN_GAP
     hidden_outlier = bool(
         n and (
             (worst_stress >= FLEET_STUCK_STRESS and mean_stress < FLEET_STUCK_STRESS)
-            or (worst_stress - mean_stress) >= FLEET_HIDDEN_GAP
+            or mean_hides_worst
         )
     )
 
@@ -862,6 +873,96 @@ def extract_fleet_state(
         per_axis[a]["selected"] = a in selected
         per_axis[a]["slow_weight"] = (raw_w[a] / total_w) if total_w > 0 else 0.0
 
+    # ── framework surface: consume isonome.equilibrium.fleet.FleetTensionView ──
+    # Since iteration-038 the framework owns the fleet aggregate (Ω medium
+    # saturation, signed fleet_deviation, slow-mode weighted deviation,
+    # reciprocal identity health).  The dashboard no longer re-derives those
+    # numbers on its own: it builds the frozen view over the same agents with
+    # the slow-mode weights computed above and reports it next to its own
+    # per-agent table, plus an explicit agreement check so the two surfaces
+    # cannot silently drift.
+    framework_view = FleetTensionView.from_agents(
+        agents,
+        coupling_w=FLEET_COUPLING_W,
+        envelope=FLEET_ENVELOPE,
+        axis_weights={a: per_axis[a]["slow_weight"] for a in axis_ids},
+    ).summary()
+    fw_axes = framework_view["per_axis"]
+    for a in axis_ids:
+        fa = fw_axes.get(a, {})
+        per_axis[a]["fleet_deviation"] = float(fa.get("fleet_deviation", 0.0))
+        per_axis[a]["medium_saturation"] = float(fa.get("medium_saturation", 0.0))
+        per_axis[a]["saturation_exceeded"] = bool(fa.get("saturation_exceeded", False))
+
+    fw_stress = framework_view["stress"]
+    fw_reciprocal = framework_view["reciprocal"]
+    # Worst-agent id from the framework is the label of the max-stress snapshot:
+    # compare it against the dashboard's worst_agent_id (both are agent ids).
+    fw_worst_agent = None
+    if fw_stress["per_agent"]:
+        fw_worst_agent = max(fw_stress["per_agent"],
+                             key=lambda k: fw_stress["per_agent"][k])
+    per_axis_worst_agrees = all(
+        abs(float(fw_axes.get(a, {}).get("worst_deviation", 0.0))
+            - float(per_axis[a]["worst_drift"])) <= 1e-9
+        for a in axis_ids
+    )
+    framework = {
+        "source": "isonome.equilibrium.fleet.FleetTensionView",
+        "mode": framework_view["mode"],
+        "behaviour_changes": framework_view["behaviour_changes"],
+        "coupling_w": float(framework_view["coupling_w"]),
+        "envelope": FLEET_ENVELOPE,
+        "n_snapshots": framework_view["n_snapshots"],
+        "weights_source": framework_view["weights_source"],
+        "plain_mean_equivalent": framework_view["plain_mean_equivalent"],
+        "weighted_deviation": float(framework_view["weighted_deviation"]),
+        "max_medium_saturation": max(
+            (per_axis[a]["medium_saturation"] for a in axis_ids), default=0.0
+        ),
+        "saturation_exceeded_axes": framework_view["diagnostics"][
+            "saturation_exceeded_axes"
+        ],
+        "hidden_outlier_axes": framework_view["diagnostics"]["hidden_outlier_axes"],
+        "missing_axis_contributors": framework_view["diagnostics"][
+            "missing_axis_contributors"
+        ],
+        "stress": {
+            "mean_stress": float(fw_stress["mean_stress"]),
+            "worst_stress": float(fw_stress["worst_stress"]),
+            "worst_agent_id": fw_worst_agent,
+            "hidden_gap": float(fw_stress["hidden_gap"]),
+            "mean_hides_worst": bool(fw_stress["mean_hides_worst"]),
+            "per_agent": dict(fw_stress["per_agent"]),
+        },
+        "reciprocal": {
+            "n_agents": fw_reciprocal["n_agents"],
+            "reciprocal": float(fw_reciprocal["reciprocal"]),
+            "agent_ids_unique": bool(fw_reciprocal["agent_ids_unique"]),
+            "unidentified_snapshots": fw_reciprocal["unidentified_snapshots"],
+            "skipped_agents": fw_reciprocal["skipped_agents"],
+            "stale_dropped": fw_reciprocal["stale_dropped"],
+        },
+        "agreement": {
+            "mean_stress": bool(abs(float(fw_stress["mean_stress"]) - mean_stress) <= 1e-9),
+            "worst_stress": bool(abs(float(fw_stress["worst_stress"]) - worst_stress) <= 1e-9),
+            "worst_agent": bool(n == 0 or fw_worst_agent == (
+                rows[worst_idx]["agent_id"] if worst_idx is not None else None
+            )),
+            "per_axis_worst": bool(per_axis_worst_agrees),
+        },
+        "phase1": {
+            "status": "descriptive_only",
+            "predicts_next_oscillator": False,
+            "note": (
+                "measured in iteration-038: the fleet view's worst-agent pick "
+                "agrees with argmin health_score on 100% of windows and is "
+                "anti-predictive of the next oscillator (0.20-0.21 vs 0.33 "
+                "chance); this is a current-state diagnostic, not a forecast"
+            ),
+        },
+    }
+
     return {
         "mode": "observation_only",
         "coupling_w": FLEET_COUPLING_W,
@@ -878,6 +979,7 @@ def extract_fleet_state(
             "stuck_stress": FLEET_STUCK_STRESS,
             "hidden_gap": FLEET_HIDDEN_GAP,
             "median_reversal_rate": median_rate,
+            "envelope": FLEET_ENVELOPE,
         },
         "agents": rows,
         "per_axis": per_axis,
@@ -887,7 +989,9 @@ def extract_fleet_state(
         "worst_agent": rows[worst_idx]["name"] if worst_idx is not None else None,
         "worst_agent_id": rows[worst_idx]["agent_id"] if worst_idx is not None else None,
         "hidden_outlier": hidden_outlier,
-        "mean_hides_worst": (worst_stress - mean_stress),
+        "hidden_gap": hidden_gap,
+        "mean_hides_worst": mean_hides_worst,
+        "framework": framework,
         "stuck_agents": stuck,
         "n_stuck": len(stuck),
         "settled_agents": [r["name"] for r in rows if r["stress"] < FLEET_STUCK_STRESS],

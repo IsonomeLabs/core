@@ -110,6 +110,43 @@ weight is ever reported).
   keeps the tick history (mean/worst stress, last 60 ticks) and per-agent
   settled streaks that the panel reads.
 
+#### Framework surface (`state["framework"]`, iteration-038)
+
+Since iteration-038 the framework owns the fleet aggregate
+(`isonome.equilibrium.fleet.FleetTensionView`). The dashboard no longer
+re-derives it: `extract_fleet_state` builds the frozen view over the same
+agents with `coupling_w=0.0`, `envelope=1.0` (|deviation| = 1.0 is a pole on
+the axis's [-1, 1] range) and the slow-mode weights from the table above, and
+reports it beside the per-agent table.
+
+- `max_medium_saturation` / per-axis `medium_saturation` (Ω_a):
+  `mean|deviation| / envelope`, *unsigned* load on the shared medium. Ω ≥ 1.0
+  (`saturation_exceeded`, `saturation_exceeded_axes`) means every member's
+  mean deviation is at/over the viability bound — unsigned load, not a
+  direction. Panel shows `MEDIUM Ω max` and a `MEDIUM SATURATED` warning.
+- `weighted_deviation`: |fleet_deviation| weighted over the slow-mode axis
+  subset (`weights_source: "caller"`, `plain_mean_equivalent: false`). The
+  signed per-axis `fleet_deviation` is carried per axis and is *not* Ω: two
+  agents on opposite poles have fleet_deviation ≈ 0 and Ω ≈ 1.
+- `reciprocal`: identity health (distinct identified agents / snapshots,
+  `agent_ids_unique`, `unidentified_snapshots`, `skipped_agents`,
+  `stale_dropped`).
+- `stress`: mean/worst stress, worst agent id, `hidden_gap`, and the
+  framework's `mean_hides_worst` bool, plus `per_agent` stresses.
+- `agreement`: four booleans pinning the dashboard aggregate to the framework
+  one on the same agents (mean stress, worst stress, worst agent id, per-axis
+  worst deviation). The panel renders `FleetTensionView · agrees N/4`; the
+  tests assert 4/4.
+- `phase1`: `status: "descriptive_only"`, `predicts_next_oscillator: false` —
+  the fleet view's worst-agent pick equals argmin health_score on 100% of
+  measured windows and is anti-predictive of the next oscillator
+  (0.20–0.21 vs 0.33 chance, iteration-038). The panel badge reads
+  `DESCRIPTIVE ONLY, NOT A FORECAST`.
+- `mean_hides_worst` is now a *bool* (gap ≥ `hidden_gap` threshold) matching
+  the framework; the gap number moved to `hidden_gap` (was `mean_hides_worst`
+  in the pre-038 payload). `hidden_outlier` remains the wider warning flag
+  (gap rule OR worst ≥ stuck threshold > mean).
+
 ## Architecture
 
 - **`server.py`**: Python HTTP server using stdlib. Extracts state from

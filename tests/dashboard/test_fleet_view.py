@@ -20,6 +20,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from dashboard.server import (  # noqa: E402
     FLEET_COUPLING_W,
+    FLEET_ENVELOPE,
     FLEET_STUCK_STRESS,
     Fleet,
     LiveAgent,
@@ -152,9 +153,10 @@ def test_stuck_agent_is_surfaced_while_mean_stays_lower(two_agents):
     assert state["worst_agent_stress"] > state["fleet_mean_stress"]
     assert "beta" in state["stuck_agents"]
     assert state["n_stuck"] == len(state["stuck_agents"])
-    assert state["mean_hides_worst"] == pytest.approx(
+    assert state["hidden_gap"] == pytest.approx(
         state["worst_agent_stress"] - state["fleet_mean_stress"]
     )
+    assert isinstance(state["mean_hides_worst"], bool)
 
 
 def test_per_axis_attribution_names_the_outlier(two_agents):
@@ -324,3 +326,173 @@ def test_dashboard_html_fleet_panel_present():
     assert "async function fetchFleet" in html
     assert 'fetch("/api/fleet")' in html
     assert "OBSERVATION ONLY" in html
+
+
+# ── Framework surface: consumes FleetTensionView (iteration-038) ──
+
+
+def test_framework_block_is_present_and_read_only(two_agents):
+    state = extract_fleet_state(two_agents)
+    fw = state["framework"]
+    assert fw["source"] == "isonome.equilibrium.fleet.FleetTensionView"
+    assert fw["mode"] == "observation_only"
+    assert fw["behaviour_changes"] is False
+    assert fw["coupling_w"] == 0.0
+    assert fw["envelope"] == FLEET_ENVELOPE
+    assert fw["n_snapshots"] == 2
+
+
+def test_framework_agrees_with_dashboard_on_stress_and_attribution(two_agents):
+    push_bias(two_agents[1], "explore_exploit", 1.0, 25)
+    state = extract_fleet_state(two_agents)
+    fw = state["framework"]
+    agree = fw["agreement"]
+    assert agree == {
+        "mean_stress": True,
+        "worst_stress": True,
+        "worst_agent": True,
+        "per_axis_worst": True,
+    }
+    assert fw["stress"]["mean_stress"] == pytest.approx(state["fleet_mean_stress"])
+    assert fw["stress"]["worst_stress"] == pytest.approx(state["worst_agent_stress"])
+    assert fw["stress"]["worst_agent_id"] == state["worst_agent_id"]
+    assert fw["stress"]["worst_agent_id"] == str(two_agents[1].identity.id)
+    assert fw["stress"]["hidden_gap"] == pytest.approx(state["hidden_gap"])
+    assert fw["stress"]["mean_hides_worst"] is state["mean_hides_worst"]
+
+
+def test_mean_hides_worst_is_a_bool_matching_the_gap_rule(two_agents):
+    push_bias(two_agents[1], "explore_exploit", 1.0, 25)
+    state = extract_fleet_state(two_agents)
+    assert state["mean_hides_worst"] is (
+        state["hidden_gap"] >= state["thresholds"]["hidden_gap"]
+    )
+    assert state["hidden_gap"] == pytest.approx(
+        state["worst_agent_stress"] - state["fleet_mean_stress"]
+    )
+
+
+def test_framework_weighted_deviation_uses_slow_mode_weights(two_agents):
+    state = extract_fleet_state(two_agents)
+    fw = state["framework"]
+    assert fw["weights_source"] == "caller"
+    assert fw["plain_mean_equivalent"] is False
+    expected = sum(
+        pa["slow_weight"] * abs(pa["fleet_deviation"])
+        for pa in state["per_axis"].values()
+    )
+    assert fw["weighted_deviation"] == pytest.approx(expected)
+    # fast axes carry zero weight, slow axes positive
+    for axis_id, pa in state["per_axis"].items():
+        if pa["selected"]:
+            assert pa["slow_weight"] > 0.0
+        else:
+            assert pa["slow_weight"] == 0.0
+
+
+def test_medium_saturation_is_mean_abs_dev_over_envelope(two_agents):
+    push_bias(two_agents[1], "explore_exploit", 1.0, 25)
+    state = extract_fleet_state(two_agents)
+    devs = [
+        abs(row["axes"]["explore_exploit"]["drift"]) for row in state["agents"]
+    ]
+    expected = (sum(devs) / len(devs)) / FLEET_ENVELOPE
+    pa = state["per_axis"]["explore_exploit"]
+    assert pa["medium_saturation"] == pytest.approx(expected)
+    assert pa["medium_saturation"] < 1.0
+    assert pa["saturation_exceeded"] is False
+    assert state["framework"]["max_medium_saturation"] == pytest.approx(
+        max(x["medium_saturation"] for x in state["per_axis"].values())
+    )
+    assert state["framework"]["saturation_exceeded_axes"] == []
+
+
+def test_medium_saturation_exceeded_when_every_member_is_pinned(two_agents):
+    for agent in two_agents:
+        push_bias(agent, "explore_exploit", 1.0, 40)
+        axis = agent.engine._axes["explore_exploit"]
+        # Hold the set point at 0 so |deviation| = 1.0 (a pole) after the
+        # feedback's default-position learning would otherwise pull it in.
+        agent.engine._axes["explore_exploit"] = axis.model_copy(
+            update={"default_position": 0.0}
+        )
+    state = extract_fleet_state(two_agents)
+    pa = state["per_axis"]["explore_exploit"]
+    assert pa["medium_saturation"] == pytest.approx(1.0)
+    assert pa["saturation_exceeded"] is True
+    fw = state["framework"]
+    assert fw["saturation_exceeded_axes"] == ["explore_exploit"]
+    assert fw["max_medium_saturation"] == pytest.approx(1.0)
+    # Signed fleet deviation is separate from the unsigned saturation.
+    assert pa["fleet_deviation"] == pytest.approx(1.0)
+    assert pa["mean_drift"] == pytest.approx(1.0)
+
+
+def test_signed_fleet_deviation_is_not_the_unsigned_saturation(two_agents):
+    """Opposite excursions: signed deviation stays small while load is large."""
+    push_bias(two_agents[0], "explore_exploit", 1.0, 20)
+    push_bias(two_agents[1], "explore_exploit", -1.0, 20)
+    state = extract_fleet_state(two_agents)
+    pa = state["per_axis"]["explore_exploit"]
+    assert pa["mean_drift"] > 0.5
+    assert pa["medium_saturation"] == pytest.approx(pa["mean_drift"] / FLEET_ENVELOPE)
+    # Signed fleet deviation cancels the two opposite excursions; the unsigned
+    # saturation does not.  Some residual comes from each member's own
+    # default-position learning drifting apart, so only require much smaller.
+    assert abs(pa["fleet_deviation"]) < pa["medium_saturation"] / 2.0
+
+
+def test_reciprocal_block_mirrors_identity_health(two_agents):
+    state = extract_fleet_state(two_agents)
+    rec = state["framework"]["reciprocal"]
+    assert rec["n_agents"] == 2
+    assert rec["reciprocal"] == pytest.approx(1.0)
+    assert rec["agent_ids_unique"] is True
+    assert rec["unidentified_snapshots"] == 0
+    assert rec["skipped_agents"] == 0
+    assert rec["stale_dropped"] == 0
+
+
+def test_duplicate_ids_make_framework_reciprocal_non_unique(two_agents):
+    alias = two_agents[0]
+    state = extract_fleet_state([alias, alias])
+    rec = state["framework"]["reciprocal"]
+    assert rec["agent_ids_unique"] is False
+    assert rec["reciprocal"] == pytest.approx(0.5)
+
+
+def test_phase1_verdict_is_descriptive_only(two_agents):
+    fw = extract_fleet_state(two_agents)["framework"]
+    assert fw["phase1"]["status"] == "descriptive_only"
+    assert fw["phase1"]["predicts_next_oscillator"] is False
+    assert "anti-predictive" in fw["phase1"]["note"]
+
+
+def test_empty_fleet_framework_block_is_safe():
+    state = extract_fleet_state([])
+    fw = state["framework"]
+    assert fw["n_snapshots"] == 0
+    assert fw["max_medium_saturation"] == 0.0
+    assert fw["saturation_exceeded_axes"] == []
+    assert fw["stress"]["worst_agent_id"] is None
+    assert all(fw["agreement"].values())
+
+
+def test_thresholds_report_envelope(two_agents):
+    state = extract_fleet_state(two_agents)
+    assert state["thresholds"]["envelope"] == FLEET_ENVELOPE
+
+
+def test_dashboard_html_renders_framework_omega(two_agents):
+    html = _DASHBOARD_HTML.read_text()
+    for needle in (
+        'id="fleet-omega"',
+        'id="fleet-wdev"',
+        'id="fleet-fw"',
+        "max_medium_saturation",
+        "fleet_deviation",
+        "MEDIUM SATURATED",
+        "DESCRIPTIVE ONLY, NOT A FORECAST",
+        "fleet-omega-bad",
+    ):
+        assert needle in html, needle

@@ -1946,6 +1946,10 @@
 .fleet-status-badge.fleet-status-ok { border-color: var(--accent-green); color: var(--accent-green); }
 .fleet-status-badge.fleet-status-stuck { border-color: var(--accent-red); color: var(--accent-red); }
 .fleet-note { margin-top: 6px; font-size: 9px; color: var(--text-dim); font-style: italic; }
+.fleet-mode-badge.fleet-mode-descriptive { border-color: var(--border-bright); color: var(--text-dim); }
+.fleet-axis-chip .fleet-omega { color: var(--text-dim); }
+.fleet-axis-chip .fleet-omega.fleet-omega-bad { color: var(--accent-red); }
+.fleet-sat-bad { color: var(--accent-red); }
 
 /* ── Responsive ──────────────────────────────────────── */
 @media (max-width: 900px) {
@@ -2130,6 +2134,9 @@
       <span>WORST AGENT: <strong id="fleet-worst-agent">--</strong> <strong id="fleet-worst-stress">0.000</strong></span>
       <span>STUCK: <strong id="fleet-stuck">0</strong></span>
       <span>IDS: <strong id="fleet-ids-ok">--</strong></span>
+      <span title="medium saturation: mean |deviation| / envelope (1.0 = every member pinned on a pole)">MEDIUM &Omega; max: <strong id="fleet-omega">0.00</strong></span>
+      <span title="FleetTensionView.weighted_deviation over the slow-mode axis subset">SLOW-WEIGHT DEV: <strong id="fleet-wdev">0.000</strong></span>
+      <span>FRAMEWORK: <strong id="fleet-fw">--</strong></span>
     </div>
     <div class="fleet-warning" id="fleet-warning" style="display:none;"></div>
     <div class="fleet-axis-list" id="fleet-axis-list"></div>
@@ -4213,6 +4220,22 @@ function renderFleet(f) {
   idsEl.textContent = f.agent_ids_unique ? "UNIQUE" : "DUPLICATE";
   idsEl.style.color = f.agent_ids_unique ? "var(--accent-green)" : "var(--accent-red)";
 
+  const fw = f.framework || {};
+  const fwStress = fw.stress || {};
+  const fwAgree = fw.agreement || {};
+  const omegaEl = document.getElementById("fleet-omega");
+  const omegaMax = Number(fw.max_medium_saturation || 0);
+  omegaEl.textContent = omegaMax.toFixed(2);
+  omegaEl.className = (fw.saturation_exceeded_axes || []).length ? "fleet-sat-bad" : "";
+  document.getElementById("fleet-wdev").textContent =
+    Number(fw.weighted_deviation || 0).toFixed(3) +
+    ((fw.plain_mean_equivalent) ? " (plain mean)" : " (slow-mode)");
+  const agreeCount = ["mean_stress", "worst_stress", "worst_agent", "per_axis_worst"]
+    .filter(k => fwAgree[k]).length;
+  const fwEl = document.getElementById("fleet-fw");
+  fwEl.textContent = fw.source ? ("FleetTensionView · agrees " + agreeCount + "/4") : "absent";
+  fwEl.style.color = agreeCount === 4 ? "var(--accent-green)" : "var(--accent-amber)";
+
   const mode = document.getElementById("fleet-mode");
   if (Number(f.coupling_w || 0) === 0) {
     mode.textContent = "OBSERVATION ONLY · coupling_w 0.00";
@@ -4221,13 +4244,24 @@ function renderFleet(f) {
     mode.textContent = "COUPLED · w " + Number(f.coupling_w).toFixed(2);
     mode.className = "fleet-mode-badge fleet-mode-coupling";
   }
+  if ((fw.phase1 || {}).status === "descriptive_only") {
+    mode.textContent += " · DESCRIPTIVE ONLY, NOT A FORECAST";
+    mode.className += " fleet-mode-descriptive";
+  }
 
   const warn = document.getElementById("fleet-warning");
-  if (f.hidden_outlier) {
+  if ((fw.saturation_exceeded_axes || []).length) {
+    warn.style.display = "block";
+    warn.textContent = "MEDIUM SATURATED — \u03a9 \u2265 1.00 on " +
+      fw.saturation_exceeded_axes.map(fleetShortAxis).join(", ") +
+      " (every member\u2019s mean deviation \u2265 envelope " +
+      Number(fw.envelope || 1).toFixed(2) +
+      "): the shared medium is fully loaded on those axes. \u03a9 is unsigned load, not a direction.";
+  } else if (f.hidden_outlier) {
     warn.style.display = "block";
     warn.textContent = "MEAN HIDES AN OUTLIER — fleet mean " +
       Number(f.fleet_mean_stress).toFixed(3) + " vs worst agent " + f.worst_agent + " " +
-      Number(f.worst_agent_stress).toFixed(3) + " (gap +" + Number(f.mean_hides_worst || 0).toFixed(3) +
+      Number(f.worst_agent_stress).toFixed(3) + " (gap +" + Number(f.hidden_gap || 0).toFixed(3) +
       "). Plain mean is a rank-1 projector: read worst-agent attribution and per-axis spread.";
   } else if ((f.stuck_agents || []).length) {
     warn.style.display = "block";
@@ -4246,14 +4280,19 @@ function renderFleet(f) {
     const pa = perAxis[a] || {};
     const w = Number(pa.slow_weight || 0);
     const sel = pa.selected ? " fleet-axis-selected" : "";
+    const om = Number(pa.medium_saturation || 0);
+    const omCls = pa.saturation_exceeded ? " fleet-omega-bad" : "";
     return '<span class="fleet-axis-chip' + sel + '" title="' +
       "spread " + Number(pa.spread || 0).toFixed(3) + ", worst " + (pa.worst_agent || "--") +
-      ", reversal " + Number(pa.mean_reversal_rate || 0).toFixed(3) + '">' +
+      ", reversal " + Number(pa.mean_reversal_rate || 0).toFixed(3) +
+      ", fleet_deviation " + Number(pa.fleet_deviation || 0).toFixed(3) +
+      ", medium saturation \u03a9 " + om.toFixed(3) + '">' +
       '<span>' + fleetShortAxis(a) + '</span>' +
       '<span class="fleet-weight-track"><span class="fleet-weight-fill" style="width:' +
       (100 * w / maxWeight).toFixed(0) + '%"></span></span>' +
       '<span>' + w.toFixed(2) + '</span>' +
       '<span>spread ' + Number(pa.spread || 0).toFixed(2) + '</span>' +
+      '<span class="fleet-omega' + omCls + '">\u03a9 ' + om.toFixed(2) + '</span>' +
       '</span>';
   }).join("");
 
@@ -4290,7 +4329,13 @@ function renderFleet(f) {
   }).join("");
 
   document.getElementById("fleet-note").textContent =
-    (f.note || "") + " · selected slow-mode axes: " + (f.selected_axes || []).map(fleetShortAxis).join(", ");
+    (f.note || "") + " · selected slow-mode axes: " + (f.selected_axes || []).map(fleetShortAxis).join(", ") +
+    (fw.source
+      ? " · framework " + fw.source + ": \u03a9_max " + omegaMax.toFixed(2) +
+        ", slow-weight deviation " + Number(fw.weighted_deviation || 0).toFixed(3) +
+        ", reciprocal " + Number((fw.reciprocal || {}).reciprocal || 0).toFixed(2) +
+        " · " + ((fw.phase1 || {}).note || "")
+      : "");
 }
 
 fetchState();
