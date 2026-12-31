@@ -21,6 +21,7 @@ import math
 import random
 import shutil
 import socket
+import statistics
 import sys
 import tempfile
 import threading
@@ -60,6 +61,125 @@ from isonome.types import Task
 
 
 # ── Agent State Extractor ────────────────────────────────────────
+
+#: Retention horizon below which an entry counts as "expiring soon" (seconds).
+EXPIRING_SOON_SECONDS = 300.0
+#: Age of the stalest decay anchor past which decay is reported as stale (seconds).
+#: A bound pillar consolidates once per tick, so on a live 1 s dashboard the
+#: stalest anchor is well under a second; 30 s means consolidation stopped.
+DECAY_STALE_SECONDS = 30.0
+
+
+def _mneme_retention(
+    mm: Any,
+    *,
+    now: float | None = None,
+    engine_bound: bool | None = None,
+) -> dict[str, Any]:
+    """Retention view over the three memory tiers (DEP-015, DEP-016).
+
+    Decay is *incremental* (iteration-040): an entry's ``strength`` is as of
+    ``entry.decay_anchor()`` (``last_decayed``, or ``last_rehearsed`` for a
+    fresh / pre-DEP-015 entry) and ``forget(t)`` charges only ``t - anchor``.
+    Time-to-prune is therefore predicted from the anchor and the effective
+    half-life (``base_half_life * 1.5**rehearsals``) — never from how many
+    times ``forget()`` was called.
+
+    ``engine_bound`` reports whether the pillar is bound to the agent engine
+    (iteration-041). An unbound pillar still consolidates through the
+    ``process_queued`` fallback, but it never runs ``_on_equilibrium_sync``, so
+    it gets no momentum-aware threshold modulation, no cross-pillar modulation
+    and emits no stress-reactive feedback. Decay liveness is ``decay_stale``:
+    a live loop refreshes every anchor once per tick, so a stale anchor means
+    consolidation stopped for reasons the panel cannot see from here.
+    """
+    now = time.time() if now is None else now
+    threshold = float(getattr(mm, "FORGET_THRESHOLD", 0.05))
+    collections = [
+        ("working", getattr(mm, "_working", None) or {}),
+        ("episodic", getattr(mm, "_episodic", None) or {}),
+        ("semantic", getattr(mm, "_semantic", None) or {}),
+    ]
+
+    def _predict(entry: Any) -> tuple[float, float, float, float]:
+        """(half_life_s, ttl_s, anchor, lag_s) for one entry at ``now``."""
+        half_life = float(entry.base_half_life) * (1.5 ** int(entry.rehearsal_count))
+        if half_life <= 0 or entry.strength <= threshold:
+            ttl = 0.0
+        else:
+            ttl = half_life * math.log2(entry.strength / threshold)
+        anchor = float(entry.decay_anchor()) if hasattr(entry, "decay_anchor") else float(entry.last_rehearsed)
+        return half_life, max(0.0, ttl), anchor, max(0.0, now - anchor)
+
+    tiers: dict[str, dict[str, Any]] = {}
+    weakest: list[dict[str, Any]] = []
+    all_entries = 0
+    anchored_entries = 0
+    stalest_lag = 0.0
+    max_pending_loss = 0.0
+
+    for name, collection in collections:
+        entries = list(collection.values())
+        all_entries += len(entries)
+        strengths: list[float] = []
+        half_lives: list[float] = []
+        ttls: list[float] = []
+        expiring = 0
+        for entry in entries:
+            half_life, ttl, _anchor, lag = _predict(entry)
+            strengths.append(float(entry.strength))
+            half_lives.append(half_life)
+            ttls.append(ttl)
+            stalest_lag = max(stalest_lag, lag)
+            if entry.strength > threshold and half_life > 0 and lag > 0:
+                max_pending_loss = max(max_pending_loss, 1.0 - 2.0 ** (-lag / half_life))
+            if getattr(entry, "last_decayed", None) is not None:
+                anchored_entries += 1
+            if ttl < EXPIRING_SOON_SECONDS:
+                expiring += 1
+            weakest.append(
+                {
+                    "id": str(entry.id)[:8],
+                    "tier": name,
+                    "strength": round(float(entry.strength), 4),
+                    "significance": round(float(entry.significance), 3),
+                    "half_life_s": round(half_life, 1),
+                    "ttl_s": round(ttl, 1),
+                    "rehearsals": int(entry.rehearsal_count),
+                    "age_s": round(max(0.0, now - float(entry.created_at)), 1),
+                    "anchored": getattr(entry, "last_decayed", None) is not None,
+                }
+            )
+        tiers[name] = {
+            "count": len(entries),
+            "mean_strength": round(sum(strengths) / len(strengths), 4) if strengths else None,
+            "median_strength": round(statistics.median(strengths), 4) if strengths else None,
+            "min_strength": round(min(strengths), 4) if strengths else None,
+            "max_strength": round(max(strengths), 4) if strengths else None,
+            "median_half_life_s": round(statistics.median(half_lives), 1) if half_lives else None,
+            "median_ttl_s": round(statistics.median(ttls), 1) if ttls else None,
+            "min_ttl_s": round(min(ttls), 1) if ttls else None,
+            "expiring_soon": expiring,
+        }
+
+    weakest.sort(key=lambda w: (w["ttl_s"], w["strength"]))
+    legacy = all_entries - anchored_entries
+    return {
+        "prune_threshold": threshold,
+        "computed_at": round(now, 3),
+        "total_entries": all_entries,
+        "anchored_entries": anchored_entries,
+        "legacy_anchor_entries": legacy,
+        "incremental_decay": bool(all_entries > 0 and legacy == 0),
+        "engine_bound": engine_bound,
+        "decay_lag_s": round(stalest_lag, 2),
+        "decay_stale": bool(all_entries > 0 and stalest_lag > DECAY_STALE_SECONDS),
+        "decay_lag_ratio": round(max_pending_loss, 5),
+        "expiring_soon_threshold_s": EXPIRING_SOON_SECONDS,
+        "tiers": tiers,
+        "weakest": weakest[:5],
+    }
+
 
 def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     """Extract all dashboard-relevant state from a live agent."""
@@ -255,6 +375,14 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
             "total_rehearsals": ms.total_rehearsals,
             "total_retrievals": ms.total_retrievals,
         }
+        # Retention / decay view (DEP-015 incremental decay, DEP-016 engine bind).
+        # The stalest decay anchor is how long since consolidation last ran; an
+        # unbound pillar reports engine_bound=False (no equilibrium modulation,
+        # but it still consolidates via the process_queued fallback).
+        pillar_engine = getattr(agent.mneme, "_engine", None)
+        mneme_stats["retention"] = _mneme_retention(
+            mm, engine_bound=(pillar_engine is not None)
+        )
 
     # Calibration
     calibration = None

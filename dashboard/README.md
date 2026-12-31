@@ -48,6 +48,28 @@ GC cycles, and pruning statistics.
 Three-tier memory display: Working, Episodic, and Semantic counts,
 plus consolidation, pruning, rehearsal, and retrieval counters.
 
+### 🕰 Memory Retention (DEP-015 / DEP-016)
+Liveness view for the two memory fixes from iterations 040/041. Everything is
+derived from the entry's **decay anchor** (`last_decayed`, or `last_rehearsed`
+for a fresh / pre-040 entry) and its effective half-life
+(`base_half_life × 1.5^rehearsals`), so time-to-prune is a function of wall
+time — not of how many `forget()` / `consolidate()` calls ran.
+
+- **Badges**: `INCREMENTAL DECAY` (every entry carries a decay anchor) vs
+  `LEGACY ANCHOR ×N` (amber), `ENGINE BOUND` / `ENGINE UNBOUND` (red; the
+  pillar is not bound to the agent engine, so it gets no momentum-aware
+  threshold modulation, cross-pillar modulation or stress feedback — it still
+  consolidates through the `process_queued` fallback), `DECAY LAG <span>` (age
+  of the stalest anchor = time since consolidation last ran; turns red
+  `DECAY STALE` past 30 s), entry count and prune threshold.
+- **Per-tier bars**: count, mean strength, median half-life, median TTL, min
+  TTL, and how many entries expire within 300 s.
+- **Weakest table**: the five entries closest to pruning — tier, id, strength,
+  TTL, half-life, rehearsal count, significance.
+
+The prediction mirrors `MemoryEntry.forget()`: with `θ = FORGET_THRESHOLD`
+(0.05) and effective half-life `S`, remaining time is `S · log2(strength / θ)`.
+
 ### 🎯 Calibration
 Confidence calibration metrics: ECE, Bias, MCE, and total predictions.
 Task type homeostasis profile count.
@@ -83,7 +105,7 @@ their per-dimension magnitude bars (iteration-036 `weak_dimension_scores`).
 | Endpoint | Description |
 |----------|-------------|
 | `GET /` | Dashboard HTML |
-| `GET /api/state` | Full agent state as JSON (includes `meta_persistence` and severity-graded `delegation`) |
+| `GET /api/state` | Full agent state as JSON (includes `meta_persistence`, severity-graded `delegation`, and `mneme.retention`) |
 | `GET /api/fleet` | Read-only fleet view over the `--fleet-size` agents (`mode: observation_only`, `coupling_w: 0.0`) |
 
 ### 🛰 Fleet View (read-only)

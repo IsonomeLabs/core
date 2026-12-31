@@ -682,6 +682,34 @@
   .mneme-op-label { color: var(--text-dim); }
   .mneme-op-value { font-family: inherit; }
 
+  /* ── Memory Retention (DEP-015 incremental decay / DEP-016 bind) ── */
+  .ret-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .ret-badge {
+    padding: 1px 6px;
+    border: 1px solid var(--accent-green);
+    color: var(--accent-green);
+    font-size: 9px;
+    letter-spacing: 0.06em;
+  }
+  .ret-badge.ret-warn { border-color: var(--accent-amber); color: var(--accent-amber); }
+  .ret-badge.ret-bad { border-color: var(--accent-red); color: var(--accent-red); }
+  .ret-tier { margin-bottom: 8px; }
+  .ret-tier-head { display: flex; justify-content: space-between; font-size: 10px; }
+  .ret-tier-name { color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  .ret-tier-meta { color: var(--text-bright); }
+  .ret-bar { height: 6px; background: var(--grid); margin: 3px 0; }
+  .ret-bar-fill { height: 100%; background: var(--accent-green); }
+  .ret-bar-fill.ret-mid { background: var(--accent-amber); }
+  .ret-bar-fill.ret-low { background: var(--accent-red); }
+  .ret-tier-sub { display: flex; flex-wrap: wrap; gap: 12px; font-size: 9px; color: var(--text-dim); }
+  .ret-table { width: 100%; border-collapse: collapse; font-size: 10px; margin-top: 8px; }
+  .ret-table th {
+    text-align: left; color: var(--text-dim); font-weight: 400; font-size: 9px;
+    letter-spacing: 0.05em; padding: 2px 4px; border-bottom: 1px solid var(--border);
+  }
+  .ret-table td { padding: 2px 4px; border-bottom: 1px solid var(--grid); }
+  .ret-empty { font-size: 10px; color: var(--text-dim); font-style: italic; }
+
   /* ── Velocity / Momentum ─────────────────────────────── */
 .velocity-grid {
   display: grid;
@@ -2356,6 +2384,14 @@
     </div>
   </div>
 
+  <!-- Memory Retention / Decay (DEP-015 incremental decay, DEP-016 engine bind) -->
+  <div class="panel panel-wide" id="retention-panel">
+    <div class="panel-title">MEMORY RETENTION</div>
+    <div class="ret-badges" id="ret-badges"></div>
+    <div id="ret-tiers"></div>
+    <div id="ret-weakest"></div>
+  </div>
+
   <!-- Convergence & Health -->
   <div class="panel panel-wide">
   <div class="panel-title">CONVERGENCE & HEALTH</div>
@@ -2496,6 +2532,7 @@ function render(state) {
   renderEventLogAnalysis(state);
   renderAttention(state);
   renderMneme(state);
+  renderRetention(state);
   renderCalibration(state);
   renderMetacognition(state);
   renderDelegation(state);
@@ -3433,6 +3470,104 @@ function renderMneme(state) {
   document.getElementById("mneme-pruned").textContent = mn.total_pruned || 0;
   document.getElementById("mneme-rehearse").textContent = mn.total_rehearsals || 0;
   document.getElementById("mneme-retrieve").textContent = mn.total_retrievals || 0;
+}
+
+function fmtRetDuration(s) {
+  if (s === null || s === undefined || isNaN(s)) return "—";
+  if (s < 1) return s.toFixed(2) + "s";
+  if (s < 60) return s.toFixed(0) + "s";
+  if (s < 3600) return (s / 60).toFixed(1) + "m";
+  if (s < 86400) return (s / 3600).toFixed(1) + "h";
+  return (s / 86400).toFixed(1) + "d";
+}
+
+// MEMORY RETENTION panel — DEP-015 (incremental decay) / DEP-016 (engine bind).
+// Time-to-prune is predicted from each entry's decay anchor and effective
+// half-life (base * 1.5**rehearsals), so it is a function of wall time, not of
+// how many consolidation calls ran. DECAY LAG is the age of the stalest anchor
+// (time since consolidation last ran); ENGINE UNBOUND means the pillar misses
+// equilibrium modulation and stress-reactive feedback.
+function renderRetention(state) {
+  const ret = state.mneme && state.mneme.retention;
+  const badgesEl = document.getElementById("ret-badges");
+  const tiersEl = document.getElementById("ret-tiers");
+  const weakEl = document.getElementById("ret-weakest");
+  if (!badgesEl || !tiersEl || !weakEl) return;
+  if (!ret) {
+    badgesEl.innerHTML = "";
+    tiersEl.innerHTML = "";
+    weakEl.innerHTML = '<div class="ret-empty">No retention data</div>';
+    return;
+  }
+
+  const badges = [];
+  if (ret.incremental_decay) {
+    badges.push(["INCREMENTAL DECAY", ""]);
+  } else {
+    badges.push(["LEGACY ANCHOR ×" + (ret.legacy_anchor_entries || 0), "ret-warn"]);
+  }
+  if (ret.engine_bound === false) badges.push(["ENGINE UNBOUND", "ret-bad"]);
+  else if (ret.engine_bound === true) badges.push(["ENGINE BOUND", ""]);
+  if (ret.decay_stale) badges.push(["DECAY STALE " + fmtRetDuration(ret.decay_lag_s), "ret-bad"]);
+  else badges.push(["DECAY LAG " + fmtRetDuration(ret.decay_lag_s), ""]);
+  badges.push([(ret.total_entries || 0) + " ENTRIES", ""]);
+  badges.push(["PRUNE < " + Number(ret.prune_threshold).toFixed(2), ""]);
+  badgesEl.innerHTML = badges
+    .map(([text, cls]) => `<span class="ret-badge ${cls}">${escapeHtml(String(text))}</span>`)
+    .join("");
+
+  const order = ["working", "episodic", "semantic"];
+  tiersEl.innerHTML = order
+    .map((name) => {
+      const t = (ret.tiers || {})[name];
+      if (!t || !t.count) {
+        return `<div class="ret-tier">
+          <div class="ret-tier-head"><span class="ret-tier-name">${name}</span><span class="ret-tier-meta">empty</span></div>
+        </div>`;
+      }
+      const mean = t.mean_strength === null ? 0 : t.mean_strength;
+      const pct = Math.max(0, Math.min(100, Math.round(mean * 100)));
+      const cls = mean < 0.25 ? "ret-low" : mean < 0.5 ? "ret-mid" : "";
+      return `<div class="ret-tier">
+        <div class="ret-tier-head">
+          <span class="ret-tier-name">${name} · ${t.count}</span>
+          <span class="ret-tier-meta">mean strength ${pct}%</span>
+        </div>
+        <div class="ret-bar"><div class="ret-bar-fill ${cls}" style="width:${pct}%"></div></div>
+        <div class="ret-tier-sub">
+          <span>median HL ${fmtRetDuration(t.median_half_life_s)}</span>
+          <span>median TTL ${fmtRetDuration(t.median_ttl_s)}</span>
+          <span>min TTL ${fmtRetDuration(t.min_ttl_s)}</span>
+          <span>expiring ${t.expiring_soon || 0}</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const weak = ret.weakest || [];
+  if (!weak.length) {
+    weakEl.innerHTML = "";
+    return;
+  }
+  const rows = weak
+    .map(
+      (w) => `<tr>
+        <td>${escapeHtml(String(w.tier))}</td>
+        <td>${escapeHtml(String(w.id))}</td>
+        <td>${(w.strength * 100).toFixed(0)}%</td>
+        <td>${fmtRetDuration(w.ttl_s)}</td>
+        <td>${fmtRetDuration(w.half_life_s)}</td>
+        <td>${w.rehearsals}</td>
+        <td>${Number(w.significance).toFixed(2)}</td>
+      </tr>`
+    )
+    .join("");
+  weakEl.innerHTML = `<table class="ret-table">
+    <thead><tr>
+      <th>TIER</th><th>ID</th><th>STRENGTH</th><th>TTL</th><th>HALF-LIFE</th><th>REH</th><th>SIG</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
 }
 
 function renderTaskTypeHomeostasis(state) {
