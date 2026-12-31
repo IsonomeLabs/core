@@ -620,6 +620,13 @@ class IsonomeAgent:
             except Exception:
                 pass
 
+        # Push the restored metacognitive profile into the delegation gate
+        # immediately (iter-037). Tick() syncs it on every cycle, but a
+        # restored agent that delegates before its first tick would otherwise
+        # present the gate with a stale/absent profile while its probe is
+        # already warm. No-op if either side is missing.
+        agent._sync_metacognitive_profile()
+
         return agent
     @property
     def stats(self) -> dict:

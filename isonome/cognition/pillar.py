@@ -641,6 +641,15 @@ class CognitionPillar(BasePillar):
             }
             # Include calibrator state
             result["calibrator"] = self.reasoning.calibrator.to_dict()
+        # Metacognitive probe window (iter-037, DEP-010). The probe's derived
+        # profile is meaningless without the trials behind it: a restored
+        # pillar with an empty window reports ``None`` for every dimension
+        # until MIN_SAMPLES new outcomes arrive, so the delegation gate that
+        # consumes it is structurally blind after a restart. The probe's
+        # to_dict() carries the trial/boundary windows plus the embedded
+        # calibrator; restore() rebuilds the probe from it. Older payloads
+        # without this key restore to an empty probe, as before.
+        result["metacognition"] = self.metacognition.to_dict()
         return result
 
     def restore(self, data: dict) -> None:
@@ -740,12 +749,32 @@ class CognitionPillar(BasePillar):
                 calibrator=calibrator,
             )
 
+        # Restore metacognitive probe window (iter-037, DEP-010). Only a
+        # window-shaped payload is accepted: a bare profile dict (``dimensions``
+        # keys, e.g. a summary() written by a caller) would rebuild an empty
+        # probe and silently discard live trials, so it is rejected instead.
+        meta_data = data.get("metacognition")
+        if (
+            isinstance(meta_data, dict)
+            and meta_data
+            and "dimensions" not in meta_data
+            and any(k in meta_data for k in ("trials", "boundary", "window_size", "min_samples"))
+        ):
+            try:
+                self.metacognition = MetacognitiveProbe.from_dict(meta_data)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    f"{self.name}: could not restore metacognitive probe ({exc}); "
+                    f"keeping an empty probe"
+                )
+
         logger.info(
             f"{self.name}: restored cognition — "
             f"context_added={self._context_added}, "
             f"tasks_reasoned={self._tasks_reasoned}, "
             f"attention={'yes' if self.attention else 'no'}, "
-            f"reasoning={'yes' if self.reasoning else 'no'}"
+            f"reasoning={'yes' if self.reasoning else 'no'}, "
+            f"metacognition_trials={self.metacognition.trials}"
         )
 
     # ── Properties ──────────────────────────────────────────────────
