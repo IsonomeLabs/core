@@ -99,22 +99,44 @@ class MemoryEntry:
     # Base half-life: how long (seconds) until strength drops to 0.5.
     base_half_life: float = 3600.0  # 1 hour for working memory
 
+    # Wall-clock time at which ``strength`` was last brought up to date.
+    # Decay is *incremental*: ``forget(t)`` decays by (t - last_decayed), so
+    # calling it once per tick equals calling it once at the end of the
+    # interval. ``None`` means "never decayed yet" and falls back to
+    # ``last_rehearsed``, which is the anchor for a freshly created entry and
+    # for state serialized before this field existed.
+    last_decayed: float | None = None
+
+    def decay_anchor(self) -> float:
+        """Time from which the next ``forget()`` interval is measured."""
+        return self.last_rehearsed if self.last_decayed is None else self.last_decayed
+
     def forget(self, current_time: float | None = None) -> MemoryEntry:
         """Apply Ebbinghaus decay: R(t) = e^(-t·ln(2)/S).
 
         Where S is the effective half-life (extended by rehearsal).
+
+        Decay is applied **incrementally**: only the interval since
+        ``last_decayed`` (or ``last_rehearsed`` on a fresh entry) is charged,
+        and the returned entry stamps ``last_decayed = t``. This makes decay
+        a function of elapsed wall time rather than of how many times
+        ``forget()`` was called — a per-tick ``consolidate()`` no longer
+        compounds the same interval over and over.
         """
         t = current_time if current_time is not None else time.time()
-        elapsed = t - self.last_rehearsed
+        anchor = self.decay_anchor()
+        elapsed = t - anchor
         effective_hl = self._effective_half_life()
         if effective_hl <= 0:
             new_strength = 0.0
+        elif elapsed <= 0.0:
+            new_strength = self.strength
         else:
             decay = math.exp(-elapsed * math.log(2) / effective_hl)
             new_strength = self.strength * decay
             new_strength = max(0.0, min(1.0, new_strength))
 
-        return object.__new__(MemoryEntry) if False else MemoryEntry(
+        return MemoryEntry(
             id=self.id,
             content=self.content,
             tier=self.tier,
@@ -129,6 +151,7 @@ class MemoryEntry:
             tags=self.tags,
             metadata=self.metadata,
             base_half_life=self.base_half_life,
+            last_decayed=max(anchor, t),
         )
 
     def rehearse(self, boost: float = 0.15, current_time: float | None = None) -> MemoryEntry:
@@ -157,6 +180,9 @@ class MemoryEntry:
             tags=self.tags,
             metadata=self.metadata,
             base_half_life=self.base_half_life,  # Base stays fixed; rehearsal_count extends in _effective_half_life
+            # The boosted strength is "as of t": restart the decay interval here
+            # so the pre-rehearsal gap is not charged a second time.
+            last_decayed=t,
         )
 
     def access(self, current_time: float | None = None) -> MemoryEntry:
@@ -179,6 +205,7 @@ class MemoryEntry:
             tags=self.tags,
             metadata=self.metadata,
             base_half_life=self.base_half_life,
+            last_decayed=t,
         )
 
     def promote(self, to_tier: MemoryTier) -> MemoryEntry:
@@ -204,6 +231,7 @@ class MemoryEntry:
             tags=self.tags,
             metadata=self.metadata,
             base_half_life=self.base_half_life * tier_multiplier.get(to_tier, 1.0),
+            last_decayed=self.last_decayed,
         )
 
     def _effective_half_life(self) -> float:
@@ -769,7 +797,7 @@ class HierarchicalMneme:
     # Public API — Consolidation
     # ══════════════════════════════════════════════════════════════
 
-    def consolidate(self) -> ConsolidationReport:
+    def consolidate(self, now: float | None = None) -> ConsolidationReport:
         """Run one full consolidation cycle.
 
         This is the central maintenance operation:
@@ -782,10 +810,17 @@ class HierarchicalMneme:
         The consolidation and promotion thresholds are modulated by
         the current tension profile.
 
+        Args:
+            now: Optional clock value (epoch seconds) to use instead of
+                ``time.time()``. Lets a caller (or a test) drive decay
+                deterministically; decay itself is incremental, so
+                calling ``consolidate()`` more often does not change the
+                amount of decay applied over an interval.
+
         Returns:
             A ConsolidationReport with detailed metrics.
         """
-        current_time = time.time()
+        current_time = now if now is not None else time.time()
 
         # Modulate thresholds based on tensions
         cons_sig, prom_sig = self._modulate_thresholds()
@@ -914,6 +949,7 @@ class HierarchicalMneme:
                         tags=entry.tags,
                         metadata=entry.metadata,
                         base_half_life=entry.base_half_life,
+                        last_decayed=current_time,
                     )
                     self._working[entry.id] = rescued
                     re_added += 1
@@ -1536,6 +1572,7 @@ class HierarchicalMneme:
             "tags": list(entry.tags),
             "metadata": dict(entry.metadata),
             "base_half_life": entry.base_half_life,
+            "last_decayed": entry.last_decayed,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -1634,6 +1671,7 @@ class HierarchicalMneme:
                 tags=tuple(e_data.get("tags", [])),
                 metadata=frozendict(e_data.get("metadata", {})),
                 base_half_life=e_data.get("base_half_life", 3600.0),
+                last_decayed=e_data.get("last_decayed", e_data.get("last_rehearsed", 0.0)),
             )
             mneme._working[entry.id] = entry
 
@@ -1654,6 +1692,7 @@ class HierarchicalMneme:
                 tags=tuple(e_data.get("tags", [])),
                 metadata=frozendict(e_data.get("metadata", {})),
                 base_half_life=e_data.get("base_half_life", 86400.0),
+                last_decayed=e_data.get("last_decayed", e_data.get("last_rehearsed", 0.0)),
             )
             mneme._episodic[entry.id] = entry
 
@@ -1674,6 +1713,7 @@ class HierarchicalMneme:
                 tags=tuple(e_data.get("tags", [])),
                 metadata=frozendict(e_data.get("metadata", {})),
                 base_half_life=e_data.get("base_half_life", 2592000.0),
+                last_decayed=e_data.get("last_decayed", e_data.get("last_rehearsed", 0.0)),
             )
             mneme._semantic[entry.id] = entry
 
