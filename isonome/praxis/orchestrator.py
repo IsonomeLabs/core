@@ -261,24 +261,38 @@ class ActionOrchestrator:
         """
         self._confidence_calibrator = calibrator
 
-    def set_delegation_gate(self, gate: DelegationGate | None = None, *, calibrator: Any = None) -> None:
+    def set_delegation_gate(
+        self,
+        gate: DelegationGate | None = None,
+        *,
+        calibrator: Any = None,
+        metacognitive_profile: Any = None,
+    ) -> None:
         """Set or replace the delegation gate.
 
         If a calibrator is provided and no gate is given, creates a
         DelegationGate with default parameters using that calibrator.
         If both gate and calibrator are provided, the calibrator is
-        set on the gate.
+        set on the gate.  A ``metacognitive_profile`` is forwarded to the
+        gate's metacognitive channel (iter-035).
 
         Set to None to disable calibration-gated delegation.
         """
         if gate is not None:
             if calibrator is not None:
                 gate.set_calibrator(calibrator)
+            if metacognitive_profile is not None:
+                gate.set_metacognitive_profile(metacognitive_profile)
             self._delegation_gate = gate
         elif calibrator is not None:
-            self._delegation_gate = DelegationGate(calibrator=calibrator)
+            self._delegation_gate = DelegationGate(
+                calibrator=calibrator, metacognitive_profile=metacognitive_profile
+            )
         elif self._confidence_calibrator is not None:
-            self._delegation_gate = DelegationGate(calibrator=self._confidence_calibrator)
+            self._delegation_gate = DelegationGate(
+                calibrator=self._confidence_calibrator,
+                metacognitive_profile=metacognitive_profile,
+            )
         else:
             self._delegation_gate = None
 

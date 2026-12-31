@@ -59,6 +59,35 @@ Delegation Outcome Tracking (iter-020):
       actions delegated)
     α = 0.02 per outcome (slow, conservative adaptation)
 
+Metacognitive augmentation (iter-035):
+  ECE is one number computed over the confidence stream.  A gate that
+  reads only ECE cannot see structural metacognitive failures that leave
+  ECE looking acceptable:
+
+    - epistemic_vigilance  (meta-AUC): confidence carries no information
+      about correctness, so the ECE scalar is measuring noise.  A gate
+      that "trusts" a low ECE here is being fooled.
+    - knowledge_boundary (balanced accuracy of knowing what one knows):
+      the agent cannot tell what it does not know, so its OWN risk
+      assessment is unreliable.
+    - chain_validation: the agent's chain self-check disagrees with
+      outcomes, so a "verified" reasoning chain is not actually verified.
+
+  When such a profile is attached and any of these three structural
+  dimensions scores below ``metacognitive_threshold`` (default 50/100),
+  the gate escalates:
+
+    - if the ECE mode is delegating (OVERCONFIDENT / UNDERCONFIDENT),
+      the risk threshold is lowered to min(existing, metacognitive);
+    - if the ECE mode is not delegating (WELL_CALIBRATED / MODERATE),
+      the effective mode becomes METACOGNITIVELY_BLIND and actions at
+      risk ≥ metacognitive_risk_threshold (default MODERATE) delegate.
+    - UNCALIBRATED (too few predictions) is never escalated: the gate
+      has no evidence to act on, and absence of data is not a signal.
+
+  The profile is advisory input, not a second gate: attaching nothing
+  reproduces the iter-019 behaviour exactly.
+
 Cross-pillar integration:
   Cognition → Praxis: Calibrator ECE flows through the shared
     confidence_calibrator reference. When Praxis reads the calibrator
@@ -83,31 +112,76 @@ from uuid import UUID
 
 class DelegationMode(Enum):
     """Delegation operating mode based on calibration quality."""
-    WELL_CALIBRATED = auto()    # ECE ≤ 0.05 — no delegation
-    MODERATE = auto()           # 0.05 < ECE ≤ 0.15 — no delegation
-    OVERCONFIDENT = auto()      # ECE > 0.15, overconfident — delegate MODERATE+
-    UNDERCONFIDENT = auto()     # ECE > 0.15, underconfident — delegate HIGH+
-    UNCALIBRATED = auto()       # < 10 predictions — no delegation (insufficient data)
+
+    WELL_CALIBRATED = auto()  # ECE ≤ 0.05 — no delegation
+    MODERATE = auto()  # 0.05 < ECE ≤ 0.15 — no delegation
+    OVERCONFIDENT = auto()  # ECE > 0.15, overconfident — delegate MODERATE+
+    UNDERCONFIDENT = auto()  # ECE > 0.15, underconfident — delegate HIGH+
+    UNCALIBRATED = auto()  # < 10 predictions — no delegation (insufficient data)
+    METACOGNITIVELY_BLIND = auto()  # ECE acceptable, but a structural metacognitive
+    # dimension is broken (vigilance/boundary/chain)
+    # — delegate at metacognitive_risk_threshold
+
+
+def _calibrator_bias(calibrator: Any) -> float:
+    """Bias of a calibrator, tolerating both attribute and method APIs.
+
+    ``ConfidenceCalibrator`` exposes ``compute_bias()`` (iter-0xx) while test
+    doubles and older wrappers expose a ``bias`` attribute.  Reading ``.bias``
+    directly raised AttributeError mid-check for every real calibrator once it
+    had enough predictions — a delegation gate that crashes when it first has
+    data is worse than no gate at all.
+    """
+    value = getattr(calibrator, "bias", None)
+    if value is not None:
+        return float(value)
+    compute = getattr(calibrator, "compute_bias", None)
+    if callable(compute):
+        try:
+            return float(compute())
+        except Exception:  # pragma: no cover - defensive
+            return 0.0
+    return 0.0
+
+
+#: Structural metacognitive dimensions the delegation gate can act on.
+#: ``calibration`` is deliberately excluded — it is the ECE channel the gate
+#: already reads.  ``calibration_range`` (difficulty ranking) is excluded too:
+#: a poor difficulty ranking does not make an individual risk judgment unsafe.
+STRUCTURAL_DIMENSIONS: tuple[str, ...] = (
+    "epistemic_vigilance",
+    "knowledge_boundary",
+    "chain_validation",
+)
 
 
 class DelegationDecision(Enum):
     """Result of a delegation gate check for a single action."""
-    EXECUTE = auto()    # Execute directly — calibration is adequate
-    DELEGATE = auto()   # Delegate to subagent — calibration too poor for autonomous execution
-    SKIP = auto()       # Skip delegation check — action too low-risk to matter
+
+    EXECUTE = auto()  # Execute directly — calibration is adequate
+    DELEGATE = (
+        auto()
+    )  # Delegate to subagent — calibration too poor for autonomous execution
+    SKIP = auto()  # Skip delegation check — action too low-risk to matter
 
 
 @dataclass(frozen=True, slots=True)
 class DelegationRecord:
     """Record of a delegation decision for audit/logging."""
+
     action_id: UUID
     action_description: str
-    action_risk: int          # ActionRisk.value (0-4)
+    action_risk: int  # ActionRisk.value (0-4)
     mode: DelegationMode
     decision: DelegationDecision
     ece: float
     bias: float
     reason: str
+    #: Structural metacognitive dimensions that were below threshold when
+    #: the decision was made (empty when no profile was attached or none weak).
+    weak_dimensions: tuple[str, ...] = ()
+    #: True when the decision was escalated above what ECE alone would allow.
+    escalated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,13 +198,14 @@ class DelegationOutcome:
     despite low confidence, the system was underconfident. If it
     fails, the delegation was justified.
     """
+
     action_id: UUID
     action_description: str
-    action_risk: int              # ActionRisk.value (0-4)
-    predicted_confidence: float   # System's confidence at delegation time
-    actual_success: bool          # Whether the delegated action succeeded
+    action_risk: int  # ActionRisk.value (0-4)
+    predicted_confidence: float  # System's confidence at delegation time
+    actual_success: bool  # Whether the delegated action succeeded
     delegated_mode: DelegationMode  # Mode that triggered delegation
-    ece_at_delegation: float      # ECE when delegation was decided
+    ece_at_delegation: float  # ECE when delegation was decided
     feedback_to_calibrator: bool = True  # Whether to feed back to calibrator
 
 
@@ -181,6 +256,9 @@ class DelegationGate:
         underconfident_risk_threshold: int = 3,  # ActionRisk.HIGH.value
         adaptation_rate: float = 0.02,
         outcome_window: int = 50,
+        metacognitive_profile: Any = None,
+        metacognitive_threshold: float = 50.0,
+        metacognitive_risk_threshold: int = 2,  # ActionRisk.MODERATE.value
     ):
         self._calibrator = calibrator
         self._ece_threshold = ece_threshold
@@ -190,6 +268,14 @@ class DelegationGate:
         self._underconfident_risk_threshold = underconfident_risk_threshold
         self._adaptation_rate = adaptation_rate
         self._outcome_window = outcome_window
+
+        # Metacognitive augmentation (iter-035).  Duck-typed: anything with a
+        # `.available` mapping of dimension -> score|None (MetacognitiveProfile)
+        # is accepted, so praxis never imports cognition.
+        self._metacognitive_profile = metacognitive_profile
+        self._metacognitive_threshold = metacognitive_threshold
+        self._metacognitive_risk_threshold = metacognitive_risk_threshold
+        self._total_metacognitive_escalations: int = 0
 
         # Statistics
         self._total_checks: int = 0
@@ -211,6 +297,55 @@ class DelegationGate:
     def set_calibrator(self, calibrator: Any) -> None:
         """Set or replace the confidence calibrator."""
         self._calibrator = calibrator
+
+    def set_metacognitive_profile(self, profile: Any) -> None:
+        """Attach or clear the five-dimensional metacognitive profile.
+
+        Accepts a ``MetacognitiveProfile`` (or any duck-typed object exposing
+        an ``available`` mapping of dimension -> score|None).  Pass ``None``
+        to disable metacognitive escalation and restore pure-ECE gating.
+        """
+        self._metacognitive_profile = profile
+
+    @property
+    def metacognitive_profile(self) -> Any:
+        return self._metacognitive_profile
+
+    @property
+    def metacognitive_threshold(self) -> float:
+        return self._metacognitive_threshold
+
+    @metacognitive_threshold.setter
+    def metacognitive_threshold(self, value: float) -> None:
+        self._metacognitive_threshold = max(0.0, min(100.0, value))
+
+    @property
+    def metacognitive_risk_threshold(self) -> int:
+        return self._metacognitive_risk_threshold
+
+    @metacognitive_risk_threshold.setter
+    def metacognitive_risk_threshold(self, value: int) -> None:
+        self._metacognitive_risk_threshold = max(1, min(4, value))
+
+    def weak_metacognitive_dimensions(self) -> tuple[str, ...]:
+        """Structural dimensions scoring under threshold, weakest first.
+
+        Returns an empty tuple when no profile is attached, when the profile
+        has no measured structural dimensions, or when all are healthy.
+        """
+        profile = self._metacognitive_profile
+        if profile is None:
+            return ()
+        available = getattr(profile, "available", None)
+        if not available:
+            return ()
+        weak = [
+            (dim, available[dim])
+            for dim in STRUCTURAL_DIMENSIONS
+            if dim in available and available[dim] < self._metacognitive_threshold
+        ]
+        weak.sort(key=lambda item: item[1])
+        return tuple(dim for dim, _ in weak)
 
     @property
     def ece_threshold(self) -> float:
@@ -238,11 +373,12 @@ class DelegationGate:
 
     # ── Core Logic ─────────────────────────────────────────────
 
-    def compute_mode(self) -> DelegationMode:
-        """Determine the current delegation mode from calibration state.
+    def compute_calibration_mode(self) -> DelegationMode:
+        """ECE-only delegation mode (the iter-019 signal).
 
-        Returns:
-            DelegationMode indicating how delegation should behave.
+        This is the calibration channel on its own — it never escalates to
+        METACOGNITIVELY_BLIND.  Use :meth:`compute_mode` for the effective
+        mode that also consults the metacognitive profile.
         """
         if self._calibrator is None:
             return DelegationMode.UNCALIBRATED
@@ -263,10 +399,40 @@ class DelegationGate:
             else:
                 return DelegationMode.UNDERCONFIDENT
 
-    def check(self, action: Action, *, risk_value: int | None = None) -> DelegationDecision:  # type: ignore[name-defined]
+    def compute_mode(self) -> DelegationMode:
+        """Effective delegation mode: ECE mode plus metacognitive escalation.
+
+        A calibration mode that would execute (WELL_CALIBRATED / MODERATE)
+        becomes METACOGNITIVELY_BLIND when a structural metacognitive
+        dimension (vigilance, boundary, chain validation) is below threshold:
+        a low ECE computed from confidence that carries no information about
+        correctness is not evidence of good calibration.
+
+        Delegating modes (OVERCONFIDENT / UNDERCONFIDENT) keep their mode
+        name; the metacognitive channel only widens their risk threshold.
+        UNCALIBRATED is never escalated.
+
+        Returns:
+            DelegationMode indicating how delegation should behave.
+        """
+        mode = self.compute_calibration_mode()
+        if (
+            mode
+            in (
+                DelegationMode.WELL_CALIBRATED,
+                DelegationMode.MODERATE,
+            )
+            and self.weak_metacognitive_dimensions()
+        ):
+            return DelegationMode.METACOGNITIVELY_BLIND
+        return mode
+
+    def check(
+        self, action: Action, *, risk_value: int | None = None
+    ) -> DelegationDecision:  # type: ignore[name-defined]
         """Check whether an action should be delegated.
 
-        Decision logic:
+        Decision logic (ECE channel):
           1. UNCALIBRATED / WELL_CALIBRATED / MODERATE → EXECUTE
           2. OVERCONFIDENT:
              - risk < overconfident_risk_threshold → EXECUTE
@@ -274,6 +440,13 @@ class DelegationGate:
           3. UNDERCONFIDENT:
              - risk < underconfident_risk_threshold → EXECUTE
              - risk >= underconfident_risk_threshold → DELEGATE
+
+        Metacognitive channel (iter-035), when a profile is attached:
+          4. METACOGNITIVELY_BLIND (weak structural dimension, ECE acceptable):
+             - risk < metacognitive_risk_threshold → EXECUTE
+             - risk >= metacognitive_risk_threshold → DELEGATE
+          5. For modes 2/3 the threshold is min(mode threshold,
+             metacognitive_risk_threshold) when a structural dimension is weak.
 
         TRIVIAL risk (0) is always EXECUTE — no point delegating
         a no-side-effect action.
@@ -286,7 +459,17 @@ class DelegationGate:
             DelegationDecision indicating what to do with this action.
         """
         self._total_checks += 1
-        mode = self.compute_mode()
+        calibration_mode = self.compute_calibration_mode()
+        weak = self.weak_metacognitive_dimensions()
+        mode = calibration_mode
+        escalated = False
+
+        if weak and calibration_mode in (
+            DelegationMode.WELL_CALIBRATED,
+            DelegationMode.MODERATE,
+        ):
+            mode = DelegationMode.METACOGNITIVELY_BLIND
+            escalated = True
 
         if risk_value is None:
             risk_value = action.risk.value
@@ -304,20 +487,53 @@ class DelegationGate:
         elif mode == DelegationMode.MODERATE:
             decision = DelegationDecision.EXECUTE
             reason = f"moderate miscalibration — gate open"
+        elif mode == DelegationMode.METACOGNITIVELY_BLIND:
+            weak_list = ", ".join(weak)
+            if risk_value >= self._metacognitive_risk_threshold:
+                decision = DelegationDecision.DELEGATE
+                reason = (
+                    f"metacognitively blind ({weak_list} < {self._metacognitive_threshold:g})"
+                    f" + risk_value={risk_value} ≥ {self._metacognitive_risk_threshold}"
+                    f" — delegate despite {calibration_mode.name} ECE"
+                )
+            else:
+                decision = DelegationDecision.EXECUTE
+                reason = (
+                    f"metacognitively blind ({weak_list}) but risk_value={risk_value}"
+                    f" < {self._metacognitive_risk_threshold} — execute"
+                )
         elif mode == DelegationMode.OVERCONFIDENT:
-            if risk_value >= self._overconfident_risk_threshold:
+            threshold = self._overconfident_risk_threshold
+            if weak:
+                threshold = min(threshold, self._metacognitive_risk_threshold)
+                escalated = threshold < self._overconfident_risk_threshold
+            if risk_value >= threshold:
                 decision = DelegationDecision.DELEGATE
-                reason = f"overconfident + risk_value={risk_value} ≥ {self._overconfident_risk_threshold} — delegate"
+                reason = (
+                    f"overconfident + risk_value={risk_value} ≥ {threshold} — delegate"
+                )
+                if weak:
+                    reason += f" (metacognitive: {', '.join(weak)})"
             else:
                 decision = DelegationDecision.EXECUTE
-                reason = f"overconfident but risk_value={risk_value} < {self._overconfident_risk_threshold} — execute"
+                reason = (
+                    f"overconfident but risk_value={risk_value} < {threshold} — execute"
+                )
         elif mode == DelegationMode.UNDERCONFIDENT:
-            if risk_value >= self._underconfident_risk_threshold:
+            threshold = self._underconfident_risk_threshold
+            if weak:
+                threshold = min(threshold, self._metacognitive_risk_threshold)
+                escalated = threshold < self._underconfident_risk_threshold
+            if risk_value >= threshold:
                 decision = DelegationDecision.DELEGATE
-                reason = f"underconfident + risk_value={risk_value} ≥ {self._underconfident_risk_threshold} — delegate"
+                reason = (
+                    f"underconfident + risk_value={risk_value} ≥ {threshold} — delegate"
+                )
+                if weak:
+                    reason += f" (metacognitive: {', '.join(weak)})"
             else:
                 decision = DelegationDecision.EXECUTE
-                reason = f"underconfident but risk_value={risk_value} < {self._underconfident_risk_threshold} — execute"
+                reason = f"underconfident but risk_value={risk_value} < {threshold} — execute"
         else:
             decision = DelegationDecision.EXECUTE
             reason = "unknown mode — default to execute"
@@ -325,6 +541,8 @@ class DelegationGate:
         # Update statistics
         if decision == DelegationDecision.DELEGATE:
             self._total_delegated += 1
+            if escalated:
+                self._total_metacognitive_escalations += 1
         elif decision == DelegationDecision.EXECUTE:
             self._total_executed += 1
         elif decision == DelegationDecision.SKIP:
@@ -333,9 +551,12 @@ class DelegationGate:
         # Record for audit
         ece = 0.0
         bias = 0.0
-        if self._calibrator is not None and self._calibrator.total_predictions >= self._min_predictions:
+        if (
+            self._calibrator is not None
+            and self._calibrator.total_predictions >= self._min_predictions
+        ):
             ece = self._calibrator.compute_ece()
-            bias = self._calibrator.bias
+            bias = _calibrator_bias(self._calibrator)
 
         action_id = action.id
         action_description = action.description
@@ -349,6 +570,8 @@ class DelegationGate:
             ece=ece,
             bias=bias,
             reason=reason,
+            weak_dimensions=weak,
+            escalated=escalated and decision == DelegationDecision.DELEGATE,
         )
         self._records.append(record)
 
@@ -420,7 +643,7 @@ class DelegationGate:
             - Ceiling 0.5: never exceed half the ECE range (extreme
               delegation would be counterproductive)
         """
-        recent = self._outcomes[-self._outcome_window:]
+        recent = self._outcomes[-self._outcome_window :]
         if len(recent) < 3:
             return  # Not enough data for meaningful adaptation
 
@@ -452,7 +675,7 @@ class DelegationGate:
         Returns 0.0 if no outcomes have been recorded.
         Uses the rolling outcome window for computation.
         """
-        recent = self._outcomes[-self._outcome_window:]
+        recent = self._outcomes[-self._outcome_window :]
         if not recent:
             return 0.0
         successful = sum(1 for o in recent if o.actual_success)
@@ -483,7 +706,7 @@ class DelegationGate:
         n_preds = 0
         if self._calibrator is not None:
             ece = self._calibrator.compute_ece()
-            bias = self._calibrator.bias
+            bias = _calibrator_bias(self._calibrator)
             n_preds = self._calibrator.total_predictions
 
         return {
@@ -493,6 +716,7 @@ class DelegationGate:
             "total_skipped": self._total_skipped,
             "delegation_rate": self._total_delegated / total,
             "mode": mode.name,
+            "calibration_mode": self.compute_calibration_mode().name,
             "ece": round(ece, 4),
             "bias": round(bias, 4),
             "calibrator_predictions": n_preds,
@@ -501,6 +725,12 @@ class DelegationGate:
             "min_predictions": self._min_predictions,
             "overconfident_risk_threshold": self._overconfident_risk_threshold,
             "underconfident_risk_threshold": self._underconfident_risk_threshold,
+            # Metacognitive augmentation (iter-035)
+            "metacognitive_attached": self._metacognitive_profile is not None,
+            "weak_metacognitive_dimensions": list(self.weak_metacognitive_dimensions()),
+            "metacognitive_escalations": self._total_metacognitive_escalations,
+            "metacognitive_threshold": self._metacognitive_threshold,
+            "metacognitive_risk_threshold": self._metacognitive_risk_threshold,
             # Outcome tracking stats (iter-020)
             "total_outcomes_recorded": self._total_outcomes_recorded,
             "total_successful_delegations": self._total_successful_delegations,
@@ -535,6 +765,8 @@ class DelegationGate:
             "underconfident_risk_threshold": self._underconfident_risk_threshold,
             "adaptation_rate": self._adaptation_rate,
             "outcome_window": self._outcome_window,
+            "metacognitive_threshold": self._metacognitive_threshold,
+            "metacognitive_risk_threshold": self._metacognitive_risk_threshold,
             "total_checks": self._total_checks,
             "total_delegated": self._total_delegated,
             "total_executed": self._total_executed,
@@ -544,6 +776,7 @@ class DelegationGate:
             "total_failed_delegations": self._total_failed_delegations,
             "total_calibrator_feedbacks": self._total_calibrator_feedbacks,
             "threshold_adaptations": self._threshold_adaptations,
+            "total_metacognitive_escalations": self._total_metacognitive_escalations,
             "records": [
                 {
                     "action_id": str(r.action_id),
@@ -554,6 +787,8 @@ class DelegationGate:
                     "ece": r.ece,
                     "bias": r.bias,
                     "reason": r.reason,
+                    "weak_dimensions": list(r.weak_dimensions),
+                    "escalated": r.escalated,
                 }
                 for r in self._records
             ],
@@ -574,7 +809,9 @@ class DelegationGate:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any], *, calibrator: Any = None) -> DelegationGate:
+    def from_dict(
+        cls, data: dict[str, Any], *, calibrator: Any = None
+    ) -> DelegationGate:
         """Deserialize delegation gate from saved state.
 
         Args:
@@ -592,10 +829,16 @@ class DelegationGate:
             underconfident_risk_threshold=data.get("underconfident_risk_threshold", 3),
             adaptation_rate=data.get("adaptation_rate", 0.02),
             outcome_window=data.get("outcome_window", 50),
+            metacognitive_threshold=float(data.get("metacognitive_threshold", 50.0)),
+            metacognitive_risk_threshold=int(
+                data.get("metacognitive_risk_threshold", 2)
+            ),
         )
 
         # Restore initial threshold (for reset)
-        gate._ece_threshold_initial = data.get("ece_threshold_initial", gate._ece_threshold)
+        gate._ece_threshold_initial = data.get(
+            "ece_threshold_initial", gate._ece_threshold
+        )
 
         # Restore cumulative stats
         gate._total_checks = int(data.get("total_checks", 0))
@@ -603,10 +846,17 @@ class DelegationGate:
         gate._total_executed = int(data.get("total_executed", 0))
         gate._total_skipped = int(data.get("total_skipped", 0))
         gate._total_outcomes_recorded = int(data.get("total_outcomes_recorded", 0))
-        gate._total_successful_delegations = int(data.get("total_successful_delegations", 0))
+        gate._total_successful_delegations = int(
+            data.get("total_successful_delegations", 0)
+        )
         gate._total_failed_delegations = int(data.get("total_failed_delegations", 0))
-        gate._total_calibrator_feedbacks = int(data.get("total_calibrator_feedbacks", 0))
+        gate._total_calibrator_feedbacks = int(
+            data.get("total_calibrator_feedbacks", 0)
+        )
         gate._threshold_adaptations = int(data.get("threshold_adaptations", 0))
+        gate._total_metacognitive_escalations = int(
+            data.get("total_metacognitive_escalations", 0)
+        )
 
         # Restore records
         for r_data in data.get("records", []):
@@ -620,6 +870,8 @@ class DelegationGate:
                     ece=float(r_data.get("ece", 0.0)),
                     bias=float(r_data.get("bias", 0.0)),
                     reason=r_data.get("reason", ""),
+                    weak_dimensions=tuple(r_data.get("weak_dimensions", ())),
+                    escalated=bool(r_data.get("escalated", False)),
                 )
                 gate._records.append(record)
             except (KeyError, ValueError):
@@ -636,7 +888,9 @@ class DelegationGate:
                     actual_success=bool(o_data.get("actual_success", False)),
                     delegated_mode=DelegationMode[o_data["delegated_mode"]],
                     ece_at_delegation=float(o_data.get("ece_at_delegation", 0.0)),
-                    feedback_to_calibrator=bool(o_data.get("feedback_to_calibrator", True)),
+                    feedback_to_calibrator=bool(
+                        o_data.get("feedback_to_calibrator", True)
+                    ),
                 )
                 gate._outcomes.append(outcome)
             except (KeyError, ValueError):

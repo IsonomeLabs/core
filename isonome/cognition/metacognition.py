@@ -47,8 +47,11 @@ number — the profile reports ``available`` dimensions explicitly.
 
 Advisory use: ``MetacognitiveProfile.below_threshold()`` lists the dimensions
 that are weak enough that the agent should ask for help (delegation) or
-deliberate further.  This is deliberately advisory; it does not gate actions
-by itself, so wiring it into DelegationGate stays an explicit decision.
+deliberate further.  The probe does not gate actions by itself; the opt-in
+consumer is ``praxis.delegation.DelegationGate.set_metacognitive_profile()``
+(iter-035), which escalates delegation when a structural dimension
+(epistemic_vigilance / knowledge_boundary / chain_validation) is below
+threshold.  ``IsonomeAgent.tick()`` refreshes that profile each tick.
 
 Usage:
     probe = MetacognitiveProbe()

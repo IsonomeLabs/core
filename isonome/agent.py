@@ -239,6 +239,11 @@ class IsonomeAgent:
         # 5. Process execution outcomes: feed calibrator, adapt defaults
         self._process_execution_outcomes()
 
+        # 6. Cognition → Praxis: refresh the metacognitive profile on the
+        #    delegation gate so a structurally blind agent delegates risk even
+        #    when its ECE scalar looks acceptable (iter-035).
+        self._sync_metacognitive_profile()
+
         self.state.lifecycle = AgentLifecycle.IDLE
         return snapshot
 
@@ -266,6 +271,37 @@ class IsonomeAgent:
         return self.engine.tension_distance()
 
     # ── Outcome Processing ─────────────────────────────────────────
+
+    def _sync_metacognitive_profile(self) -> None:
+        """Cognition → Praxis: attach the metacognitive profile to the gate.
+
+        The five-dimensional probe (iter-034) is the only component that knows
+        whether the confidence stream is informative, whether the agent can
+        tell what it does not know, and whether chain self-checks agree with
+        outcomes.  This copies the current profile into the delegation gate
+        (iter-035) so an ECE-acceptable but structurally blind agent still
+        delegates risk.  No-op unless both a probe and a gate exist.
+        """
+        cognition = self._cognition
+        praxis = self._praxis
+        if cognition is None or praxis is None:
+            return
+
+        probe = getattr(cognition, "metacognition", None)
+        if probe is None or not hasattr(probe, "profile"):
+            return
+
+        gate = getattr(getattr(praxis, "orchestrator", None), "_delegation_gate", None)
+        if gate is None:
+            gate = getattr(praxis, "_delegation_gate", None)
+        if gate is None or not hasattr(gate, "set_metacognitive_profile"):
+            return
+
+        try:
+            profile = probe.profile()
+        except Exception:  # pragma: no cover - defensive, probe is local
+            return
+        gate.set_metacognitive_profile(profile)
 
     def _process_execution_outcomes(self) -> None:
         """Process execution outcomes from Praxis: feed calibrator and adapt defaults.
