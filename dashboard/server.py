@@ -86,12 +86,13 @@ def _mneme_retention(
     times ``forget()`` was called.
 
     ``engine_bound`` reports whether the pillar is bound to the agent engine
-    (iteration-041). An unbound pillar still consolidates through the
-    ``process_queued`` fallback, but it never runs ``_on_equilibrium_sync``, so
-    it gets no momentum-aware threshold modulation, no cross-pillar modulation
-    and emits no stress-reactive feedback. Decay liveness is ``decay_stale``:
-    a live loop refreshes every anchor once per tick, so a stale anchor means
-    consolidation stopped for reasons the panel cannot see from here.
+    (iteration-041). A pillar without an engine keeps ``_equilibrium_view`` at
+    None, so ``process_queued`` never calls ``_on_equilibrium_sync``: no
+    per-tick consolidation, no momentum-aware threshold modulation, no
+    cross-pillar modulation and no stress-reactive feedback (its only
+    consolidation path left is an external ``update_tension_profile()`` call).
+    Decay liveness is ``decay_stale``: a live loop refreshes every anchor once
+    per tick, so a stale anchor means consolidation stopped.
     """
     now = time.time() if now is None else now
     threshold = float(getattr(mm, "FORGET_THRESHOLD", 0.05))
@@ -377,8 +378,8 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         }
         # Retention / decay view (DEP-015 incremental decay, DEP-016 engine bind).
         # The stalest decay anchor is how long since consolidation last ran; an
-        # unbound pillar reports engine_bound=False (no equilibrium modulation,
-        # but it still consolidates via the process_queued fallback).
+        # unbound pillar reports engine_bound=False (no equilibrium view -> no
+        # _on_equilibrium_sync -> no per-tick consolidation or modulation).
         pillar_engine = getattr(agent.mneme, "_engine", None)
         mneme_stats["retention"] = _mneme_retention(
             mm, engine_bound=(pillar_engine is not None)

@@ -56,12 +56,12 @@ for a fresh / pre-040 entry) and its effective half-life
 time — not of how many `forget()` / `consolidate()` calls ran.
 
 - **Badges**: `INCREMENTAL DECAY` (every entry carries a decay anchor) vs
-  `LEGACY ANCHOR ×N` (amber), `ENGINE BOUND` / `ENGINE UNBOUND` (red; the
-  pillar is not bound to the agent engine, so it gets no momentum-aware
-  threshold modulation, cross-pillar modulation or stress feedback — it still
-  consolidates through the `process_queued` fallback), `DECAY LAG <span>` (age
-  of the stalest anchor = time since consolidation last ran; turns red
-  `DECAY STALE` past 30 s), entry count and prune threshold.
+  `LEGACY ANCHOR ×N` (amber), `ENGINE BOUND` / `ENGINE UNBOUND` (red; no
+  equilibrium view, so `process_queued` never calls `_on_equilibrium_sync` —
+  no per-tick consolidation, momentum-aware threshold modulation, cross-pillar
+  modulation or stress feedback), `DECAY LAG <span>` (age of the stalest anchor
+  = time since consolidation last ran; turns red `DECAY STALE` past 30 s),
+  entry count and prune threshold.
 - **Per-tier bars**: count, mean strength, median half-life, median TTL, min
   TTL, and how many entries expire within 300 s.
 - **Weakest table**: the five entries closest to pruning — tier, id, strength,

@@ -437,11 +437,11 @@ class TestEngineBindDiagnostic:
         ret = extract_agent_state(agent)["mneme"]["retention"]
         assert ret["engine_bound"] is False
 
-    def test_unbound_pillar_still_consolidates_via_fallback(self):
-        """DEP-016 is about equilibrium modulation, not decay liveness.
+    def test_genuinely_unbound_pillar_never_consolidates(self):
+        """unbind_engine() clears the cached view -> no hook -> no consolidation.
 
-        MnemePillar.process_queued() consolidates when the pillar is unbound,
-        so an unbound pillar's anchors still advance and decay is not stale.
+        This is the pre-iteration-041 state of a fresh pillar: the anchor never
+        advances, so decay_stale is the panel-visible signal.
         """
         agent = IsonomeAgent(
             name="unbound-tick",
@@ -451,19 +451,37 @@ class TestEngineBindDiagnostic:
         )
         agent.start()
         agent.mneme.mneme.store("orphan entry", significance=0.1)
-        agent.mneme._engine = None
+        agent.mneme.unbind_engine()
+        assert agent.mneme.equilibrium_view is None
         for _ in range(3):
             agent.tick()
         entry = _only_entry(agent.mneme.mneme)
         ret = _mneme_retention(
             agent.mneme.mneme,
-            now=entry.last_rehearsed,
+            now=entry.last_rehearsed + DECAY_STALE_SECONDS + 5.0,
             engine_bound=agent.mneme._engine is not None,
         )
         assert ret["engine_bound"] is False
-        assert ret["anchored_entries"] == 1
-        assert ret["incremental_decay"] is True
-        assert ret["decay_stale"] is False
+        assert ret["anchored_entries"] == 0
+        assert ret["incremental_decay"] is False
+        assert ret["decay_stale"] is True
+
+    def test_clearing_engine_alone_leaves_stale_view(self):
+        """Setting ``_engine = None`` bypasses unbind_engine(), so the cached
+        view keeps driving _on_equilibrium_sync and the anchor still advances."""
+        agent = IsonomeAgent(
+            name="stale-view",
+            cognition=CognitionPillar(),
+            praxis=PraxisPillar(),
+            mneme=MnemePillar(),
+        )
+        agent.start()
+        agent.mneme.mneme.store("stale view entry", significance=0.1)
+        agent.mneme._engine = None
+        assert agent.mneme.equilibrium_view is not None
+        agent.tick()
+        entry = _only_entry(agent.mneme.mneme)
+        assert entry.last_decayed is not None
 
     def test_bound_pillar_consolidates_each_tick(self, live_demo):
         ret = extract_agent_state(live_demo.agent)["mneme"]["retention"]

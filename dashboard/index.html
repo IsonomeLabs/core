@@ -3485,8 +3485,8 @@ function fmtRetDuration(s) {
 // Time-to-prune is predicted from each entry's decay anchor and effective
 // half-life (base * 1.5**rehearsals), so it is a function of wall time, not of
 // how many consolidation calls ran. DECAY LAG is the age of the stalest anchor
-// (time since consolidation last ran); ENGINE UNBOUND means the pillar misses
-// equilibrium modulation and stress-reactive feedback.
+// (time since consolidation last ran); ENGINE UNBOUND means no equilibrium view,
+// so no per-tick consolidation, modulation or stress-reactive feedback.
 function renderRetention(state) {
   const ret = state.mneme && state.mneme.retention;
   const badgesEl = document.getElementById("ret-badges");
