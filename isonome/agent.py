@@ -94,6 +94,11 @@ class IsonomeAgent:
             if p is not None:
                 self._pillar_map[p.pillar] = p
 
+        # Bind pillars to this agent's engine so process_queued() pulls a
+        # fresh PillarEquilibriumView each tick (same wiring from_dict uses).
+        for _pillar in self._pillar_map.values():
+            _pillar.bind_engine(self.engine)
+
         self._signals_sent: int = 0
         self._feedback_applied: int = 0
         self._tick_count: int = 0
