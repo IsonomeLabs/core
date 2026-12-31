@@ -20,12 +20,12 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 - **Publishability**: ★★★ | **Contribution**: ◆◆◇
 - **Summary**: ECE has Ω(T^{-0.472}) lower bound; CDL achieves O(log T/√T). Temperature scaling insufficient for soft labels. Metacognition ≠ calibration (Oliveira's 5-dim probe, Cacioli's SDT). Self-calibration in open-ended environments needs decision-theoretic metrics (CDL) and metacognitive signals (epistemic vigilance, knowledge boundary).
 
-## Active Research Directions
+### 4. Multi-Agent Equilibrium — 2026-12-31
+- **Findings**: research/multi-agent-equilibrium.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇
+- **Summary**: The colony-level integrator lives in a shared saturable medium, not in an agent's controller (Schmickl & Karsai's "common stomach": Ω = S/S_max is both error signal and buffer). Observation is not coupling — only a coupled drive term D = D_own + w·D_partner changes behaviour (Yoshida & Man 2025). Under a bandwidth budget, shared signals should encode slow + frequently-perturbed modes; flat landscapes are robust but slow. Decentralised controllers converge to approximate correlated equilibrium, so a fleet gate is a correlation device. Negative result: single-agent control stabilises a fleet but cannot homogenise it — per-agent setpoint offsets must be carried. 22 sources; proposes FleetTensionView (read-only first, coupling_w=0.0 default) and DEP-011.
 
-4. **Multi-Agent Equilibrium**
-   - How do multiple equilibrium-based agents coordinate without central control?
-   - Can tension axes be shared across agents for fleet-level homeostasis?
-   - Literature: Multi-agent reinforcement learning, swarm intelligence
+## Active Research Directions
 
 5. **Memory Consolidation Theory**
    - How does biological memory consolidation (systems consolidation) inform artificial memory?
