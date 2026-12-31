@@ -27,6 +27,11 @@ from isonome.cognition.reasoning import (
     RecursiveReasoningEngine,
     evidential_decay,
 )
+from isonome.cognition.metacognition import (
+    DIMENSIONS,
+    MetacognitiveProbe,
+    MetacognitiveProfile,
+)
 from isonome.cognition.pillar import CognitionPillar
 
 __all__ = [
@@ -49,6 +54,10 @@ __all__ = [
     "ReasoningStats",
     "RecursiveReasoningEngine",
     "evidential_decay",
+    # Metacognition
+    "DIMENSIONS",
+    "MetacognitiveProbe",
+    "MetacognitiveProfile",
     # Pillar
     "CognitionPillar",
 ]

@@ -25,6 +25,7 @@ from typing import Any
 
 from isonome.base import BasePillar
 from isonome.cognition.attention import AttentionEquilibriumSystem
+from isonome.cognition.metacognition import MetacognitiveProbe
 from isonome.cognition.reasoning import ConfidenceCalibrator, RecursiveReasoningEngine
 from isonome.equilibrium import EquilibriumEngine
 from isonome.types import (
@@ -121,6 +122,11 @@ class CognitionPillar(BasePillar):
         # Systems — created during _on_initialize
         self.attention: AttentionEquilibriumSystem | None = None
         self.reasoning: RecursiveReasoningEngine | None = None
+
+        # Five-dimensional metacognitive probe. Exists from construction so a
+        # pillar can be profiled even before it has reasoned about anything
+        # (the profile simply reports no measured dimensions).
+        self.metacognition = MetacognitiveProbe()
 
         # State
         self._last_plan: Any = None # ReasoningPlan | None
@@ -294,6 +300,16 @@ class CognitionPillar(BasePillar):
                         )
                     except Exception:
                         logger.exception(f"{self.name}: calibration error")
+
+                # Mirror the same outcome into the five-dimensional probe so
+                # metacognitive vigilance, boundary and range can be reported
+                # alongside calibration. Optional payload fields refine it.
+                self.metacognition.record_trial(
+                    confidence=confidence,
+                    correct=bool(success),
+                    task_type=payload.get("task_type"),
+                    chain_flag=payload.get("chain_flag"),
+                )
 
                 # Emit feedback about plan quality
                 signal_val = 0.08 if success else -0.12
@@ -744,6 +760,15 @@ class CognitionPillar(BasePillar):
         """Most recent GC report, or None."""
         return self._last_gc_report
 
+    def metacognitive_profile(self) -> dict[str, Any]:
+        """Five-dimensional metacognitive profile as a plain dict.
+
+        Advisory: weak dimensions (``below_threshold``) signal that the
+        pillar should deliberate further or delegate rather than act on
+        its own confidence. Gating stays an explicit caller decision.
+        """
+        return self.metacognition.summary()
+
     @property
     def stats(self) -> dict[str, Any]:
         """Aggregate pillar statistics."""
@@ -751,6 +776,7 @@ class CognitionPillar(BasePillar):
             "context_added": self._context_added,
             "tasks_reasoned": self._tasks_reasoned,
             "ticks_without_gc": self._ticks_without_gc,
+            "metacognition": self.metacognition.summary(),
         }
         if self.attention is not None:
             base["attention"] = self.attention.stats
