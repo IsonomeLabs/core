@@ -43,6 +43,10 @@ from isonome.equilibrium.convergence import (
     ConvergenceRecord as ConvergenceRecord,
 )
 from isonome.equilibrium.restoring import MomentumRestoringForce
+from isonome.equilibrium.fleet import (
+    FLEET_HIDDEN_GAP as FLEET_HIDDEN_GAP,
+    FleetTensionView as FleetTensionView,
+)
 
 
 class PillarEquilibriumView:

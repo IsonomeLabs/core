@@ -1,0 +1,481 @@
+"""Fleet-level tension view — read-only aggregation over N ``TensionSnapshot``s.
+
+DEP-011, phase 1 (see research/multi-agent-equilibrium.md §Proposed design
+sketch).  Every ``IsonomeAgent`` owns a private ``EquilibriumEngine``; nothing
+in the framework aggregates tension state across agents, so "my axis is off"
+and "the shared resource is exhausted" are indistinguishable.  This module is
+the observation surface only: it reads snapshots, computes aggregates, and
+writes to NOTHING.
+
+Three things the literature says must not be conflated are kept apart:
+
+- **medium**  — the shared saturable medium.  Per axis, ``medium_saturation``
+  is a normalised load Ω_a = mean_i |position_i - default_i| / envelope.
+  Ω_a ≥ 1.0 means the fleet's *aggregate occupancy* of that axis exceeds the
+  viability envelope (the "common stomach" is full).  Unsigned: it measures
+  load, not direction.
+- **coupled** — ``fleet_deviation`` is the signed per-axis mean of
+  (position - default).  The *aggregate scalar* over axes is
+  ``weighted_deviation()``, weighted by ``axis_weights`` so a fast/oscillating
+  axis cannot dominate a fleet verdict.  When no weights are supplied the
+  weights are uniform and ``plain_mean_equivalent`` is reported True — a
+  caller must not read that number as a slow-mode aggregate.
+- **offsets** — per-agent ``default_position`` is carried, never averaged.
+  ``offsets()`` returns the per-agent set points; the fleet mean of them is
+  reported alongside for contrast only.  Coupling must not overwrite a
+  per-agent set point (Yoon 2015: coupling stabilises, it cannot homogenise).
+
+``coupling_w`` defaults to 0.0 so that nothing in this module changes the
+single-agent behaviour of ``EquilibriumEngine``.  ``coupled_drive()`` is a pure
+computation of the proposed drive term (own_dev + w * fleet_dev) for
+experiments; it is never applied by the framework.
+
+Fleet verdicts must be relative, not absolute: in a measured 3-agent fleet the
+plain mean RMS stress crossed the single-agent stuck threshold with only one
+biased member (dashboard role-B finding, 2026-12-31).  This view therefore
+reports mean-vs-worst gaps, worst-agent attribution and per-axis spread
+instead of a single absolute threshold.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from isonome.types import TensionAxis, TensionID, TensionSnapshot
+
+__all__ = [
+    "FLEET_HIDDEN_GAP",
+    "FleetTensionView",
+]
+
+#: mean-vs-worst deviation gap that counts as a hidden outlier (same rule the
+#: dashboard fleet panel uses; a plain mean is a rank-1 projector).
+FLEET_HIDDEN_GAP = 0.10
+
+#: How an axis entry is keyed when a snapshot carries no agent_id.
+_ANON_PREFIX = "unidentified"
+
+
+def _label(snapshot: TensionSnapshot, index: int) -> str:
+    """Stable per-snapshot label: agent_id if present, else an explicit hole."""
+    if snapshot.agent_id is None or str(snapshot.agent_id) == "":
+        return f"{_ANON_PREFIX}-{index}"
+    return str(snapshot.agent_id)
+
+
+def _axis_map(snapshot: TensionSnapshot) -> dict[TensionID, TensionAxis]:
+    return {axis.id: axis for axis in snapshot.axes}
+
+
+@dataclass(frozen=True)
+class FleetTensionView:
+    """Read-only aggregate over a set of tension snapshots.
+
+    Args:
+        snapshots: one ``TensionSnapshot`` per fleet member.  Snapshots are
+            frozen pydantic models and are never mutated.
+        coupling_w: weight of the fleet deviation term.  Must be >= 0.
+            Default 0.0 == single-agent behaviour, bit-identical.
+        envelope: viability bound for the shared medium (Ω_sys).  Ω_a is
+            ``mean|dev| / envelope``; must be > 0.
+        axis_weights: relative weight per axis for ``weighted_deviation()``.
+            Axes omitted from the mapping get weight 0; a weight of 0 excludes
+            an axis from the aggregate entirely (that is how a slow-mode
+            subset is expressed).  ``None`` means uniform over every axis and
+            is flagged ``plain_mean_equivalent``.
+        stale_dropped: number of snapshots already dropped by ``aged()``.
+        skipped_agents: agents passed to ``from_agents()`` that exposed no
+            engine and therefore contributed no snapshot.
+    """
+
+    snapshots: tuple[TensionSnapshot, ...] = ()
+    coupling_w: float = 0.0
+    envelope: float = 1.0
+    axis_weights: Mapping[TensionID, float] | None = None
+    stale_dropped: int = 0
+    skipped_agents: int = 0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.coupling_w) or self.coupling_w < 0.0:
+            raise ValueError("coupling_w must be a finite value >= 0.0")
+        if not math.isfinite(self.envelope) or self.envelope <= 0.0:
+            raise ValueError("envelope must be a finite value > 0.0")
+        if self.axis_weights is not None:
+            for axis_id, weight in self.axis_weights.items():
+                if not math.isfinite(weight) or weight < 0.0:
+                    raise ValueError(
+                        f"axis weight for {axis_id!r} must be finite and >= 0.0"
+                    )
+
+    # ── construction ────────────────────────────────────────────────
+
+    @classmethod
+    def from_agents(
+        cls,
+        agents: Sequence[Any],
+        *,
+        coupling_w: float = 0.0,
+        envelope: float = 1.0,
+        axis_weights: Mapping[TensionID, float] | None = None,
+        trigger: str | None = "fleet_view",
+    ) -> FleetTensionView:
+        """Build a view by reading ``agent.engine.snapshot()`` off each agent.
+
+        Pure read: ``EquilibriumEngine.snapshot`` constructs a frozen
+        ``TensionSnapshot`` from the current axis states and touches no
+        controller.  Agents that expose no ``engine`` are skipped rather than
+        raising, and counted in ``reciprocal()["skipped_agents"]``.
+        """
+        snapshots: list[TensionSnapshot] = []
+        for agent in agents:
+            engine = getattr(agent, "engine", None)
+            if engine is None or not hasattr(engine, "snapshot"):
+                continue
+            identity = getattr(agent, "identity", None)
+            agent_id = getattr(identity, "id", None) if identity is not None else None
+            snapshots.append(
+                engine.snapshot(
+                    agent_id=str(agent_id) if agent_id is not None else None,
+                    trigger=trigger,
+                )
+            )
+        view = cls(
+            snapshots=tuple(snapshots),
+            coupling_w=coupling_w,
+            envelope=envelope,
+            axis_weights=axis_weights,
+            skipped_agents=len(agents) - len(snapshots),
+        )
+        return view
+
+    # ── membership / staleness ──────────────────────────────────────
+
+    @property
+    def n_snapshots(self) -> int:
+        return len(self.snapshots)
+
+    def labels(self) -> list[str]:
+        """Per-snapshot agent labels in snapshot order."""
+        return [_label(s, i) for i, s in enumerate(self.snapshots)]
+
+    def aged(
+        self,
+        max_age_s: float,
+        now: datetime | None = None,
+    ) -> FleetTensionView:
+        """Return a copy with snapshots older than ``max_age_s`` dropped.
+
+        Gossip rule: any fleet signal must carry age, and stale peers are
+        dropped rather than averaged in.  A snapshot exactly at the bound is
+        kept; a snapshot with a timestamp in the future is kept (clock skew is
+        not evidence of staleness).  ``stale_dropped`` accumulates.
+        """
+        if max_age_s < 0.0:
+            raise ValueError("max_age_s must be >= 0.0")
+        naive = any(s.timestamp.tzinfo is None for s in self.snapshots)
+        if now is None:
+            reference = datetime.now() if naive else datetime.now(tz=UTC)
+        else:
+            reference = now.replace(tzinfo=None) if naive else now
+        kept: list[TensionSnapshot] = []
+        dropped = self.stale_dropped
+        for snap in self.snapshots:
+            ts = snap.timestamp.replace(tzinfo=None) if naive else snap.timestamp
+            age = (reference - ts).total_seconds()
+            if age > max_age_s:
+                dropped += 1
+            else:
+                kept.append(snap)
+        return FleetTensionView(
+            snapshots=tuple(kept),
+            coupling_w=self.coupling_w,
+            envelope=self.envelope,
+            axis_weights=self.axis_weights,
+            stale_dropped=dropped,
+            skipped_agents=self.skipped_agents,
+        )
+
+    # ── reciprocal (who answered) ───────────────────────────────────
+
+    def reciprocal(self) -> dict[str, Any]:
+        """Identity health of the aggregate: who contributed, who is missing.
+
+        ``reciprocal`` = distinct identified agents / snapshots.  A duplicate
+        agent_id silently double-counts one agent and biases every mean toward
+        it, so the count is reported next to the numbers.
+        """
+        labels = self.labels()
+        identified = [l for l in labels if not l.startswith(_ANON_PREFIX)]
+        distinct = sorted(set(identified))
+        n = len(labels)
+        counts: dict[str, int] = {}
+        for label in identified:
+            counts[label] = counts.get(label, 0) + 1
+        duplicates = sorted(k for k, v in counts.items() if v > 1)
+        unidentified = n - len(identified)
+        skipped = int(getattr(self, "skipped_agents", 0))
+        return {
+            "n_snapshots": n,
+            "n_agents": len(distinct),
+            "agents": distinct,
+            "reciprocal": (len(distinct) / n) if n else 0.0,
+            "duplicate_agent_ids": duplicates,
+            "agent_ids_unique": bool(n) and unidentified == 0 and not duplicates,
+            "unidentified_snapshots": unidentified,
+            "skipped_agents": skipped,
+            "stale_dropped": self.stale_dropped,
+        }
+
+    # ── axes / weights ──────────────────────────────────────────────
+
+    def axes(self) -> list[TensionID]:
+        """Sorted union of every axis id seen in any snapshot."""
+        seen: set[TensionID] = set()
+        for snap in self.snapshots:
+            seen.update(a.id for a in snap.axes)
+        return sorted(seen)
+
+    def weight_table(self) -> dict[TensionID, dict[str, Any]]:
+        """Per-axis weight, its source, and whether it is actually selected."""
+        ids = self.axes()
+        if self.axis_weights is None:
+            raw = {a: 1.0 for a in ids}
+            source = "uniform_default"
+        else:
+            raw = {a: float(self.axis_weights.get(a, 0.0)) for a in ids}
+            source = "caller"
+        # Unknown axis ids in the caller's map are reported, not silently kept.
+        unknown = sorted(
+            a for a in (self.axis_weights or {}) if a not in set(ids)
+        )
+        total = sum(raw.values())
+        out: dict[TensionID, dict[str, Any]] = {}
+        for a in ids:
+            out[a] = {
+                "raw_weight": raw[a],
+                "weight": (raw[a] / total) if total > 0 else 0.0,
+                "selected": raw[a] > 0.0,
+                "source": source,
+            }
+        result: dict[str, Any] = {
+            "axes": out,
+            "unknown_weight_axes": unknown,
+            "total_raw_weight": total,
+        }
+        return result
+
+    # ── the three separated quantities ──────────────────────────────
+
+    def per_axis(self) -> dict[TensionID, dict[str, Any]]:
+        """Per-axis aggregate.  All three quantities stay separated."""
+        ids = self.axes()
+        labels = self.labels()
+        weights = self.weight_table()["axes"]
+        out: dict[TensionID, dict[str, Any]] = {}
+        for axis_id in ids:
+            positions: list[float] = []
+            defaults: list[float] = []
+            signed: list[float] = []
+            devs: list[float] = []
+            contributors: list[str] = []
+            for index, snap in enumerate(self.snapshots):
+                axis = _axis_map(snap).get(axis_id)
+                if axis is None:
+                    continue
+                pos = float(axis.position)
+                default = float(axis.default_position)
+                positions.append(pos)
+                defaults.append(default)
+                signed.append(pos - default)
+                devs.append(abs(pos - default))
+                contributors.append(labels[index])
+            n = len(devs)
+            if n == 0:
+                out[axis_id] = {
+                    "n_contributors": 0,
+                    "mean_position": 0.0,
+                    "min_position": 0.0,
+                    "max_position": 0.0,
+                    "spread": 0.0,
+                    "mean_deviation": 0.0,
+                    "worst_deviation": 0.0,
+                    "worst_agent": None,
+                    "hidden_gap": 0.0,
+                    "mean_hides_worst": False,
+                    "fleet_deviation": 0.0,
+                    "medium_saturation": 0.0,
+                    "saturation_exceeded": False,
+                    "offsets": {},
+                    "weight": weights[axis_id]["weight"],
+                    "selected": weights[axis_id]["selected"],
+                }
+                continue
+            worst_index = max(range(n), key=lambda i: devs[i])
+            mean_dev = sum(devs) / n
+            worst_dev = devs[worst_index]
+            gap = worst_dev - mean_dev
+            mean_hides = bool(
+                (worst_dev >= self.envelope and mean_dev < self.envelope)
+                or gap >= FLEET_HIDDEN_GAP
+            )
+            saturation = mean_dev / self.envelope
+            out[axis_id] = {
+                "n_contributors": n,
+                "mean_position": sum(positions) / n,
+                "min_position": min(positions),
+                "max_position": max(positions),
+                "spread": max(positions) - min(positions),
+                "mean_deviation": mean_dev,
+                "worst_deviation": worst_dev,
+                "worst_agent": contributors[worst_index],
+                "hidden_gap": gap,
+                "mean_hides_worst": mean_hides,
+                "fleet_deviation": sum(signed) / n,
+                "medium_saturation": saturation,
+                "saturation_exceeded": saturation >= 1.0,
+                "offsets": {
+                    contributors[i]: float(defaults[i]) for i in range(n)
+                },
+                "mean_default_position": sum(defaults) / n,
+                "weight": weights[axis_id]["weight"],
+                "selected": weights[axis_id]["selected"],
+            }
+        return out
+
+    def fleet_deviation(self) -> dict[TensionID, float]:
+        """Signed per-axis mean of (position - default) across snapshots."""
+        return {
+            axis_id: state["fleet_deviation"]
+            for axis_id, state in self.per_axis().items()
+        }
+
+    def medium_saturation(self) -> dict[TensionID, float]:
+        """Normalised per-axis load Ω_a = mean|dev| / envelope (unsigned)."""
+        return {
+            axis_id: state["medium_saturation"]
+            for axis_id, state in self.per_axis().items()
+        }
+
+    def offsets(self) -> dict[TensionID, dict[str, float]]:
+        """Per-agent set points, carried by agent — never averaged."""
+        return {
+            axis_id: dict(state["offsets"])
+            for axis_id, state in self.per_axis().items()
+        }
+
+    def weighted_deviation(self) -> float:
+        """Scalar |fleet deviation| weighted over the selected axis subset.
+
+        Sum_a w_a * |fleet_deviation_a| / Sum_a w_a.  When no weights were
+        supplied the weights are uniform and the result is a plain mean over
+        all axes — flagged as such in ``summary()``.
+        """
+        table = self.weight_table()["axes"]
+        per_axis = self.per_axis()
+        total = sum(table[a]["weight"] for a in per_axis)
+        if total <= 0.0:
+            return 0.0
+        return sum(
+            table[a]["weight"] * abs(per_axis[a]["fleet_deviation"]) for a in per_axis
+        ) / total
+
+    # ── coupled drive (computed, never applied) ─────────────────────
+
+    def coupled_drive(self, agent: str) -> dict[TensionID, float] | None:
+        """Proposed drive term ``own_dev_a + w * fleet_dev_a`` for one agent.
+
+        Pure computation for phase-3 experiments.  At ``coupling_w == 0.0``
+        this is exactly the agent's own signed deviation, i.e. single-agent
+        behaviour.  Nothing in the framework applies this value.
+        """
+        labels = self.labels()
+        if agent not in labels:
+            return None
+        index = labels.index(agent)
+        snap = self.snapshots[index]
+        own = {a.id: float(a.position - a.default_position) for a in snap.axes}
+        fleet = self.fleet_deviation()
+        return {
+            axis_id: own.get(axis_id, 0.0) + self.coupling_w * fleet.get(axis_id, 0.0)
+            for axis_id in self.axes()
+        }
+
+    # ── serializable view ───────────────────────────────────────────
+
+    def summary(self) -> dict[str, Any]:
+        """Full JSON-serialisable view for dashboards and audits."""
+        per_axis = self.per_axis()
+        weights = self.weight_table()
+        axes = self.axes()
+        selected = [a for a in axes if per_axis[a]["selected"]]
+        hidden = [a for a in axes if per_axis[a]["mean_hides_worst"]]
+        exceeded = [a for a in axes if per_axis[a]["saturation_exceeded"]]
+
+        # Fleet-level stress uses RMS over axes per agent, then reports the
+        # mean AND the worst — never the mean alone.
+        stresses: dict[str, float] = {}
+        labels = self.labels()
+        for index, snap in enumerate(self.snapshots):
+            devs = [
+                abs(float(a.position) - float(a.default_position)) for a in snap.axes
+            ]
+            stresses[labels[index]] = (
+                math.sqrt(sum(d * d for d in devs) / len(devs)) if devs else 0.0
+            )
+        worst_agent = max(stresses, key=lambda k: stresses[k]) if stresses else None
+        mean_stress = (sum(stresses.values()) / len(stresses)) if stresses else 0.0
+
+        weights_source = (
+            "uniform_default" if self.axis_weights is None else "caller"
+        )
+        return {
+            "mode": "observation_only",
+            "behaviour_changes": False,
+            "coupling_w": float(self.coupling_w),
+            "envelope": float(self.envelope),
+            "note": (
+                "read-only fleet tension view (DEP-011 phase 1): no controller "
+                "is written; plain mean reported for contrast only"
+            ),
+            "n_snapshots": self.n_snapshots,
+            "axes": axes,
+            "selected_axes": selected,
+            "weights_source": weights_source,
+            "plain_mean_equivalent": (
+                weights_source == "uniform_default" and len(selected) == len(axes)
+            ),
+            "unknown_weight_axes": weights["unknown_weight_axes"],
+            "total_raw_weight": weights["total_raw_weight"],
+            "weighted_deviation": self.weighted_deviation(),
+            "reciprocal": self.reciprocal(),
+            "per_axis": per_axis,
+            "stress": {
+                "mean_stress": mean_stress,
+                "worst_agent": worst_agent,
+                "worst_stress": stresses.get(worst_agent, 0.0) if worst_agent else 0.0,
+                "hidden_gap": (
+                    stresses[worst_agent] - mean_stress if worst_agent else 0.0
+                ),
+                "mean_hides_worst": bool(
+                    worst_agent is not None
+                    and (stresses[worst_agent] - mean_stress) >= FLEET_HIDDEN_GAP
+                ),
+                "per_agent": stresses,
+            },
+            "diagnostics": {
+                "hidden_outlier_axes": hidden,
+                "saturation_exceeded_axes": exceeded,
+                "missing_axis_contributors": {
+                    a: self.n_snapshots - per_axis[a]["n_contributors"]
+                    for a in axes
+                    if per_axis[a]["n_contributors"] != self.n_snapshots
+                },
+            },
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.summary()
