@@ -23,6 +23,7 @@ a tick loop:
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import pytest
@@ -80,7 +81,7 @@ class TestForgetIsIncremental:
     def test_monotone_in_time(self):
         e = _entry()
         strengths = [e.forget(T0 + k * 600.0).strength for k in range(12)]
-        assert all(x > y for x, y in zip(strengths, strengths[1:]))
+        assert all(x > y for x, y in itertools.pairwise(strengths))
 
     def test_out_of_order_timestamp_does_not_restore_strength(self):
         a = _entry().forget(T0 + 3600.0)
