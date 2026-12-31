@@ -407,6 +407,29 @@
   .deleg-decision-DELEGATE { color: var(--accent-amber); }
   .deleg-decision-EXECUTE { color: var(--accent-green); }
   .deleg-decision-SKIP { color: var(--text-dim); }
+  /* Severity-graded escalation (iter-036) */
+  .deleg-sev-none { border-color: var(--accent-green); color: var(--accent-green); }
+  .deleg-sev-weak { border-color: var(--accent-amber); color: var(--accent-amber); }
+  .deleg-sev-critical { border-color: var(--accent-red); color: var(--accent-red); }
+  .deleg-sev-unknown { border-color: var(--border); color: var(--text-dim); }
+  .deleg-score-list { padding: 6px 8px 0; display: flex; flex-direction: column; gap: 4px; }
+  .deleg-score-row { display: flex; align-items: center; gap: 8px; font-size: 10px; }
+  .deleg-score-label {
+    width: 140px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .deleg-score-track {
+    flex: 1;
+    height: 7px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+  }
+  .deleg-score-fill { height: 100%; background: var(--accent-red); }
+  .deleg-score-fill.deleg-score-weak { background: var(--accent-amber); }
+  .deleg-score-value { width: 44px; text-align: right; color: var(--text-bright); }
+  .deleg-record-time { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 
   /* ── Task Type Homeostasis ──────────────────────────── */
   .tth-container {
@@ -1931,6 +1954,7 @@
     <div class="meta-footnote">
       <div>WEAKEST: <strong id="meta-weakest" style="color:var(--text-bright)">--</strong> · STRONGEST: <strong id="meta-strongest" style="color:var(--text-bright)">--</strong></div>
       <div id="meta-below-threshold" style="margin-top:5px;"></div>
+      <div style="margin-top:5px;">PERSISTENCE: <span id="meta-persist" class="meta-unmeasured">--</span></div>
     </div>
   </div>
 
@@ -1942,6 +1966,8 @@
       <span id="deleg-mode" class="deleg-badge deleg-mode-unknown">--</span>
       <span class="cal-metric-label" style="margin-left:auto;">ECE-only</span>
       <span id="deleg-cal-mode" class="deleg-badge deleg-mode-unknown">--</span>
+      <span class="cal-metric-label">Severity</span>
+      <span id="deleg-severity" class="deleg-badge deleg-sev-unknown">--</span>
     </div>
     <div class="deleg-summary">
       <div class="deleg-stat">
@@ -1977,10 +2003,12 @@
         <span id="deleg-adaptations" class="deleg-stat-value">0</span>
       </div>
     </div>
+    <div class="deleg-score-list" id="deleg-score-list"></div>
     <div class="meta-footnote" style="padding-top:8px;">
       <div>METACOG PROFILE: <strong id="deleg-attached" style="color:var(--text-bright)">NOT ATTACHED</strong></div>
       <div style="margin-top:3px;">WEAK DIMS: <span id="deleg-weak-dims" class="meta-unmeasured">--</span></div>
-      <div style="margin-top:3px;">THRESHOLDS: ECE <strong id="deleg-ece-thr" style="color:var(--text-bright)">--</strong> · META <strong id="deleg-meta-thr" style="color:var(--text-bright)">--</strong> · META RISK <strong id="deleg-meta-risk" style="color:var(--text-bright)">--</strong></div>
+      <div style="margin-top:3px;">THRESHOLDS: ECE <strong id="deleg-ece-thr" style="color:var(--text-bright)">--</strong> · META <strong id="deleg-meta-thr" style="color:var(--text-bright)">--</strong> · META RISK <strong id="deleg-meta-risk" style="color:var(--text-bright)">--</strong> → <strong id="deleg-meta-risk-eff" style="color:var(--text-bright)">--</strong></div>
+      <div style="margin-top:3px;">CRITICAL HAIRLINE: <strong id="deleg-crit-frac" style="color:var(--text-bright)">--</strong> × threshold</div>
     </div>
     <div class="deleg-records" id="deleg-records"></div>
   </div>
@@ -3822,6 +3850,7 @@ function renderMetacognition(state) {
     document.getElementById("meta-weakest").textContent = "--";
     document.getElementById("meta-strongest").textContent = "--";
     document.getElementById("meta-below-threshold").innerHTML = "";
+    renderMetaPersistence(state.meta_persistence);
     return;
   }
 
@@ -3873,6 +3902,25 @@ function renderMetacognition(state) {
       '<span class="meta-chip meta-chip-weak">' + prettyDim(name) + '</span>'
     ).join("");
   }
+  renderMetaPersistence(state.meta_persistence);
+}
+
+function renderMetaPersistence(mp) {
+  const host = document.getElementById("meta-persist");
+  if (!host) return;
+  if (!mp || !mp.available) {
+    host.className = "meta-unmeasured";
+    host.textContent = "SNAPSHOT UNAVAILABLE";
+    return;
+  }
+  const parts = [];
+  parts.push("SNAPSHOT " + mp.snapshot_bytes + " B");
+  parts.push("TRIALS " + (mp.trials_in_snapshot || 0) + "/" + (mp.window_size || "?"));
+  parts.push(mp.round_trip_ok ? "RESTORE OK" : "RESTORE FAILED");
+  const carried = mp.pillar_serialize_includes_probe;
+  parts.push(carried ? "PILLAR SERIALIZE \u2713" : "PILLAR SERIALIZE \u2717 (probe window lost on restart)");
+  host.className = carried && mp.round_trip_ok ? "meta-good" : "meta-warn";
+  host.textContent = parts.join(" · ");
 }
 
 function delegModeClass(mode) {
@@ -3908,6 +3956,11 @@ function renderDelegation(state) {
     document.getElementById("deleg-ece-thr").textContent = "--";
     document.getElementById("deleg-meta-thr").textContent = "--";
     document.getElementById("deleg-meta-risk").textContent = "--";
+    document.getElementById("deleg-meta-risk-eff").textContent = "--";
+    document.getElementById("deleg-crit-frac").textContent = "--";
+    document.getElementById("deleg-severity").textContent = "--";
+    document.getElementById("deleg-severity").className = "deleg-badge deleg-sev-unknown";
+    document.getElementById("deleg-score-list").innerHTML = "";
     recordsEl.innerHTML = '<div class="meta-unmeasured" style="padding:4px 8px;">No delegation gate attached</div>';
     return;
   }
@@ -3940,6 +3993,33 @@ function renderDelegation(state) {
   document.getElementById("deleg-meta-thr").textContent = deleg.metacognitive_threshold || "--";
   document.getElementById("deleg-meta-risk").textContent = deleg.metacognitive_risk_threshold !== undefined
     ? deleg.metacognitive_risk_threshold : "--";
+  const eff = deleg.metacognitive_risk_threshold_effective;
+  document.getElementById("deleg-meta-risk-eff").textContent = eff !== undefined && eff !== null ? eff : "--";
+  const critFrac = deleg.critical_fraction;
+  document.getElementById("deleg-crit-frac").textContent =
+    critFrac === undefined || critFrac === null ? "--" : Number(critFrac).toFixed(2);
+
+  const sev = deleg.severity || "unknown";
+  const sevEl = document.getElementById("deleg-severity");
+  sevEl.textContent = sev.replace(/_/g, " ").toUpperCase();
+  sevEl.className = "deleg-badge deleg-sev-" + (["none", "weak", "critical"].includes(sev) ? sev : "unknown");
+
+  const scoreHost = document.getElementById("deleg-score-list");
+  const scores = deleg.weak_dimension_scores || [];
+  if (scores.length === 0) {
+    scoreHost.innerHTML = "";
+  } else {
+    scoreHost.innerHTML = scores.map(([dim, score]) => {
+      const pct = Math.max(0, Math.min(100, Number(score) || 0));
+      const weakCls = pct >= 25 ? " deleg-score-weak" : "";
+      return '<div class="deleg-score-row">' +
+        '<span class="deleg-score-label">' + String(dim).replace(/_/g, " ") + '</span>' +
+        '<div class="deleg-score-track"><div class="deleg-score-fill' + weakCls +
+        '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+        '<span class="deleg-score-value">' + pct.toFixed(1) + '</span>' +
+        '</div>';
+    }).join("");
+  }
 
   const records = deleg.recent_records || [];
   if (records.length === 0) {
@@ -3948,9 +4028,18 @@ function renderDelegation(state) {
   }
   recordsEl.innerHTML = records.slice().reverse().map(rec => {
     const esc = rec.escalated ? " deleg-record-escalated" : "";
-    const weakStr = (rec.weak_dimensions || []).length
-      ? " [" + rec.weak_dimensions.map(w => w.replace(/_/g, " ")).join(", ") + "]" : "";
+    const scorePairs = rec.weak_dimension_scores || [];
+    const weakStr = scorePairs.length
+      ? " [" + scorePairs.map(([d, sc]) => d.replace(/_/g, " ") + " " + Number(sc).toFixed(0)).join(", ") + "]"
+      : ((rec.weak_dimensions || []).length
+          ? " [" + rec.weak_dimensions.map(w => w.replace(/_/g, " ")).join(", ") + "]" : "");
+    let timeStr = "";
+    if (rec.timestamp) {
+      const t = new Date(rec.timestamp * 1000);
+      timeStr = t.toTimeString().slice(0, 8);
+    }
     return '<div class="deleg-record' + esc + '">' +
+      (timeStr ? '<span class="deleg-record-time">' + timeStr + '</span>' : '') +
       '<span class="deleg-decision-' + rec.decision + '">' + rec.decision + '</span>' +
       '<span>risk ' + rec.risk + '</span>' +
       '<span>' + (rec.mode || "").replace(/_/g, " ") + '</span>' +

@@ -270,3 +270,118 @@ class TestDashboardHtmlWiring:
             "chain_validation",
         ):
             assert f'key: "{dim}"' in html
+
+
+# ── Severity grading + probe persistence (iter-036) ───────────────
+
+
+class TestSeverityGradedDelegation:
+    def test_healthy_gate_reports_none_severity(self, fresh_agent):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(ece=0.02), metacognitive_profile=healthy_profile()
+        )
+        fresh_agent.praxis.set_delegation_gate(gate)
+        deleg = extract_agent_state(fresh_agent)["delegation"]
+        assert deleg["severity"] == "none"
+        assert deleg["weak_dimension_scores"] == []
+        assert deleg["metacognitive_risk_threshold_effective"] == deleg["metacognitive_risk_threshold"]
+
+    def test_weak_severity_reports_magnitude(self, fresh_agent):
+        # 30 is below the 50 threshold but above the critical hairline (25)
+        gate = DelegationGate(
+            calibrator=StubCalibrator(ece=0.02),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=30.0),
+        )
+        fresh_agent.praxis.set_delegation_gate(gate)
+        deleg = extract_agent_state(fresh_agent)["delegation"]
+        assert deleg["severity"] == "weak"
+        assert deleg["weak_dimension_scores"] == [["epistemic_vigilance", 30.0]]
+        assert deleg["critical_fraction"] == pytest.approx(0.5)
+
+    def test_critical_severity_lowers_effective_risk_threshold(self, fresh_agent):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(ece=0.02),
+            metacognitive_profile=healthy_profile(knowledge_boundary=5.0),
+        )
+        fresh_agent.praxis.set_delegation_gate(gate)
+        deleg = extract_agent_state(fresh_agent)["delegation"]
+        assert deleg["severity"] == "critical"
+        assert deleg["weak_dimension_scores"][0][0] == "knowledge_boundary"
+        assert deleg["weak_dimension_scores"][0][1] == 5.0
+        base = deleg["metacognitive_risk_threshold"]
+        assert deleg["metacognitive_risk_threshold_effective"] == max(1, base - 1)
+
+    def test_critical_severity_delegates_low_risk(self, fresh_agent):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(ece=0.02),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=5.0),
+        )
+        fresh_agent.praxis.set_delegation_gate(gate)
+        gate.check(make_action(ActionRisk.LOW, "low risk step"))
+        deleg = extract_agent_state(fresh_agent)["delegation"]
+        assert deleg["recent_records"][0]["decision"] == "DELEGATE"
+        assert deleg["recent_records"][0]["escalated"] is True
+
+    def test_records_carry_timestamp_and_scores(self, fresh_agent):
+        gate = DelegationGate(
+            calibrator=StubCalibrator(ece=0.02),
+            metacognitive_profile=healthy_profile(epistemic_vigilance=12.0),
+        )
+        fresh_agent.praxis.set_delegation_gate(gate)
+        gate.check(make_action(ActionRisk.HIGH, "ship it"))
+        rec = extract_agent_state(fresh_agent)["delegation"]["recent_records"][0]
+        assert rec["timestamp"] > 0
+        assert rec["weak_dimension_scores"] == [["epistemic_vigilance", 12.0]]
+        assert rec["weak_dimensions"] == ["epistemic_vigilance"]
+
+
+class TestProbePersistenceState:
+    def test_persistence_block_present(self, fresh_agent):
+        mp = extract_agent_state(fresh_agent)["meta_persistence"]
+        assert mp is not None
+        assert mp["available"] is True
+        assert mp["snapshot_bytes"] > 0
+        assert mp["min_samples"] == 10
+        assert mp["trials_in_snapshot"] == 0
+        assert mp["round_trip_ok"] is True
+
+    def test_persistence_reflects_trial_window(self, fresh_agent):
+        probe = fresh_agent.cognition.metacognition
+        for i in range(15):
+            probe.record_trial(confidence=0.5, correct=(i % 2 == 0), task_type="reasoning")
+            probe.record_boundary_probe(self_reported_known=(i % 3 == 0), correct=(i % 2 == 0))
+        mp = extract_agent_state(fresh_agent)["meta_persistence"]
+        assert mp["trials_in_snapshot"] == 15
+        assert mp["boundary_in_snapshot"] == 15
+        assert mp["round_trip_ok"] is True
+
+    def test_pillar_serialize_flag_matches_reality(self, fresh_agent):
+        mp = extract_agent_state(fresh_agent)["meta_persistence"]
+        ser = fresh_agent.cognition.serialize() or {}
+        assert mp["pillar_serialize_includes_probe"] == ("metacognition" in ser)
+
+    def test_demo_agent_persistence_live(self, live_demo_agent):
+        mp = live_demo_agent.get_state()["meta_persistence"]
+        assert mp["available"] is True
+        assert mp["trials_in_snapshot"] > 0
+        assert mp["round_trip_ok"] is True
+
+
+class TestSeverityPersistenceHtmlWiring:
+    def test_severity_and_persistence_ids_present(self):
+        html = _DASHBOARD_HTML.read_text()
+        for elem_id in (
+            'id="deleg-severity"',
+            'id="deleg-score-list"',
+            'id="deleg-meta-risk-eff"',
+            'id="deleg-crit-frac"',
+            'id="meta-persist"',
+        ):
+            assert elem_id in html
+
+    def test_renderers_present(self):
+        html = _DASHBOARD_HTML.read_text()
+        assert "function renderMetaPersistence(" in html
+        assert "renderMetaPersistence(state.meta_persistence);" in html
+        assert "deleg-sev-" in html
+        assert "PILLAR SERIALIZE" in html

@@ -54,20 +54,31 @@ Chain Validation. Shows the aggregate index, within-profile dissociation,
 trial/probe counts, ECE, meta-AUC, difficulty rank correlation, weakest and
 strongest dimensions, and chips for every dimension below 50.
 
+**Persistence line** (iteration-036): snapshot size in bytes, trials present in
+the serialized window out of `window_size`, whether `to_dict()` →
+`from_dict()` actually reproduces the same trial/boundary counts
+(`RESTORE OK`), and whether the pillar's own `serialize()` carries the probe
+window. The last flag renders amber with `PILLAR SERIALIZE ✗` when a restart
+would drop the window (the probe serializes but `CognitionPillar.serialize()`
+does not embed it yet).
+
 ### 🚦 Delegation Gate
 Live `DelegationGate` (iteration-035): current mode badge (including
-`METACOGNITIVELY_BLIND`) next to the ECE-only calibration mode, checks /
-delegated / executed / skipped counters, delegation rate, metacognitive
-escalations, delegation accuracy, threshold adaptations, attached-profile
-state, weak dimensions, thresholds, and the most recent delegation records
-with decision, risk, mode, and any escalated weak dimensions.
+`METACOGNITIVELY_BLIND`) next to the ECE-only calibration mode and a
+severity badge (`NONE` / `WEAK` / `CRITICAL`), checks / delegated / executed /
+skipped counters, delegation rate, metacognitive escalations, delegation
+accuracy, threshold adaptations, attached-profile state, weak dimensions,
+thresholds (configured metacognitive risk threshold → effective threshold after
+severity grading, plus the critical hairline fraction), and the most recent
+delegation records with timestamp, decision, risk, mode, weak dimensions and
+their per-dimension magnitude bars (iteration-036 `weak_dimension_scores`).
 
 ## API Endpoints
 
 | Endpoint | Description |
 |----------|-------------|
 | `GET /` | Dashboard HTML |
-| `GET /api/state` | Full agent state as JSON |
+| `GET /api/state` | Full agent state as JSON (includes `meta_persistence` and severity-graded `delegation`) |
 
 ## Architecture
 

@@ -274,7 +274,54 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         except Exception:
             metacognition = None
 
-    # Delegation gate — metacognition-aware decisions (iter-035)
+    # Metacognitive probe persistence (iter-036). The probe can round-trip
+    # through to_dict()/from_dict(); this reports whether the snapshot is
+    # available, how big it is, whether restore actually succeeds, and whether
+    # the pillar's serialize() carries the probe window (so a restart keeps
+    # the gate calibrated instead of falling back to UNCALIBRATED).
+    meta_persistence = None
+    _cognition = getattr(agent, "cognition", None)
+    _probe = getattr(_cognition, "metacognition", None) if _cognition is not None else None
+    if _probe is not None and hasattr(_probe, "to_dict"):
+        try:
+            snapshot = _probe.to_dict()
+            snapshot_bytes = len(json.dumps(snapshot, default=str).encode("utf-8"))
+            round_trip_ok = False
+            try:
+                from isonome.cognition.metacognition import MetacognitiveProbe
+
+                restored = MetacognitiveProbe.from_dict(snapshot)
+                original = _probe.summary()
+                rebuilt = restored.summary()
+                round_trip_ok = (
+                    rebuilt.get("trials") == original.get("trials")
+                    and rebuilt.get("boundary_probes") == original.get("boundary_probes")
+                    and (rebuilt.get("metacognition_index") is None)
+                    == (original.get("metacognition_index") is None)
+                )
+            except Exception:
+                round_trip_ok = False
+            carries = False
+            if _cognition is not None and hasattr(_cognition, "serialize"):
+                try:
+                    ser = _cognition.serialize() or {}
+                    carries = "metacognition" in ser
+                except Exception:
+                    carries = False
+            meta_persistence = {
+                "available": True,
+                "snapshot_bytes": snapshot_bytes,
+                "window_size": snapshot.get("window_size"),
+                "min_samples": snapshot.get("min_samples"),
+                "trials_in_snapshot": len(snapshot.get("trials", []) or []),
+                "boundary_in_snapshot": len(snapshot.get("boundary", []) or []),
+                "round_trip_ok": round_trip_ok,
+                "pillar_serialize_includes_probe": carries,
+            }
+        except Exception:
+            meta_persistence = {"available": False}
+
+    # Delegation gate — metacognition-aware decisions (iter-035, severity iter-036)
     delegation = None
     gate = None
     praxis = getattr(agent, "praxis", None)
@@ -298,6 +345,11 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
                     "bias": round(rec.bias, 4),
                     "reason": rec.reason,
                     "weak_dimensions": list(rec.weak_dimensions),
+                    "weak_dimension_scores": [
+                        [dim, round(score, 2)]
+                        for dim, score in (getattr(rec, "weak_dimension_scores", ()) or ())
+                    ],
+                    "timestamp": round(float(getattr(rec, "timestamp", 0.0) or 0.0), 3),
                     "escalated": bool(rec.escalated),
                 })
             delegation = {
@@ -312,6 +364,16 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
                 "ece": gate_stats.get("ece", 0.0),
                 "ece_threshold": gate_stats.get("ece_threshold", 0.0),
                 "weak_dimensions": list(gate_stats.get("weak_metacognitive_dimensions", [])),
+                "weak_dimension_scores": [
+                    [dim, round(float(score), 2)]
+                    for dim, score in (gate_stats.get("weak_metacognitive_scores", []) or [])
+                ],
+                "severity": gate_stats.get("metacognitive_severity", "none"),
+                "critical_fraction": gate_stats.get("metacognitive_critical_fraction", 0.0),
+                "metacognitive_risk_threshold_effective": gate_stats.get(
+                    "metacognitive_risk_threshold_effective",
+                    gate_stats.get("metacognitive_risk_threshold", 0),
+                ),
                 "escalations": gate_stats.get("metacognitive_escalations", 0),
                 "metacognitive_threshold": gate_stats.get("metacognitive_threshold", 0.0),
                 "metacognitive_risk_threshold": gate_stats.get("metacognitive_risk_threshold", 0),
@@ -501,6 +563,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "mneme": mneme_stats,
         "calibration": calibration,
         "metacognition": metacognition,
+        "meta_persistence": meta_persistence,
         "delegation": delegation,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
