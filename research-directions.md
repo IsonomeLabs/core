@@ -25,20 +25,23 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 - **Publishability**: ★★☆ | **Contribution**: ◆◆◇
 - **Summary**: The colony-level integrator lives in a shared saturable medium, not in an agent's controller (Schmickl & Karsai's "common stomach": Ω = S/S_max is both error signal and buffer). Observation is not coupling — only a coupled drive term D = D_own + w·D_partner changes behaviour (Yoshida & Man 2025). Under a bandwidth budget, shared signals should encode slow + frequently-perturbed modes; flat landscapes are robust but slow. Decentralised controllers converge to approximate correlated equilibrium, so a fleet gate is a correlation device. Negative result: single-agent control stabilises a fleet but cannot homogenise it — per-agent setpoint offsets must be carried. 22 sources; proposes FleetTensionView (read-only first, coupling_w=0.0 default) and DEP-011.
 
-## Active Research Directions
+### 5. Memory Consolidation Theory — 2026-12-31
+- **Findings**: research/memory-consolidation-theory.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: The forgetting function is a power law, not an exponential (Wixted & Ebbesen 1991; Murre & Dros 2015; FSRS R = (1+F·t/S)^−w₂₀) — an exponential is memoryless and cannot express Jost's second law; `MemoryEntry.forget()` uses the rejected family. Stability gain must depend on retrievability at review and on difficulty (DSR), but `rehearse()` adds +0.15 and multiplies the half-life ×1.5 regardless of timing, so peak strength plateaus at s* = 0.15/(1−2^−c) = 0.30 at interval = 1 HL; the interval is lengthened by significance, conflating estimated importance with stability (importance should set the retention target r*, not the decay). `promote()` is a move (×24/×720, semantic HL = 30 days) with no gist trace — trace-transformation accounts keep detail and abstraction in parallel. No interference/RIF, no reconsolidation, no replay (priority is earned during encoding: Nat Commun 2023 replay rate ∝ laps, ↓ with familiarity). Optimal timing is a threshold policy on recall probability (Tabibian 2019); `RehearsalScheduler` is not wired into the agent loop and its 24 h cap binds at rehearsal 8. Audit also surfaced a defect: `forget()` re-applies decay from a fixed `last_rehearsed` on every `consolidate()` call, so decay scales with tick count — WM lifetime 176 s vs 4.3 h measured. 28 sources; proposes read-only `RetentionModel` + `examples/retention_probe.py`; registers DEP-014 and DEP-015.
 
-5. **Memory Consolidation Theory**
-   - How does biological memory consolidation (systems consolidation) inform artificial memory?
-   - What forgetting curve models best predict optimal retention?
-   - Literature: Ebbinghaus, McGaugh's memory consolidation, hippocampal replay
+## Active Research Directions
 
 6. **Safety-Constrained Autonomy**
    - How do we formally verify that a tension-based controller stays within safety bounds?
    - Can we derive Lyapunov functions for equilibrium-based agent stability?
    - Literature: Control theory, formal verification, AI safety
 
-## Completed Research
-<!-- Move entries here once researched -->
+7. **Interference, Retrieval-Induced Forgetting, and Reconsolidation**
+   - Is forgetting decay, interference, or inference? What would a retriever-competition mechanism look like in a text-entry store?
+   - Can retrieval-induced suppression (retrieving A makes competitor B less recallable) implement the "Specific" half of `specific_general`?
+   - Does a retrieval-triggered update window (reconsolidation) have an observable signature without synapses?
+   - Literature: Anderson, Bjork & Bjork (1994); Wixted (2004); Nader/Lee reconsolidation; Bayesian context models of interference
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
