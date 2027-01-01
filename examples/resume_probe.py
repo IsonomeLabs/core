@@ -39,10 +39,7 @@ from typing import Any
 
 from isonome.agent import IsonomeAgent
 from isonome.cognition.pillar import CognitionPillar
-from isonome.cognition.reasoning import ConfidenceCalibrator
 from isonome.mneme.pillar import MnemePillar
-from isonome.praxis.delegation import DelegationGate
-from isonome.praxis.orchestrator import ActionOrchestrator
 from isonome.praxis.pillar import PraxisPillar
 
 #: Deterministic vocabulary so the frequency model is reproducible.
@@ -344,27 +341,56 @@ def inventory_cell() -> dict:
         if pre.get(k) != post.get(k) and not k.endswith("avg_duration_ms")
     }
 
-    # Delegation gate: does its mode survive a round-trip?
-    cal = ConfidenceCalibrator()
+    # Delegation gate: does its learned calibration mode survive a full agent
+    # round-trip?  The calibrator is owned by Cognition; Praxis holds only a
+    # reference, which cannot be serialized (DEP-036).  Measured at agent
+    # level, where the calibrator has an owner.
+    wired = IsonomeAgent(
+        name="gate-wired",
+        cognition=CognitionPillar(token_capacity=2048),
+        praxis=PraxisPillar(),
+    )
+    wired.start()
+    cal = wired._cognition.reasoning.calibrator
     for i in range(60):
         cal.record(0.8, (i % 5) == 0)
-    gate = DelegationGate(calibrator=cal)
-    orch = ActionOrchestrator()
-    orch.set_delegation_gate(gate)
-    gate_payload = json.loads(json.dumps(orch.to_dict()))
-    restored_orch = ActionOrchestrator.from_dict(gate_payload)
-    restored_gate = restored_orch._delegation_gate
+    wired._praxis.set_delegation_gate(calibrator=cal)
+    wired._praxis.set_confidence_calibrator(cal)
+    live_gate = wired._praxis.orchestrator._delegation_gate
+    gate_payload = json.loads(json.dumps(wired.to_dict()))
+    restored_wired = IsonomeAgent.from_dict(gate_payload)
+    restored_gate = restored_wired._praxis.orchestrator._delegation_gate
+
+    # Control: an agent that never wired a calibrator must not acquire one on
+    # restore (no invented calibrator).
+    unwired = IsonomeAgent(
+        name="gate-unwired",
+        cognition=CognitionPillar(token_capacity=512),
+        praxis=PraxisPillar(),
+    )
+    unwired.start()
+    unwired_payload = json.loads(json.dumps(unwired.to_dict()))
+    restored_unwired = IsonomeAgent.from_dict(unwired_payload)
 
     return {
         "flat_stat_keys": len(pre),
         "differing_keys": len(diff),
         "diff": diff,
         "delegation_gate": {
-            "payload_has_gate": "delegation_gate" in gate_payload,
-            "live_mode": gate.compute_mode().name,
+            "payload_has_gate": "delegation_gate" in gate_payload["praxis"],
+            "payload_has_calibrator_reference": gate_payload["praxis"][
+                "_pillar_config"
+            ].get("has_calibrator_reference"),
+            "live_mode": live_gate.compute_mode().name,
             "restored_mode": restored_gate.compute_mode().name if restored_gate else None,
             "restored_calibrator": restored_gate._calibrator is not None if restored_gate else None,
             "restored_ece_threshold": restored_gate._ece_threshold if restored_gate else None,
+            "unwired_payload_has_calibrator_reference": unwired_payload["praxis"][
+                "_pillar_config"
+            ].get("has_calibrator_reference"),
+            "unwired_restored_orchestrator_calibrator": (
+                restored_unwired._praxis.orchestrator._confidence_calibrator is not None
+            ),
         },
     }
 
