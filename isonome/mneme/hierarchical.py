@@ -183,8 +183,10 @@ class MemoryEntry:
             # The boosted strength is "as of t": restart the decay interval here
             # so the pre-rehearsal gap is not charged a second time.
             # NOTE: ``last_decayed = t`` is unconditional; an injected clock
-            # that moves backwards re-opens the interval (see DEP-024 — a
-            # monotone clock is the caller's contract until store() has one).
+            # that moves backwards re-opens the interval. An anchor clamp
+            # was measured and rejected: entries born on the wall clock
+            # (~1.7e9) would be pinned there (DEP-024), so a monotone clock
+            # stays the caller's contract even though store() now has one.
             last_decayed=t,
         )
 
@@ -642,6 +644,7 @@ class HierarchicalMneme:
         source: str | None = None,
         tags: tuple[str, ...] = (),
         metadata: dict | None = None,
+        now: float | None = None,
     ) -> MemoryEntry:
         """Store new content in working memory.
 
@@ -654,6 +657,13 @@ class HierarchicalMneme:
             source: Where this memory came from (e.g., 'attention_prune').
             tags: Categorical tags for retrieval and pattern extraction.
             metadata: Optional structured metadata.
+            now: Optional clock value (epoch seconds) stamped into
+                ``created_at`` / ``last_accessed`` / ``last_rehearsed``
+                instead of ``time.time()`` (DEP-024). Defaults to ``None``
+                (wall clock), which is what production callers get. An entry
+                stored without a clock is born on the wall and must not be
+                mixed into a fake-clock experiment: its decay anchor is
+                ~1.7e9, so the experiment cannot express its lifetime.
 
         Returns:
             The created MemoryEntry.
@@ -662,6 +672,7 @@ class HierarchicalMneme:
         if len(self._working) >= self.WORKING_CAPACITY:
             self._evict_working()
 
+        t = now if now is not None else time.time()
         entry = MemoryEntry(
             content=content,
             tier=MemoryTier.WORKING,
@@ -669,6 +680,9 @@ class HierarchicalMneme:
             source=source,
             tags=tags,
             metadata=frozendict(metadata or {}),
+            created_at=t,
+            last_accessed=t,
+            last_rehearsed=t,
         )
         self._working[entry.id] = entry
         self._update_patterns(content, tags)
@@ -679,14 +693,16 @@ class HierarchicalMneme:
         items: Sequence[tuple[str, float]],
         *,
         source: str | None = None,
+        now: float | None = None,
     ) -> list[MemoryEntry]:
         """Store multiple items efficiently.
 
-        Each item is (content, significance).
+        Each item is (content, significance). ``now`` is forwarded to every
+        ``store()`` (DEP-024); default ``None`` = wall clock.
         """
         results = []
         for content, sig in items:
-            results.append(self.store(content, significance=sig, source=source))
+            results.append(self.store(content, significance=sig, source=source, now=now))
         return results
 
     @staticmethod
@@ -1002,6 +1018,7 @@ class HierarchicalMneme:
         attention_score: float,
         *,
         tags: tuple[str, ...] = (),
+        now: float | None = None,
     ) -> MemoryEntry | None:
         """Handle a chunk pruned from the Attention Equilibrium System.
 
@@ -1014,6 +1031,7 @@ class HierarchicalMneme:
             content: The pruned chunk content.
             attention_score: The attention score at the time of pruning.
             tags: Optional tags from the attention system.
+            now: Optional clock value forwarded to ``store()`` (DEP-024).
 
         Returns:
             The MemoryEntry if stored, None if rejected.
@@ -1042,6 +1060,7 @@ class HierarchicalMneme:
             significance=significance,
             source="attention_prune",
             tags=tags,
+            now=now,
         )
 
     # ══════════════════════════════════════════════════════════════
