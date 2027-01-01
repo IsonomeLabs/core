@@ -32,16 +32,45 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-6. **Safety-Constrained Autonomy**
-   - How do we formally verify that a tension-based controller stays within safety bounds?
-   - Can we derive Lyapunov functions for equilibrium-based agent stability?
-   - Literature: Control theory, formal verification, AI safety
-
 7. **Interference, Retrieval-Induced Forgetting, and Reconsolidation**
    - Is forgetting decay, interference, or inference? What would a retriever-competition mechanism look like in a text-entry store?
    - Can retrieval-induced suppression (retrieving A makes competitor B less recallable) implement the "Specific" half of `specific_general`?
    - Does a retrieval-triggered update window (reconsolidation) have an observable signature without synapses?
    - Literature: Anderson, Bjork & Bjork (1994); Wixted (2004); Nader/Lee reconsolidation; Bayesian context models of interference
+
+8. **Liveness Monitors for Adaptive Components**
+   - Every adaptive component (calibrator, damping, delegation gate, rehearsal
+     scheduler) can degrade responsiveness in the name of a safety statistic.
+     What is the monitor for "still acting" as opposed to "still safe"?
+     Simplex / runtime assurance separates the two; the safety literature is
+     thin on liveness for cognitive loops.
+   - Literature: runtime assurance, Simplex, strong/weak fairness, deadlock
+     detection in reactive systems, guardian/pattern-based liveness monitors.
+
+## Completed Research (continued)
+
+### 6. Safety-Constrained Autonomy — 2026-12-31
+- **Findings**: research/safety-constrained-autonomy.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: Three properties are conflated by "safety". The equilibrium engine
+  is a saturating integrator (`p ← clip(p + (1−d)·s·c)`, no restoring term):
+  measured RMS deviation grows as t^0.47 at small amplitude (random walk, 0.5)
+  and saturates at 0.59–0.71 vs the uniform-on-clip 1/√3 = 0.577 — so
+  boundedness is the clamp's property and no Lyapunov function exists for the
+  open loop. Separation between two engines under identical input is preserved
+  exactly (max gap = start gap, 1e-16) and decays only after a clip binds —
+  no contraction certificate. The closed-loop restoring term
+  (`_emit_stress_feedback`) is a deadband relay (stress > 0.3 only, one
+  axis, capped at stress·0.10 → 10% of a single caller's authority), making the
+  loop switched; under ±0.6 feedback the deadband is open 96% of ticks and
+  boundary occupancy is 8–12%. Measured defect (DEP-018): adaptive damping
+  latches at 0.95 after one coherent oscillation episode (33 events, 7/8 axes)
+  and never recovers in 500 quiet ticks — root cause: effective damping is
+  written into `TensionAxis.damping`, destroying the decay anchor; the latch is
+  serialized. No CLIPPED event exists in the tension log though 54% of noisy
+  ticks have an axis on the wall. Proposes read-only `EnvelopeAudit` +
+  `TensionSafetyFilter` (band p_max < 1); certificate objects are the filter
+  and the cooldown budget, not the controller. `examples/safety_envelope_probe.py`.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
