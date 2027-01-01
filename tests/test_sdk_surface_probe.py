@@ -144,6 +144,12 @@ class TestCellCQuickstart:
         assert c["agent_from_readme_constructs"] is False
         assert c["agent_from_readme_error"] == "FileNotFoundError"
 
+    def test_pypi_does_not_serve_the_package_yet(self, c):
+        if c["pypi_published"] is None:
+            pytest.skip("no network")
+        assert c["pypi_published"] is False
+        assert c["pypi_http_status"] == "404"
+
     def test_readme_names_a_closed_calibration_pipeline(self, c):
         assert c["readme_quotes_a_calibration_pipeline"] is True
         assert "isonome" in c["readme_pip_install_commands"]

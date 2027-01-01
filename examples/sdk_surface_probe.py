@@ -277,6 +277,18 @@ def quickstart_cell() -> dict[str, Any]:
 
     pip_targets = sorted(set(re.findall(r"pip install (isonome[\w\[\]]*)", text)))
 
+    pypi_status: str | None = None
+    try:
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen("https://pypi.org/pypi/isonome/json", timeout=5) as resp:
+                pypi_status = f"{resp.status}"
+        except urllib.error.HTTPError as exc:
+            pypi_status = f"{exc.code}"
+    except Exception:  # noqa: BLE001 - offline is not a finding
+        pypi_status = None
+
     return {
         "python_blocks": python_blocks,
         "bash_blocks": shell_blocks,
@@ -287,6 +299,8 @@ def quickstart_cell() -> dict[str, Any]:
         "readme_examples_referenced": referenced_examples,
         "readme_examples_present": len(examples_present),
         "readme_pip_install_commands": pip_targets,
+        "pypi_http_status": pypi_status,
+        "pypi_published": (pypi_status == "200") if pypi_status else None,
         "appconfig_from_readme_constructs": True,
         "agent_from_readme_constructs": construct_error is None,
         "agent_from_readme_error": construct_error,
