@@ -19,9 +19,11 @@ paradigm built from the framework's own API:
   G  practice on a driven clock: the RIF signature is still 0.0 and the
                             accessed entry decays like its peers
 
-No production code is imported differently than a caller would; the only
-private access is ``_rewind``, which back-dates the decay anchors so a
-retrieval-practice study can be placed in the past without waiting.
+No production code is imported differently than a caller would: the whole
+study is placed on an injected clock ``T0 = 1000.0`` through the public API
+(``store(now=...)``, ``consolidate(now=...)``, ``recall(now=...)``).  There is
+no private back-dating (DEP-024) — no ``_rewind`` on ``_episodic`` — so the
+same experiment is reproducible bit-for-bit without touching internals.
 
 Usage:
     python examples/interference_probe.py
@@ -33,13 +35,14 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from dataclasses import replace
 
 from isonome.mneme.hierarchical import HierarchicalMneme
 
 PRACTISED = ("fruit", "tool")
 BASELINE = ("animal", "gem")
 HOUR = 3600.0
+T0 = 1000.0  # injected clock: the study starts here, never on the wall
+PRE = 3 * HOUR  # injected delay between study and practice
 
 
 # ── helpers ───────────────────────────────────────────────────────────────
@@ -49,24 +52,17 @@ def _study(
     categories: tuple[str, ...] = PRACTISED + BASELINE,
     items: int = 3,
     *,
-    now: float | None = None,
+    now: float = T0,
 ) -> HierarchicalMneme:
-    """Store ``items`` per category and put them all in episodic memory."""
+    """Store ``items`` per category on the injected clock; promote to episodic."""
     mneme = HierarchicalMneme()
-    t = time.time() if now is None else now
     for category in categories:
         for i in range(items):
-            mneme.store(f"{category} item{i}", significance=0.8, tags=(category,))
-            mneme.consolidate(now=t)
+            mneme.store(
+                f"{category} item{i}", significance=0.8, tags=(category,), now=now
+            )
+            mneme.consolidate(now=now)
     return mneme
-
-
-def _rewind(mneme: HierarchicalMneme, seconds: float) -> None:
-    """Back-date every episodic entry's decay anchors by ``seconds``."""
-    for key, entry in list(mneme._episodic.items()):
-        anchor = entry.last_rehearsed - seconds
-        decayed = None if entry.last_decayed is None else entry.last_decayed - seconds
-        mneme._episodic[key] = replace(entry, last_rehearsed=anchor, last_decayed=decayed)
 
 
 def _by_content(mneme: HierarchicalMneme) -> dict[str, float]:
@@ -78,12 +74,14 @@ def _cue_score(mneme: HierarchicalMneme, entry, cue: str) -> float:
     return mneme._relevance_score(entry, mneme._tokenize(cue))
 
 
-def _practice(mneme: HierarchicalMneme, repeats: int) -> list[str]:
+def _practice(
+    mneme: HierarchicalMneme, repeats: int, *, now: float | None = None
+) -> list[str]:
     """Retrieval practice: one Rp+ per practised category, ``repeats`` times."""
     seen: list[str] = []
     for category in PRACTISED:
         for _ in range(repeats):
-            got = mneme.recall(f"{category} item0", max_results=1)
+            got = mneme.recall(f"{category} item0", max_results=1, now=now)
             seen.append(got[0].content if got else "<none>")
     return seen
 
@@ -91,11 +89,10 @@ def _practice(mneme: HierarchicalMneme, repeats: int) -> list[str]:
 def _cell_a(items: int, repeats: int) -> dict:
     """Facilitation only: what happens to the three item classes."""
     mneme = _study(items=items)
-    _rewind(mneme, 3 * HOUR)
-    mneme.consolidate(now=time.time())
+    mneme.consolidate(now=T0 + PRE)  # 3 h of injected time since study
     before = _by_content(mneme)
 
-    retrieved = _practice(mneme, repeats)
+    retrieved = _practice(mneme, repeats, now=T0 + PRE)
     after = _by_content(mneme)
 
     def delta(pred) -> list[float]:
@@ -122,10 +119,9 @@ def _cell_b(items: int, repeats: int, delays: tuple[float, ...]) -> dict:
     rows = []
     for delay in delays:
         mneme = _study(items=items)
-        _rewind(mneme, 3 * HOUR)
-        mneme.consolidate(now=time.time())
-        _practice(mneme, repeats)
-        mneme.consolidate(now=time.time() + delay)  # advance the clock
+        mneme.consolidate(now=T0 + PRE)
+        _practice(mneme, repeats, now=T0 + PRE)
+        mneme.consolidate(now=T0 + PRE + delay)  # advance the clock
         entries = list(mneme.episodic_memory)
         # Each item is probed with its own category cue, the way the paradigm
         # tests Nrp items from unpractised categories.
@@ -156,8 +152,7 @@ def _cell_b(items: int, repeats: int, delays: tuple[float, ...]) -> dict:
 def _cell_c(items: int = 12, repeats: int = 6) -> dict:
     """Blocking: retrieval practice displaces a rival by rank, not by strength."""
     mneme = _study(items=items)
-    _rewind(mneme, 3 * HOUR)
-    mneme.consolidate(now=time.time())
+    mneme.consolidate(now=T0 + PRE)
 
     def ranked() -> list[tuple[str, float, float]]:
         entries = [e for e in mneme.episodic_memory if e.content.startswith("fruit ")]
@@ -167,7 +162,7 @@ def _cell_c(items: int = 12, repeats: int = 6) -> dict:
     before = ranked()
     weakest = before[-1][0]  # practice the bottom of the ranking
     for _ in range(repeats):
-        mneme.recall(weakest, max_results=1)
+        mneme.recall(weakest, max_results=1, now=T0 + PRE)
     after = ranked()
 
     def rank(table: list[tuple[str, float, float]], label: str) -> int:
@@ -195,7 +190,7 @@ def _cell_d() -> dict:
     """Saturation: at strength 1.0 the retrieval boost is clipped away."""
     mneme = _study(items=3)
     before = _by_content(mneme)
-    _practice(mneme, 6)
+    _practice(mneme, 6, now=T0)
     after = _by_content(mneme)
     return {
         "strength_at_practice": round(next(iter(before.values())), 6),
@@ -309,11 +304,12 @@ def _cell_g(items: int = 3, repeats: int = 6, delay: float = HOUR) -> dict:
 def _cell_f() -> dict:
     """Reconsolidation signature: a post-retrieval store never updates the trace."""
     mneme = _study(items=3)
-    _rewind(mneme, 3 * HOUR)
-    mneme.consolidate(now=time.time())
+    mneme.consolidate(now=T0 + PRE)
     before = {e.content for e in mneme.episodic_memory}
-    mneme.recall("fruit item0", max_results=1)          # the reminder
-    mneme.store("fruit item0 banana split", significance=0.8, tags=("fruit",))
+    mneme.recall("fruit item0", max_results=1, now=T0 + PRE)  # the reminder
+    mneme.store(
+        "fruit item0 banana split", significance=0.8, tags=("fruit",), now=T0 + PRE
+    )
     after = {e.content for e in mneme.episodic_memory}
     wm = {e.content for e in mneme.working_memory}
     merged = "fruit item0" in after and "banana" in next(
