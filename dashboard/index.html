@@ -4201,7 +4201,7 @@ function renderRetentionClock(ret) {
   const cells = [
     `entries scanned <b>${c.entries_scanned === undefined ? "--" : c.entries_scanned}</b>`,
     `anchor span <b>${fmtRetDuration(c.anchor_span_s || 0)}</b>`,
-    `future anchors <b${c.future_anchor_count > 0 ? ' class="ret-bad"' : ''}>${c.future_anchor_count || 0}</b>`,
+    `future anchors <b>${c.future_anchor_count || 0}</b>`,
     `anchor &lt; created <b>${c.anchor_before_created || 0}</b>`,
     `self-test <b>${selfOk}/5 honoured</b>`,
     `store born <b>${st.store_born_wall ? "wall" : "NOT wall"}</b>`,
