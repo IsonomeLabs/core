@@ -26,7 +26,7 @@ from typing import (
 from uuid import UUID, uuid4
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializationInfo, field_serializer
 
 # ═══════════════════════════════════════════════════════════════════
 # Fundamental types
@@ -161,6 +161,22 @@ class TensionSnapshot(BaseModel):
             "legacy payload, or a snapshot built straight off an engine (DEP-026)."
         ),
     )
+
+    @field_serializer("axes")
+    def _serialize_axes(
+        self, axes: frozenset[TensionAxis], info: SerializationInfo
+    ) -> list[dict[str, Any]]:
+        """Serialize ``axes`` as a deterministic list of element dicts.
+
+        Sorted by axis id, so python and JSON modes agree and the wire order
+        does not depend on frozenset iteration. Without this serializer,
+        python-mode ``model_dump()`` raises ``TypeError: unhashable type:
+        'dict'`` on any non-empty ``frozenset[TensionAxis]`` — pydantic hashes
+        each element dict when building the python-mode value (DEP-028).
+        The ``frozenset`` annotation, frozen config and hash semantics are
+        unchanged; only the dumped representation is defined.
+        """
+        return [a.model_dump(mode=info.mode) for a in sorted(axes, key=lambda a: a.id)]
 
     def get(self, axis_id: TensionID) -> TensionAxis | None:
         for axis in self.axes:
