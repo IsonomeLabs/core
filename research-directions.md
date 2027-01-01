@@ -32,7 +32,26 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-(none — directions 1–8 are researched; add new directions here)
+10. **Temporal credit assignment across ticks** — every feedback carries a
+    `signal` and a `confidence`, and is applied to an axis in the tick it
+    arrives; but an outcome (execution success, recall hit, GC effectiveness)
+    is observed ticks later. Does anything in the framework attribute an
+    outcome to the feedback that caused it more than one tick earlier? Measure
+    the lag between a signal and the observable it was supposed to move, and
+    whether the adaptive rules (damping, threshold, risk cutoff) read a
+    delayed or an immediate error.
+11. **Cross-pillar arbitration on a shared axis** — three pillars can push the
+    same tension axis in the same tick (`signal`, `confidence`, `source`).
+    What is the composition rule (sum, last-writer, confidence-weighted), is
+    the order deterministic, and can two pillars cancel with no record of the
+    cancellation? Measure a tick where Cognition and Mneme push opposite ways
+    and ask what the axis position and the TensionEventLog say happened.
+12. **Cache coherence between the calibration caches and the live calibrator** —
+    `UnifiedCalibrationCache` / `CalibrationCache` have TTL, eviction and
+    certification filters that the live `ConfidenceCalibrator` does not share.
+    When the calibrator is fed outcomes in-process, what does the cache still
+    report (and for how long)? Which consumer trusts the cache rather than the
+    calibrator, and does a restart (direction 9) reset one but not the other?
 
 ## Completed Research (continued)
 
@@ -126,6 +145,37 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   (one deadline per component, LIVE/SPENT/OVERDUE, exogenous clock, no shared
   state; DEP-029) and leaves the monitor additive because the two defects matter
   more than the monitor. 40 sources; registers DEP-029..032.
+
+### 9. Resume Fidelity — 2027-01-01
+- **Findings**: research/resume-fidelity.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: `to_dict()` promises "the agent can be reconstructed with identical
+  state"; measured, the counters round-trip and the state they count does not. A
+  9-chunk / 87-token context window (utilization 0.169922) serializes
+  `chunks_active: 9` and restores with **0 chunks, 0 tokens, utilization 0.0**;
+  5 of 26 `attention.stats` keys differ (chunks_active, tokens_used, utilization,
+  entropy_estimate, enforcement.auto_gc_triggered) and the payload never carries
+  tokens or content. The surprisal model is reset — `_token_frequencies` 42 keys /
+  1230 tokens → 0 / 0, entropy 3.782608 → 0.0, and an identical probe string
+  scores **3.793484 → 3.0** (the `_total_tokens_seen == 0` constant), so the term
+  stops discriminating. Behaviour: live vs resumed twins fed the same chunk per
+  tick diverge at **tick 9, the first tick after the checkpoint**; by tick 20 live
+  ran 5 GC cycles with 9 pruned (utilization 0.164) and resumed ran 4 with **0
+  pruned** (utilization 0.721). The reasoning ledger (sessions 1, total_nodes 94,
+  branches 93, evidence 93, avg_confidence 0.8515, depth 5.0) is zeroed although
+  `RecursiveReasoningEngine.to_dict()` carries it and has **0 production
+  callers** — the pillar writes only `tension_profile`. `restore()` leaves
+  `_initialized` False, so the natural `restore() → start() → tick()` re-runs
+  `_on_initialize` and wipes what restore recovered: `gc_cycles 2 → 0`,
+  attention ECE 0.42 → 0.0, calibrator predictions 25 → 0. Lifecycle is not
+  serialized (idle → created). 11 of 77 flat stat keys differ. The delegation gate
+  round-trips its thresholds and records but not its calibrator (OVERCONFIDENT →
+  UNCALIBRATED), since `DelegationGate.from_dict(data)` is called with no
+  `calibrator=`. Mneme is the contrast: the only pillar whose `serialize()` is a
+  `to_dict()` delegation and whose round-trip tests compare contents. Proposes
+  durable / derived / referenced classes + a read-only `ResumeReport`
+  (`written`, `dropped`, `unbound`, `context_lost`); registers DEP-033..037.
+  24 sources.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
