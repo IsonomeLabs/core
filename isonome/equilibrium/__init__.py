@@ -1243,6 +1243,24 @@ class EquilibriumEngine:
             trigger=trigger,
         )
 
+    def _step_axis(self, axis: TensionAxis, delta: float) -> TensionAxis:
+        """Apply one feedback step at the effective damping, keeping static damping.
+
+        ``TensionAxis.adjust`` reads ``self.damping`` for its step gain, so the
+        adaptive controller's effective damping has to ride along on a scratch
+        copy for the step. The returned axis carries the axis's *configured*
+        damping: overwriting the stored static field with the effective value
+        is what created the DEP-018 latch (the controller's decay branch anchors
+        on the configured base, so once the field held the boosted value the
+        decay branch compared ``current - decay`` against ``current`` and could
+        never move, and the polluted value was persisted by ``to_dict``).
+        """
+        if self._adaptive_damping is None:
+            return axis.adjust(delta)
+        eff = self._adaptive_damping.effective_damping(axis.id)
+        stepped = axis.model_copy(update={"damping": eff}).adjust(delta)
+        return stepped.model_copy(update={"damping": axis.damping})
+
     def apply_feedback(self, feedback: Feedback) -> TensionAxis:
         """Process a single feedback signal and return the updated axis.
 
@@ -1291,15 +1309,9 @@ class EquilibriumEngine:
                     tick=self._tick,
                 )
 
-        # Apply adaptive damping if controller is enabled
-        if self._adaptive_damping is not None:
-            adaptive_d = self._adaptive_damping.effective_damping(
-                feedback.tension_axis_id
-            )
-            axis = axis.model_copy(update={"damping": adaptive_d})
-
-        # Apply the adjustment (damping is internal to TensionAxis.adjust)
-        new_axis = axis.adjust(effective_delta)
+        # Apply the adjustment at the effective damping (internal to
+        # TensionAxis.adjust); the stored axis keeps its configured damping.
+        new_axis = self._step_axis(axis, effective_delta)
 
         # Track history for oscillation detection
         self._history[feedback.tension_axis_id].append(new_axis.position)
@@ -1384,6 +1396,7 @@ class EquilibriumEngine:
         """
         # Phase 1: compute all new positions
         updates: dict[TensionID, TensionAxis] = {}
+        step_damping: dict[TensionID, float] = {}
         for fb in feedbacks:
             axis = self._axes.get(fb.tension_axis_id)
             if axis is None:
@@ -1409,13 +1422,12 @@ class EquilibriumEngine:
                         confidence=fb.confidence,
                         tick=self._tick,
                     )
-            # Apply adaptive damping if available
+            # Step at the effective damping; the stored axis keeps its configured one
             if self._adaptive_damping is not None:
-                adaptive_d = self._adaptive_damping.effective_damping(
-                    fb.tension_axis_id
+                step_damping[fb.tension_axis_id] = (
+                    self._adaptive_damping.effective_damping(fb.tension_axis_id)
                 )
-                axis = axis.model_copy(update={"damping": adaptive_d})
-            updates[fb.tension_axis_id] = axis.adjust(effective_delta)
+            updates[fb.tension_axis_id] = self._step_axis(axis, effective_delta)
 
         # Phase 2: apply all updates
         for axis_id, new_axis in updates.items():
@@ -1478,7 +1490,11 @@ class EquilibriumEngine:
                 # Since updates are already applied, we use the delta to reconstruct.
                 pos_after = new_axis.position
                 effective_delta = fb.signal * fb.confidence
-                pos_before = pos_after - effective_delta * (1 - new_axis.damping)
+                # Step gain actually used (effective damping, not the static one)
+                used_damping = step_damping.get(
+                    fb.tension_axis_id, new_axis.damping
+                )
+                pos_before = pos_after - effective_delta * (1 - used_damping)
                 self._tick += 1
                 self._event_log.record(
                     event_type=TensionEventType.FEEDBACK_APPLIED,
