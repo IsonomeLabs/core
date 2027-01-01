@@ -29,9 +29,11 @@ Read-only.  Nine cells:
   G identity — do the three key classes compute the same digest, and what does a
               re-calibration of the same key do to a certified hit (overwrite,
               no version, no history)?
-  H ttl clock — TTL is measured on ``time.monotonic`` and that value is written
-              to disk: same-boot expiry vs a reboot that rewinds the clock; the
-              calibrator's two retention regimes (all-time bins vs 200-window).
+  H ttl clock — TTL is measured on a persisted wall clock (``measured_at``): a
+              24 h-old entry expires after a restart, a pre-fix payload carrying
+              only a monotonic ``cached_at`` is refused, the clock is injectable,
+              and an expired read counts as an eviction; the calibrator's two
+              retention regimes (all-time bins vs 200-window).
   I pipeline — the real ``CalibrationPipeline``: does it cache an uncertified
               package, and what does the unified cache infer from the artifact
               it writes (nested ``sim_metrics["validation"]``)?
@@ -585,7 +587,7 @@ def identity_cell() -> dict[str, Any]:
 
 
 def ttl_clock_cell() -> dict[str, Any]:
-    """TTL is measured on ``time.monotonic`` — which is written to disk."""
+    """TTL is measured on a persisted wall clock, so a reboot cannot rewind it."""
     with tempfile.TemporaryDirectory() as tmp:
         cache = UnifiedCalibrationCache(root_dir=tmp)
         key = UnifiedCacheKey(
@@ -598,29 +600,57 @@ def ttl_clock_cell() -> dict[str, Any]:
         )
         path = next(pathlib.Path(tmp).rglob("entry.json"))
         payload = json.loads(path.read_text(encoding="utf-8"))
-        stored = payload["entry"]["cached_at"]
-        now = time.monotonic()
-        ttl = payload["entry"]["ttl"]
+        entry_payload = payload["entry"]
+        stored_wall = entry_payload.get("measured_at") or 0.0
+        now = time.time()
+        ttl = entry_payload["ttl"]
 
         # (1) Same boot: an entry older than its TTL expires on read.
         payload_old = json.loads(path.read_text(encoding="utf-8"))
-        payload_old["entry"]["cached_at"] = now - 120.0
+        payload_old["entry"]["measured_at"] = now - 120.0
         path.write_text(json.dumps(payload_old), encoding="utf-8")
         same_boot_expired = UnifiedCalibrationCache(root_dir=tmp).get(key) is None
 
-        # (2) "Reboot": monotonic restarts near 0 while the file still holds the
-        # previous boot's uptime, so now − cached_at is negative and TTL never fires.
-        payload_future = json.loads(path.read_text(encoding="utf-8"))
-        payload_future["entry"]["cached_at"] = now + 50_000.0
-        path.write_text(json.dumps(payload_future), encoding="utf-8")
-        reboot_entry = UnifiedCalibrationCache(root_dir=tmp).get(key)
-        reboot_age = (
-            time.monotonic() - payload_future["entry"]["cached_at"]
-            if reboot_entry is not None
+        # (2) "Reboot": the file holds a wall-clock stamp from a previous boot
+        # (24 h old), so a fresh process reads a positive age and expires it.
+        payload_age = json.loads(path.read_text(encoding="utf-8"))
+        payload_age["entry"]["measured_at"] = now - 86_400.0
+        path.write_text(json.dumps(payload_age), encoding="utf-8")
+        aged_entry = UnifiedCalibrationCache(root_dir=tmp).get(key)
+        aged_age = (
+            now - payload_age["entry"]["measured_at"]
+            if aged_entry is not None
             else None
         )
 
-        # (3) Core: the same clock, restored verbatim through from_dict.
+        # (3) A pre-fix payload carries only a monotonic ``cached_at``.  The stamp
+        # is unreadable across boots, so a TTL on it must be refused (expired),
+        # never treated as fresh -- even when the old stamp is in the future.
+        legacy_payload = json.loads(path.read_text(encoding="utf-8"))
+        legacy_payload["entry"].pop("measured_at", None)
+        legacy_payload["entry"]["cached_at"] = time.monotonic() + 50_000.0
+        legacy_payload["entry"]["ttl"] = 60.0
+        path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+        legacy_entry = UnifiedCalibrationCache(root_dir=tmp).get(key)
+
+        # (4) The wall clock is injectable: age an entry without sleeping.
+        inject_key = UnifiedCacheKey(
+            topology_hash="f" * 64, task_type="reach", vla_version="v1"
+        )
+        clock_cache = UnifiedCalibrationCache()
+        clock_cache.put(
+            inject_key,
+            UnifiedCacheEntry(
+                kernel_path="k", certified=True, ttl=60.0, measured_at=1000.0
+            ),
+            topology_vector=None,
+        )
+        clock_hit_at = clock_cache.get(inject_key, now=1030.0) is not None
+        clock_miss_at = clock_cache.get(inject_key, now=1100.0) is None
+
+        # (5) Core: the wall stamp round-trips through to_dict/from_dict, a future
+        # monotonic cached_at no longer decides expiry, and an expired read is
+        # counted as an eviction (misses stays).
         core = CoreCalibrationCache()
         ckey = CalibrationCacheKey(
             topology_hash=KEY[0], task_type=KEY[1], vla_version=KEY[2]
@@ -640,22 +670,30 @@ def ttl_clock_cell() -> dict[str, Any]:
         age_then = core.get(ckey)
         stats_after = dataclasses.asdict(core.stats)
 
-        # (4) The calibrator's own retention: bins are all-time, the window is 200.
+        # (6) The calibrator's own retention: bins are all-time, the window is 200.
         cal = ConfidenceCalibrator()
         _feed(cal, 5, accuracy=0.0)  # early failure...
         _feed(cal, 250, accuracy=1.0)  # ...then 250 successes
         return {
-            "unified_entry_json_carries_monotonic_cached_at": stored > 0
+            "unified_entry_json_carries_wall_clock_measured_at": stored_wall
+            > 1_000_000_000
             and ttl == 60.0,
-            "stored_cached_at_key": "cached_at",
+            "stored_cached_at_key": "measured_at"
+            if "measured_at" in entry_payload
+            else "cached_at",
+            "stored_entry_keys": sorted(entry_payload),
+            "monotonic_cached_at_serialized": "cached_at" in entry_payload,
             "same_boot_expiry_on_read": same_boot_expired,
-            "reboot_entry_loaded": reboot_entry is not None,
-            "reboot_reported_age_s": round(reboot_age, 3)
-            if reboot_age is not None
+            "reboot_entry_loaded": aged_entry is not None,
+            "reboot_reported_age_s": round(aged_age, 1)
+            if aged_age is not None
             else None,
-            "reboot_entry_treated_as_fresh": reboot_entry is not None,
-            "core_restored_cached_at_equals_original": restored.cached_at
-            == entry.cached_at,
+            "reboot_entry_treated_as_fresh": aged_entry is not None,
+            "legacy_monotonic_stamp_refused": legacy_entry is None,
+            "injectable_clock_hit_at_next_minute": clock_hit_at,
+            "injectable_clock_miss_past_ttl": clock_miss_at,
+            "core_restored_measured_at_equals_original": restored.measured_at
+            == entry.measured_at,
             "core_future_monotonic_never_expires": future.is_expired is False,
             "core_expired_get_returns": age_then is None,
             "core_stats_before_expired_get": stats_before,

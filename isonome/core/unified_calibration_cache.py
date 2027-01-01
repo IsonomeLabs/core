@@ -34,6 +34,7 @@ Design principles
 * Zero breaking changes: the existing ``CalibrationCache`` (core) and
   ``CalibrationCache`` (praxis) remain untouched; this is a new module.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -124,9 +125,16 @@ class UnifiedCacheEntry:
     certified:
         Whether this entry passed composition validation.
     cached_at:
-        Monotonic timestamp when the entry was cached.
+        Monotonic timestamp when the entry was cached.  In-process only:
+        it is never serialized, because ``time.monotonic`` is per-boot.
     ttl:
         Time-to-live in seconds. ``None`` means the entry never expires.
+    measured_at:
+        Wall-clock (epoch) timestamp of the write.  The stamp the TTL is
+        evaluated against and the only one written to disk.  ``None`` only
+        for entries restored from a pre-fix payload that carried nothing
+        but a monotonic ``cached_at`` -- unreadable, so a TTL on it is
+        treated as expired.
     """
 
     kernel_path: str
@@ -134,20 +142,27 @@ class UnifiedCacheEntry:
     certified: bool = False
     cached_at: float = field(default_factory=time.monotonic)
     ttl: Optional[float] = None
+    measured_at: float | None = field(default_factory=time.time)
+
+    def is_expired_at(self, now: float) -> bool:
+        """True if the entry has exceeded its TTL at wall-clock ``now``."""
+        if self.ttl is None:
+            return False
+        if self.measured_at is None:
+            return True
+        return (now - self.measured_at) > self.ttl
 
     @property
     def is_expired(self) -> bool:
-        """True if the entry has exceeded its TTL."""
-        if self.ttl is None:
-            return False
-        return (time.monotonic() - self.cached_at) > self.ttl
+        """True if the entry has exceeded its TTL at the current wall clock."""
+        return self.is_expired_at(time.time())
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "kernel_path": self.kernel_path,
             "metadata": self.metadata,
             "certified": self.certified,
-            "cached_at": self.cached_at,
+            "measured_at": self.measured_at,
             "ttl": self.ttl,
         }
 
@@ -159,6 +174,7 @@ class UnifiedCacheEntry:
             certified=d.get("certified", False),
             cached_at=d.get("cached_at", time.monotonic()),
             ttl=d.get("ttl"),
+            measured_at=d.get("measured_at"),
         )
 
 
@@ -313,7 +329,8 @@ class UnifiedCalibrationCache:
                 kernel_path=entry.policy_package_path or "",
                 metadata=entry.to_dict(),
                 certified=bool(entry.sim_metrics.get("success_rate", 0) >= 0.99)
-                if isinstance(entry.sim_metrics, dict) else False,
+                if isinstance(entry.sim_metrics, dict)
+                else False,
             )
 
         ch = key.composite_hash()
@@ -378,11 +395,13 @@ class UnifiedCalibrationCache:
         *,
         certified_only: bool = False,
         namespace: Optional[str] = None,
+        now: float | None = None,
     ) -> UnifiedCacheEntry | None:
         """Retrieve an entry by key.
 
         Checks in-memory first.  On miss, attempts to load from disk
-        (if persistence is enabled).
+        (if persistence is enabled).  ``now`` is the wall-clock epoch the
+        TTL is evaluated against (default ``time.time()``).
         """
         namespace = namespace or self.default_namespace
         ch = key.composite_hash()
@@ -404,9 +423,11 @@ class UnifiedCalibrationCache:
             self._stats.misses += 1
             return None
 
-        if entry.is_expired:
+        at = now if now is not None else time.time()
+        if entry.is_expired_at(at):
             self._remove_entry(ik)
             self._stats.misses += 1
+            self._stats.evictions += 1
             return None
 
         if certified_only and not entry.certified:
@@ -421,6 +442,7 @@ class UnifiedCalibrationCache:
         key: UnifiedCacheKey,
         *,
         namespace: Optional[str] = None,
+        now: float | None = None,
     ) -> bool:
         """Check if a non-expired entry exists for the key."""
         namespace = namespace or self.default_namespace
@@ -434,8 +456,9 @@ class UnifiedCalibrationCache:
 
         if entry is None:
             return False
-        if entry.is_expired:
+        if entry.is_expired_at(now if now is not None else time.time()):
             self._remove_entry(ik)
+            self._stats.evictions += 1
             return False
         return True
 
@@ -464,10 +487,11 @@ class UnifiedCalibrationCache:
                     pass
         return entry
 
-    def evict_expired(self) -> int:
+    def evict_expired(self, now: float | None = None) -> int:
         """Remove all expired entries. Returns the count removed."""
+        at = now if now is not None else time.time()
         expired_keys = [
-            ik for ik, entry in self._store.items() if entry.is_expired
+            ik for ik, entry in self._store.items() if entry.is_expired_at(at)
         ]
         for ik in expired_keys:
             self._remove_entry(ik)
@@ -483,9 +507,7 @@ class UnifiedCalibrationCache:
         removed = 0
 
         # Clear in-memory entries belonging to this namespace
-        iks_to_remove = [
-            ik for ik, ns in self._namespaces.items() if ns == namespace
-        ]
+        iks_to_remove = [ik for ik, ns in self._namespaces.items() if ns == namespace]
         for ik in iks_to_remove:
             self._remove_entry(ik)
             removed += 1
@@ -574,7 +596,10 @@ class UnifiedCalibrationCache:
             stored_key = self._keys.get(ik)
             if stored_key is None:
                 continue
-            if stored_key.task_type != key.task_type or stored_key.vla_version != key.vla_version:
+            if (
+                stored_key.task_type != key.task_type
+                or stored_key.vla_version != key.vla_version
+            ):
                 continue
             stored_vec = self._topology_vectors.get(ik)
             if stored_vec is None:
@@ -601,9 +626,7 @@ class UnifiedCalibrationCache:
                     if not entry_path.exists():
                         continue
                     try:
-                        payload = json.loads(
-                            entry_path.read_text(encoding="utf-8")
-                        )
+                        payload = json.loads(entry_path.read_text(encoding="utf-8"))
                         meta_key = payload["meta"]["key"]
                         if (
                             meta_key["task_type"] != key.task_type
@@ -692,15 +715,17 @@ class UnifiedCalibrationCache:
             key = self._keys[ik]
             entry = self._store[ik]
             ns = self._namespaces.get(ik, self.default_namespace)
-            entries.append({
-                "namespace": ns,
-                "key": {
-                    "topology_hash": key.topology_hash,
-                    "task_type": key.task_type,
-                    "vla_version": key.vla_version,
-                },
-                "entry": entry.to_dict(),
-            })
+            entries.append(
+                {
+                    "namespace": ns,
+                    "key": {
+                        "topology_hash": key.topology_hash,
+                        "task_type": key.task_type,
+                        "vla_version": key.vla_version,
+                    },
+                    "entry": entry.to_dict(),
+                }
+            )
         return {"entries": entries}
 
     @classmethod

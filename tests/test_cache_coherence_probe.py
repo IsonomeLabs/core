@@ -195,12 +195,14 @@ class TestTtl:
         assert ttl["core_default_ttl"] is None
         assert ttl["core_ttl_expiry_on_read"] is True
 
-    def test_core_expiry_on_read_does_not_count_an_eviction(self, ttl: dict) -> None:
+    def test_core_expiry_on_read_counts_an_eviction(self, ttl: dict) -> None:
+        # DEP-059: the read that deletes an expired entry is an eviction, and
+        # the entry is gone, so a following evict_expired finds nothing.
         assert ttl["core_evict_expired_after_get_read"] == 0
         assert ttl["core_stats_after_expiry"] == {
             "hits": 0,
             "misses": 1,
-            "evictions": 0,
+            "evictions": 1,
             "puts": 1,
         }
 
@@ -296,29 +298,43 @@ class TestIdentity:
         assert identity["core_default_max_size_unbounded"] is True
 
 
-# ── H: the TTL clock is monotonic, and monotonic is persisted ────────────────
+# ── H: the TTL clock is a persisted wall clock ──────────────────────────────
 
 
 class TestTtlClock:
-    def test_cached_at_is_a_monotonic_stamp_written_to_disk(
+    def test_entry_json_carries_a_wall_clock_stamp_and_no_monotonic_one(
         self, ttl_clock: dict
     ) -> None:
-        assert ttl_clock["unified_entry_json_carries_monotonic_cached_at"] is True
-        assert ttl_clock["stored_cached_at_key"] == "cached_at"
+        assert ttl_clock["unified_entry_json_carries_wall_clock_measured_at"] is True
+        assert ttl_clock["stored_cached_at_key"] == "measured_at"
+        assert ttl_clock["monotonic_cached_at_serialized"] is False
+        assert "cached_at" not in ttl_clock["stored_entry_keys"]
 
     def test_same_boot_expiry_works(self, ttl_clock: dict) -> None:
         assert ttl_clock["same_boot_expiry_on_read"] is True
 
-    def test_reboot_reports_a_negative_age_and_never_expires(
-        self, ttl_clock: dict
-    ) -> None:
-        assert ttl_clock["reboot_entry_loaded"] is True
-        assert ttl_clock["reboot_reported_age_s"] == -50000.0
-        assert ttl_clock["reboot_entry_treated_as_fresh"] is True
+    def test_reboot_aged_entry_is_refused(self, ttl_clock: dict) -> None:
+        assert ttl_clock["reboot_entry_loaded"] is False
+        assert ttl_clock["reboot_entry_treated_as_fresh"] is False
+        assert ttl_clock["reboot_reported_age_s"] is None
 
-    def test_core_restores_the_monotonic_stamp_verbatim(self, ttl_clock: dict) -> None:
-        assert ttl_clock["core_restored_cached_at_equals_original"] is True
+    def test_legacy_monotonic_stamp_is_refused(self, ttl_clock: dict) -> None:
+        assert ttl_clock["legacy_monotonic_stamp_refused"] is True
+
+    def test_clock_is_injectable(self, ttl_clock: dict) -> None:
+        assert ttl_clock["injectable_clock_hit_at_next_minute"] is True
+        assert ttl_clock["injectable_clock_miss_past_ttl"] is True
+
+    def test_core_round_trips_the_wall_stamp(self, ttl_clock: dict) -> None:
+        assert ttl_clock["core_restored_measured_at_equals_original"] is True
         assert ttl_clock["core_future_monotonic_never_expires"] is True
+
+    def test_expired_read_is_counted_as_an_eviction(self, ttl_clock: dict) -> None:
+        assert ttl_clock["core_expired_get_returns"] is True
+        after = ttl_clock["core_stats_after_expired_get"]
+        before = ttl_clock["core_stats_before_expired_get"]
+        assert after["misses"] == before["misses"] + 1
+        assert after["evictions"] == before["evictions"] + 1
 
     def test_calibrator_keeps_all_time_bins_and_a_200_window(
         self, ttl_clock: dict

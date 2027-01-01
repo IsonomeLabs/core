@@ -108,10 +108,17 @@ class CalibrationCacheEntry:
     certified:
         Whether this entry passed composition validation.
     cached_at:
-        Monotonic timestamp when the entry was cached.
+        Monotonic timestamp when the entry was cached.  In-process only:
+        it is never serialized, because ``time.monotonic`` is per-boot.
     ttl:
         Time-to-live in seconds. ``None`` means the entry never expires
         (the default for calibration entries).
+    measured_at:
+        Wall-clock (epoch) timestamp of the write.  This is the stamp the
+        TTL is evaluated against, and the one written to disk.  ``None``
+        only for entries restored from a pre-fix payload that carried
+        nothing but a monotonic ``cached_at`` -- such a stamp is
+        unreadable, so a TTL on it is treated as expired.
     """
 
     kernel_path: str
@@ -119,23 +126,36 @@ class CalibrationCacheEntry:
     certified: bool = False
     cached_at: float = field(default_factory=time.monotonic)
     ttl: Optional[float] = None
+    measured_at: float | None = field(default_factory=time.time)
 
-    @property
-    def is_expired(self) -> bool:
-        """True if the entry has exceeded its TTL.
+    def is_expired_at(self, now: float) -> bool:
+        """True if the entry has exceeded its TTL at wall-clock ``now``.
 
-        Entries with ``ttl=None`` never expire.
+        Entries with ``ttl=None`` never expire.  A TTL on an entry whose
+        ``measured_at`` is unknown (a legacy monotonic-only stamp) is
+        treated as expired rather than fresh: an unreadable clock cannot
+        prove age.
         """
         if self.ttl is None:
             return False
-        return (time.monotonic() - self.cached_at) > self.ttl
+        if self.measured_at is None:
+            return True
+        return (now - self.measured_at) > self.ttl
+
+    @property
+    def is_expired(self) -> bool:
+        """True if the entry has exceeded its TTL at the current wall clock.
+
+        Entries with ``ttl=None`` never expire.
+        """
+        return self.is_expired_at(time.time())
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "kernel_path": self.kernel_path,
             "metadata": self.metadata,
             "certified": self.certified,
-            "cached_at": self.cached_at,
+            "measured_at": self.measured_at,
             "ttl": self.ttl,
         }
 
@@ -147,6 +167,7 @@ class CalibrationCacheEntry:
             certified=d.get("certified", False),
             cached_at=d.get("cached_at", time.monotonic()),
             ttl=d.get("ttl"),
+            measured_at=d.get("measured_at"),
         )
 
 
@@ -219,7 +240,11 @@ class CalibrationCache:
             self._insertion_order.remove(ch)
 
         # Enforce max_size before inserting
-        if self._max_size > 0 and len(self._store) >= self._max_size and ch not in self._store:
+        if (
+            self._max_size > 0
+            and len(self._store) >= self._max_size
+            and ch not in self._store
+        ):
             self._evict_oldest()
 
         self._store[ch] = entry
@@ -231,6 +256,7 @@ class CalibrationCache:
         self,
         key: CalibrationCacheKey,
         certified_only: bool = False,
+        now: float | None = None,
     ) -> CalibrationCacheEntry | None:
         """Retrieve an entry by key.
 
@@ -241,6 +267,10 @@ class CalibrationCache:
         certified_only:
             If True, only return entries where ``certified=True``.
             Uncertified entries are treated as misses.
+        now:
+            Wall-clock epoch to evaluate the TTL against.  Defaults to
+            ``time.time()``; injectable so callers and tests can age an
+            entry without sleeping.
 
         Returns
         -------
@@ -253,11 +283,12 @@ class CalibrationCache:
             self._stats.misses += 1
             return None
 
-        if entry.is_expired:
+        if entry.is_expired_at(now if now is not None else time.time()):
             del self._store[ch]
             del self._keys[ch]
             self._insertion_order.remove(ch)
             self._stats.misses += 1
+            self._stats.evictions += 1
             return None
 
         if certified_only and not entry.certified:
@@ -267,16 +298,17 @@ class CalibrationCache:
         self._stats.hits += 1
         return entry
 
-    def has(self, key: CalibrationCacheKey) -> bool:
+    def has(self, key: CalibrationCacheKey, now: float | None = None) -> bool:
         """Check if a non-expired entry exists for the key."""
         ch = key.composite_hash()
         entry = self._store.get(ch)
         if entry is None:
             return False
-        if entry.is_expired:
+        if entry.is_expired_at(now if now is not None else time.time()):
             del self._store[ch]
             del self._keys[ch]
             self._insertion_order.remove(ch)
+            self._stats.evictions += 1
             return False
         return True
 
@@ -289,10 +321,11 @@ class CalibrationCache:
             self._insertion_order.remove(ch)
         return entry
 
-    def evict_expired(self) -> int:
+    def evict_expired(self, now: float | None = None) -> int:
         """Remove all expired entries. Returns the count removed."""
+        at = now if now is not None else time.time()
         expired_keys = [
-            ch for ch, entry in self._store.items() if entry.is_expired
+            ch for ch, entry in self._store.items() if entry.is_expired_at(at)
         ]
         for ch in expired_keys:
             del self._store[ch]
@@ -383,14 +416,16 @@ class CalibrationCache:
         for ch in self._insertion_order:
             key = self._keys[ch]
             entry = self._store[ch]
-            entries.append({
-                "key": {
-                    "topology_hash": key.topology_hash,
-                    "task_type": key.task_type,
-                    "vla_version": key.vla_version,
-                },
-                "entry": entry.to_dict(),
-            })
+            entries.append(
+                {
+                    "key": {
+                        "topology_hash": key.topology_hash,
+                        "task_type": key.task_type,
+                        "vla_version": key.vla_version,
+                    },
+                    "entry": entry.to_dict(),
+                }
+            )
         return {"entries": entries}
 
     @classmethod
