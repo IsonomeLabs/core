@@ -2,6 +2,7 @@
 
 Records every significant event in the equilibrium engine's lifecycle:
 - Feedback applied to an axis (from any pillar)
+- The hard clip truncating a step's target (CLIPPED — DEP-019)
 - Default position adjusted (learning signal)
 - Oscillation detected on an axis
 - Engine reset
@@ -30,10 +31,12 @@ from isonome.types import Pillar, TensionID
 
 class TensionEventType(StrEnum):
     """Types of events recorded in the tension event log."""
+
     FEEDBACK_APPLIED = "feedback_applied"
     DEFAULT_ADJUSTED = "default_adjusted"
     OSCILLATION_DETECTED = "oscillation_detected"
     COOLDOWN_APPLIED = "cooldown_applied"
+    CLIPPED = "clipped"
     CONVERGENCE_SHIFTED = "convergence_shifted"
     RESET = "reset"
 
@@ -49,6 +52,10 @@ class TensionEvent:
         position_after: Axis position after the event.
         delta: The change applied (signal * confidence for feedback,
                outcome_signal * learning_rate for default adjustments).
+               For CLIPPED events: the signed amount the clamp removed
+               (clipped target - unclipped target); |delta| is the overshoot
+               and the sign says which bound bound it (negative for the
+               upper bound, positive for the lower).
         confidence: The confidence associated with the event.
         tick: The engine tick when this event occurred.
     """
@@ -424,6 +431,56 @@ class TensionEventLog:
             "affected_pillars": sorted(pillars, key=lambda p: p.value),
             "avg_multiplier": avg,
             "per_axis": per_axis,
+        }
+
+    def clip_stats(self) -> dict[str, Any]:
+        """Summary statistics for CLIPPED events (the clamp changed a target).
+
+        A CLIPPED event is recorded once per feedback step whose unclipped
+        target ``p + (1 - d_eff) * delta`` fell outside ``axis.clip``; its
+        ``delta`` is the signed amount the clamp removed.  This is a
+        read-only view of the audit trail and does not change any dynamics.
+
+        Returns:
+            A dict with:
+            - total_clipped_events: number of CLIPPED events in the log
+            - affected_axes: sorted list of axis IDs the clamp bound
+            - affected_pillars: sorted list of source pillars
+            - per_axis: dict mapping axis_id -> count of CLIPPED events
+            - max_removed: largest |delta| (the hardest the clamp bound)
+            - mean_removed: mean |delta| over the CLIPPED events
+        """
+        clipped = self.query(event_type=TensionEventType.CLIPPED)
+        if not clipped:
+            return {
+                "total_clipped_events": 0,
+                "affected_axes": [],
+                "affected_pillars": [],
+                "per_axis": {},
+                "max_removed": 0.0,
+                "mean_removed": 0.0,
+            }
+
+        axes: set[TensionID] = set()
+        pillars: set[Pillar] = set()
+        per_axis: dict[TensionID, int] = {}
+        removed = 0.0
+        max_removed = 0.0
+        for event in clipped:
+            axes.add(event.axis_id)
+            pillars.add(event.source_pillar)
+            per_axis[event.axis_id] = per_axis.get(event.axis_id, 0) + 1
+            magnitude = abs(event.delta)
+            removed += magnitude
+            max_removed = max(max_removed, magnitude)
+
+        return {
+            "total_clipped_events": len(clipped),
+            "affected_axes": sorted(axes),
+            "affected_pillars": sorted(pillars, key=lambda p: p.value),
+            "per_axis": per_axis,
+            "max_removed": max_removed,
+            "mean_removed": removed / len(clipped),
         }
 
     # ── Advanced Analysis ──────────────────────────────────────

@@ -52,6 +52,11 @@ from isonome.equilibrium.fleet import (
     FLEET_HIDDEN_GAP as FLEET_HIDDEN_GAP,
     FleetTensionView as FleetTensionView,
 )
+from isonome.equilibrium.envelope import (
+    DEFAULT_DEADBAND as DEFAULT_DEADBAND,
+    EnvelopeAudit as EnvelopeAudit,
+    EnvelopeSample as EnvelopeSample,
+)
 
 
 class PillarEquilibriumView:
@@ -1055,8 +1060,20 @@ class EquilibriumEngine:
         axes = tuple(axes) if axes is not None else self.DEFAULT_AXES
         # Initialize each axis with its position set to its default_position,
         # ensuring the agent starts at homeostasis.
+        # DEP-019: record the damping each axis was configured with so that an
+        # overwritten static ``damping`` field is detectable.  Pre-existing
+        # payloads without the field adopt their stored damping as the base
+        # (legacy ambiguity: a polluted snapshot is indistinguishable).
         axes = tuple(
-            a.model_copy(update={"position": a.default_position}) for a in axes
+            a.model_copy(
+                update={
+                    "position": a.default_position,
+                    "configured_damping": (
+                        a.damping if a.configured_damping is None else a.configured_damping
+                    ),
+                }
+            )
+            for a in axes
         )
         self._axes: dict[TensionID, TensionAxis] = {a.id: a for a in axes}
         self._history: dict[TensionID, deque[float]] = {
@@ -1067,6 +1084,7 @@ class EquilibriumEngine:
         self._feedback_count: int = 0
         self._oscillation_events: int = 0
         self._tick: int = 0
+        self._envelope_audit: EnvelopeAudit | None = None
 
         # -- Adaptive damping integration --
         if adaptive_damping is not None:
@@ -1243,6 +1261,31 @@ class EquilibriumEngine:
             trigger=trigger,
         )
 
+    def _step_gain(self, axis: TensionAxis) -> float:
+        """Damping gain the next feedback step on ``axis`` will use.
+
+        The adaptive controller's effective damping when one is bound, else the
+        axis's own static damping.  ``_step_axis`` and ``_prospective_target``
+        both read this one method so the step and its prospective audit can
+        never drift apart.
+        """
+        if self._adaptive_damping is None:
+            return axis.damping
+        return self._adaptive_damping.effective_damping(axis.id)
+
+    def _prospective_target(self, axis: TensionAxis, delta: float) -> tuple[float, bool]:
+        """Return ``(unclipped target, clip binds)`` for one feedback step.
+
+        The target is ``position + (1 - gain) * delta`` — exactly the
+        arithmetic ``TensionAxis.adjust`` performs before it clamps to
+        ``axis.clip``.  ``binds`` is True when the clamp would change it
+        (DEP-019: this is the "prospective clip" the envelope audit counts and
+        what the engine logs as a CLIPPED event).
+        """
+        candidate = axis.position + delta * (1.0 - self._step_gain(axis))
+        lo, hi = axis.clip
+        return candidate, (candidate < lo or candidate > hi)
+
     def _step_axis(self, axis: TensionAxis, delta: float) -> TensionAxis:
         """Apply one feedback step at the effective damping, keeping static damping.
 
@@ -1254,11 +1297,18 @@ class EquilibriumEngine:
         on the configured base, so once the field held the boosted value the
         decay branch compared ``current - decay`` against ``current`` and could
         never move, and the polluted value was persisted by ``to_dict``).
+
+        This is the single choke point for a feedback step, so it is also where
+        an attached ``EnvelopeAudit`` counts a step and whether ``axis.clip``
+        bound its target.  The audit only increments counters; the returned
+        axis is identical with or without one attached.
         """
-        if self._adaptive_damping is None:
-            return axis.adjust(delta)
-        eff = self._adaptive_damping.effective_damping(axis.id)
-        stepped = axis.model_copy(update={"damping": eff}).adjust(delta)
+        gain = self._step_gain(axis)
+        stepped = axis.model_copy(update={"damping": gain}).adjust(delta)
+        if self._envelope_audit is not None:
+            lo, hi = axis.clip
+            candidate = axis.position + delta * (1.0 - gain)
+            self._envelope_audit.note_step(binds=(candidate < lo or candidate > hi))
         return stepped.model_copy(update={"damping": axis.damping})
 
     def apply_feedback(self, feedback: Feedback) -> TensionAxis:
@@ -1312,6 +1362,24 @@ class EquilibriumEngine:
         # Apply the adjustment at the effective damping (internal to
         # TensionAxis.adjust); the stored axis keeps its configured damping.
         new_axis = self._step_axis(axis, effective_delta)
+
+        # DEP-019: log the clamp when it changed this step's target.  ``delta``
+        # is the signed amount removed (clipped - unclipped); the log had no
+        # way to distinguish "returned to default" from "held at the clip".
+        if self._event_log is not None:
+            candidate, binds = self._prospective_target(axis, effective_delta)
+            if binds:
+                self._tick += 1
+                self._event_log.record(
+                    event_type=TensionEventType.CLIPPED,
+                    axis_id=feedback.tension_axis_id,
+                    source_pillar=feedback.source,
+                    position_before=axis.position,
+                    position_after=new_axis.position,
+                    delta=new_axis.position - candidate,
+                    confidence=feedback.confidence,
+                    tick=self._tick,
+                )
 
         # Track history for oscillation detection
         self._history[feedback.tension_axis_id].append(new_axis.position)
@@ -1397,9 +1465,11 @@ class EquilibriumEngine:
         # Phase 1: compute all new positions
         updates: dict[TensionID, TensionAxis] = {}
         step_damping: dict[TensionID, float] = {}
+        clip_info: list[dict[str, Any] | None] = []
         for fb in feedbacks:
             axis = self._axes.get(fb.tension_axis_id)
             if axis is None:
+                clip_info.append(None)
                 continue
             effective_delta = fb.signal * fb.confidence
             # Apply feedback cooldown damping if enabled
@@ -1428,6 +1498,20 @@ class EquilibriumEngine:
                     self._adaptive_damping.effective_damping(fb.tension_axis_id)
                 )
             updates[fb.tension_axis_id] = self._step_axis(axis, effective_delta)
+            # DEP-019: remember whether the clamp changed this step's target;
+            # recorded in phase 5 next to the FEEDBACK_APPLIED event.
+            candidate, binds = self._prospective_target(axis, effective_delta)
+            if binds:
+                clip_info.append(
+                    {
+                        "axis_id": fb.tension_axis_id,
+                        "position_before": axis.position,
+                        "position_after": updates[fb.tension_axis_id].position,
+                        "removed": updates[fb.tension_axis_id].position - candidate,
+                    }
+                )
+            else:
+                clip_info.append(None)
 
         # Phase 2: apply all updates
         for axis_id, new_axis in updates.items():
@@ -1481,10 +1565,22 @@ class EquilibriumEngine:
 
         # Phase 5: record events in the tension event log
         if self._event_log is not None:
-            for fb in feedbacks:
+            for fb, clip in zip(feedbacks, clip_info):
                 new_axis = updates.get(fb.tension_axis_id)
                 if new_axis is None:
                     continue
+                if clip is not None:
+                    self._tick += 1
+                    self._event_log.record(
+                        event_type=TensionEventType.CLIPPED,
+                        axis_id=clip["axis_id"],
+                        source_pillar=fb.source,
+                        position_before=clip["position_before"],
+                        position_after=clip["position_after"],
+                        delta=clip["removed"],
+                        confidence=fb.confidence,
+                        tick=self._tick,
+                    )
                 old_axis = self._axes.get(fb.tension_axis_id)
                 # We need position_before from before the update.
                 # Since updates are already applied, we use the delta to reconstruct.
@@ -1622,6 +1718,41 @@ class EquilibriumEngine:
         """The velocity tracker, or None if not enabled."""
         return self._velocity_tracker
 
+    @property
+    def envelope_audit(self) -> EnvelopeAudit | None:
+        """The attached ``EnvelopeAudit``, or None (DEP-019, read-only)."""
+        return self._envelope_audit
+
+    def attach_envelope_audit(
+        self, audit: EnvelopeAudit | None = None
+    ) -> EnvelopeAudit:
+        """Attach a read-only ``EnvelopeAudit`` to this engine (DEP-019).
+
+        From here on ``_step_axis`` counts every feedback step and whether
+        ``axis.clip`` bound its target; ``audit.sample(engine)`` then reports
+        per-tick envelope state (boundary occupancy, clip binds, deadband,
+        damping range, static-damping drift, pinned axes).  The audit changes
+        nothing in the control path: the positions, history, controller and
+        log are byte-identical with or without it attached (the only
+        difference is the CLIPPED events the log now records on its own).
+
+        Args:
+            audit: An existing audit to attach, or None to create one.
+
+        Returns:
+            The attached ``EnvelopeAudit``.
+        """
+        if audit is None:
+            audit = EnvelopeAudit()
+        self._envelope_audit = audit
+        return audit
+
+    def detach_envelope_audit(self) -> EnvelopeAudit | None:
+        """Detach and return the current audit (None if there was none)."""
+        audit = self._envelope_audit
+        self._envelope_audit = None
+        return audit
+
     def view_for(self, pillar: Pillar) -> PillarEquilibriumView:
         """Create a structured read-only view for a specific pillar.
 
@@ -1718,6 +1849,7 @@ class EquilibriumEngine:
                     "position": a.position,
                     "default_position": a.default_position,
                     "damping": a.damping,
+                    "configured_damping": a.configured_damping,
                     "learning_rate": a.learning_rate,
                 }
                 for a in self._axes.values()
@@ -1785,6 +1917,7 @@ class EquilibriumEngine:
                 position=a_data.get("position", 0.0),
                 default_position=a_data.get("default_position", 0.0),
                 damping=a_data.get("damping", 0.3),
+                configured_damping=a_data.get("configured_damping"),
                 learning_rate=a_data.get("learning_rate", 0.1),
             )
             axes.append(axis)

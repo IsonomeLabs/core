@@ -90,6 +90,18 @@ class TensionAxis(BaseModel):
     damping: float = Field(
         default=0.3, ge=0.0, le=1.0, description="How resistant to change (0=fluid, 1=rigid)"
     )
+    configured_damping: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "The static damping the axis was configured with. The engine stamps "
+            "it at construction when it is None. It is the reference value that "
+            "makes an overwritten ``damping`` field detectable (DEP-019); in "
+            "payloads written before this field existed it is absent/null and "
+            "cannot be recovered."
+        ),
+    )
     learning_rate: float = Field(
         default=0.1, ge=0.0, le=1.0, description="How fast the default_position adapts"
     )
