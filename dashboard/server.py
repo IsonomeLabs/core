@@ -15,6 +15,7 @@ Run: python server.py [--port 8420] [--demo]
 from __future__ import annotations
 
 import argparse
+import inspect
 import io
 import json
 import math
@@ -192,6 +193,215 @@ def _mneme_retention(
         "retention_law_validated": False,
         "tiers": tiers,
         "weakest": weakest[:5],
+    }
+
+
+# ── Mneme clock contract (DEP-023 resolved / DEP-024 open) ────────
+#
+# Iteration-049 threaded an injected clock through every Mneme mutator
+# (recall / rehearse / rehearse_by_tags / rehearse_due_candidates, on top of
+# consolidate's iter-040 now=).  ``store()`` still has no clock (DEP-024) and
+# therefore ``access()``/``rehearse()`` stamp ``t`` unconditionally with no
+# anchor clamp — the caller's contract is a monotone clock.  This block is a
+# runtime check of both facts plus a scan of the live store's anchors, because
+# the retention panel above computes every lag/TTL against the wall clock and a
+# future anchor (or an injected-epoch store) silently reads as "fresh".
+
+#: A timestamp at/above this is a wall-clock epoch stamp (2001-09-09 onwards).
+WALL_EPOCH_MIN = 1e9
+#: A timestamp below this is a driven/probe clock (t0 = 1000 in the probes),
+#: not a date.
+INJECTED_EPOCH_MAX = 1e8
+#: A decay anchor this far past ``now`` is clock skew / a driven-clock store:
+#: ``_mneme_retention`` clamps lag to ``max(0, now - anchor)``, so it reads 0.
+FUTURE_ANCHOR_EPS = 1.0
+#: Seconds a store()'d entry may differ from the wall clock before it counts as
+#: "not born on the wall".
+STORE_BORN_WALL_TOLERANCE = 60.0
+
+_CLOCK_SELF_TEST_CACHE: dict[str, Any] | None = None
+
+
+def _clock_self_test(refresh: bool = False) -> dict[str, Any]:
+    """Run the DEP-023 / DEP-024 clock contract on a throwaway Mneme store.
+
+    Read-only w.r.t. the live agent: a fresh ``HierarchicalMneme`` is created,
+    one entry stored, back-dated onto an injected clock ``t0 = 1000.0`` with
+    ``dataclasses.replace`` (the same private rewind the probe uses) and then
+    driven through each mutator.  Every cell asserts the stamped value itself
+    rather than trusting the signature — ``rehearse_due_candidates`` accepted
+    ``current_time`` and dropped it before iter-049, so "accepts a clock" and
+    "honours a clock" are different claims.
+    """
+    global _CLOCK_SELF_TEST_CACHE
+    if _CLOCK_SELF_TEST_CACHE is not None and not refresh:
+        return _CLOCK_SELF_TEST_CACHE
+
+    from dataclasses import replace
+
+    from isonome.mneme.hierarchical import HierarchicalMneme
+
+    t0 = 1000.0
+    hour = 3600.0
+    res: dict[str, Any] = {"t0": t0}
+
+    mm = HierarchicalMneme()
+    wall_before = time.time()
+    entry = mm.store("clock contract probe", significance=0.5, tags=("clockprobe",))
+    wall_after = time.time()
+    # DEP-024: a fresh entry is born on the wall clock (store() takes no clock),
+    # so the probe back-dates it onto the injected timeline.
+    res["store_born_wall"] = bool(
+        entry.created_at >= wall_before - 1.0
+        and entry.created_at <= wall_after + STORE_BORN_WALL_TOLERANCE
+    )
+    mm._working[entry.id] = replace(
+        entry,
+        created_at=t0,
+        last_accessed=t0,
+        last_rehearsed=t0,
+        last_decayed=t0,
+    )
+
+    at = t0 + 3 * hour
+    got = mm.recall("clock contract probe", max_results=1, now=at)
+    res["recall_honoured"] = bool(got) and got[0].last_decayed == at and got[0].last_accessed == at
+    stored = mm._working.get(entry.id)
+    res["recall_stored_honoured"] = bool(stored) and stored.last_decayed == at
+
+    # The default path (no clock) must still stamp wall time — the iter-049 fix
+    # is a keyword, not a changed default.
+    got_default = mm.recall("clock contract probe", max_results=1)
+    res["default_stamps_wall"] = bool(got_default) and float(
+        got_default[0].last_decayed or 0.0
+    ) >= WALL_EPOCH_MIN
+
+    # No anchor clamp (DEP-024): a backwards clock moves the anchor backwards.
+    back = at - 100.0
+    got_back = mm.recall("clock contract probe", max_results=1, now=back)
+    res["backwards_moves_anchor"] = bool(got_back) and got_back[0].last_decayed == back
+
+    reh = t0 + 4 * hour
+    r = mm.rehearse(entry.id, now=reh)
+    res["rehearse_honoured"] = bool(r) and r.last_rehearsed == reh and r.last_decayed == reh
+
+    bt = t0 + 5 * hour
+    n_tags = mm.rehearse_by_tags(frozenset({"clockprobe"}), now=bt)
+    after_tags = mm._working.get(entry.id)
+    res["rehearse_by_tags_honoured"] = (
+        n_tags == 1 and bool(after_tags) and after_tags.last_decayed == bt
+    )
+
+    far = t0 + float(getattr(mm._rehearsal_scheduler, "_max_interval", 30 * 24 * hour)) + 60.0
+    n_due = mm.rehearse_due_candidates(current_time=far)
+    after_due = mm._working.get(entry.id)
+    res["rehearse_due_honoured"] = (
+        n_due >= 1 and bool(after_due) and after_due.last_rehearsed == far
+    )
+
+    res["passed"] = bool(
+        res["store_born_wall"]
+        and res["recall_honoured"]
+        and res["recall_stored_honoured"]
+        and res["default_stamps_wall"]
+        and res["backwards_moves_anchor"]
+        and res["rehearse_honoured"]
+        and res["rehearse_by_tags_honoured"]
+        and res["rehearse_due_honoured"]
+    )
+    _CLOCK_SELF_TEST_CACHE = res
+    return res
+
+
+def _mneme_clock_state(mm: Any, *, now: float | None = None) -> dict[str, Any]:
+    """Clock contract + anchor integrity for the live Mneme store.
+
+    ``mutators`` is a runtime signature read (which entry points accept a
+    clock), ``self_test`` is the behavioural check on a throwaway store, and
+    the anchor scan reports whether the *live* store's timestamps are wall
+    epoch, an injected epoch, or mixed — plus any entry whose anchor is in
+    ``now``'s future (which the retention panel would report as lag 0).
+    """
+    now = time.time() if now is None else now
+
+    def _accepts(fn: Any, *names: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return any(n in params for n in names)
+
+    mutators = {
+        "consolidate": _accepts(getattr(mm, "consolidate", None), "now"),
+        "recall": _accepts(getattr(mm, "recall", None), "now"),
+        "rehearse": _accepts(getattr(mm, "rehearse", None), "now"),
+        "rehearse_by_tags": _accepts(getattr(mm, "rehearse_by_tags", None), "now"),
+        "rehearse_due_candidates": _accepts(
+            getattr(mm, "rehearse_due_candidates", None), "current_time"
+        ),
+        "store": _accepts(getattr(mm, "store", None), "now"),
+    }
+    clocked = ("consolidate", "recall", "rehearse", "rehearse_by_tags", "rehearse_due_candidates")
+    threaded = [name for name in clocked if mutators.get(name)]
+
+    anchors: list[float] = []
+    created: list[float] = []
+    future: list[dict[str, Any]] = []
+    before_created = 0
+    scanned = 0
+    for tier_name in ("working", "episodic", "semantic"):
+        collection = getattr(mm, f"_{tier_name}", None) or {}
+        for entry in collection.values():
+            scanned += 1
+            anchor = float(entry.decay_anchor()) if hasattr(entry, "decay_anchor") else float(
+                entry.last_rehearsed
+            )
+            born = float(entry.created_at)
+            anchors.append(anchor)
+            created.append(born)
+            if anchor > now + FUTURE_ANCHOR_EPS:
+                future.append(
+                    {
+                        "id": str(entry.id)[:8],
+                        "tier": tier_name,
+                        "ahead_s": round(anchor - now, 1),
+                    }
+                )
+            if anchor < born - 1e-6:
+                before_created += 1
+
+    stamps = anchors + created
+    if not stamps:
+        epoch = "empty"
+    elif min(stamps) >= WALL_EPOCH_MIN:
+        epoch = "wall"
+    elif max(stamps) < INJECTED_EPOCH_MAX:
+        epoch = "injected"
+    else:
+        epoch = "mixed"
+
+    self_test = _clock_self_test()
+    return {
+        "computed_at": round(now, 3),
+        "entries_scanned": scanned,
+        "mutators": mutators,
+        "threaded": threaded,
+        "threaded_count": len(threaded),
+        "threaded_total": len(clocked),
+        "store_wall_bound": not mutators.get("store", False),
+        "epoch": epoch,
+        "anchor_min": round(min(anchors), 3) if anchors else None,
+        "anchor_max": round(max(anchors), 3) if anchors else None,
+        "anchor_span_s": round(max(anchors) - min(anchors), 2) if anchors else 0.0,
+        "future_anchors": sorted(future, key=lambda r: r["ahead_s"], reverse=True)[:5],
+        "future_anchor_count": len(future),
+        "anchor_before_created": before_created,
+        "anchor_clamp_present": not self_test.get("backwards_moves_anchor", False),
+        "self_test": self_test,
+        "self_test_passed": bool(self_test.get("passed", False)),
+        "wall_epoch_min": WALL_EPOCH_MIN,
+        "injected_epoch_max": INJECTED_EPOCH_MAX,
+        "future_anchor_eps": FUTURE_ANCHOR_EPS,
     }
 
 
@@ -707,6 +917,10 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         mneme_stats["retention"] = _mneme_retention(
             mm, engine_bound=(pillar_engine is not None)
         )
+        # Clock contract + anchor integrity (DEP-023 resolved / DEP-024 open):
+        # whether each mutator honours an injected clock and whether this
+        # store's anchors are even on the wall epoch the forecast assumes.
+        mneme_stats["retention"]["clock"] = _mneme_clock_state(mm)
 
     # Calibration
     calibration = None

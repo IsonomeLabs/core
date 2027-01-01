@@ -709,6 +709,18 @@
   }
   .ret-table td { padding: 2px 4px; border-bottom: 1px solid var(--grid); }
   .ret-empty { font-size: 10px; color: var(--text-dim); font-style: italic; }
+  /* Mneme clock contract (DEP-023 / DEP-024) */
+  .ret-clock { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--grid); }
+  .ret-clock-title { font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim); margin-bottom: 6px; }
+  .ret-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+  .ret-chip { font-size: 9px; padding: 1px 5px; border: 1px solid var(--grid); color: var(--text-dim); white-space: nowrap; }
+  .ret-chip.ok { border-color: var(--accent-green); color: var(--accent-green); }
+  .ret-chip.no { border-color: var(--accent-amber); color: var(--accent-amber); }
+  .ret-cells { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 9px; color: var(--text-dim); margin-top: 4px; }
+  .ret-cells b { color: var(--text-bright); font-weight: 600; }
+  .ret-warnline { font-size: 9px; color: var(--accent-amber); margin-top: 4px; }
+  .ret-warnline.ret-bad { color: var(--accent-red); }
+  .ret-clock-note { font-size: 9px; color: var(--text-dim); font-style: italic; margin-top: 6px; }
 
   /* ── Velocity / Momentum ─────────────────────────────── */
 .velocity-grid {
@@ -2581,6 +2593,7 @@
   <div class="panel panel-wide" id="retention-panel">
     <div class="panel-title">MEMORY RETENTION</div>
     <div class="ret-badges" id="ret-badges"></div>
+    <div id="ret-clock"></div>
     <div id="ret-tiers"></div>
     <div id="ret-weakest"></div>
   </div>
@@ -4008,6 +4021,8 @@ function renderRetention(state) {
   if (!badgesEl || !tiersEl || !weakEl) return;
   if (!ret) {
     badgesEl.innerHTML = "";
+    const clockEl = document.getElementById("ret-clock");
+    if (clockEl) clockEl.innerHTML = "";
     tiersEl.innerHTML = "";
     weakEl.innerHTML = '<div class="ret-empty">No retention data</div>';
     return;
@@ -4043,6 +4058,8 @@ function renderRetention(state) {
   badgesEl.innerHTML = badges
     .map(([text, cls]) => `<span class="ret-badge ${cls}">${escapeHtml(String(text))}</span>`)
     .join("");
+
+  renderRetentionClock(ret);
 
   const order = ["working", "episodic", "semantic"];
   tiersEl.innerHTML = order
@@ -4096,6 +4113,111 @@ function renderRetention(state) {
     </tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
+}
+
+// CLOCK CONTRACT — DEP-023 (every Mneme mutator takes a clock) / DEP-024
+// (store() has no clock, and access()/rehearse() stamp t unconditionally: no
+// anchor clamp, so a driven clock must be monotone). The retention rows above
+// forecast lag and TTL against the wall clock; this block reports the two
+// facts that decide whether that forecast means anything — whether each
+// mutator *honours* the clock it accepts (behavioural self-test on a throwaway
+// store, not a signature read: rehearse_due_candidates accepted current_time
+// and dropped it before iter-049), and whether this store's anchors are on the
+// wall epoch at all (anchor scan). FUTURE ANCHOR is the concrete hazard:
+// _mneme_retention clamps lag to max(0, now - anchor), so an anchor past now
+// reads as lag 0 — an entry that looks like it never decays.
+function renderRetentionClock(ret) {
+  const el = document.getElementById("ret-clock");
+  if (!el) return;
+  const c = ret && ret.clock;
+  if (!c) {
+    el.innerHTML = "";
+    return;
+  }
+  const st = c.self_test || {};
+  const mutators = c.mutators || {};
+  const names = [
+    "consolidate",
+    "recall",
+    "rehearse",
+    "rehearse_by_tags",
+    "rehearse_due_candidates",
+    "store",
+  ];
+  const chips = names
+    .map((n) => {
+      const ok = !!mutators[n];
+      const label = ok ? "\u2713 " + n + "()" : "\u2717 " + n + "() wall";
+      return `<span class="ret-chip ${ok ? "ok" : "no"}" title="${escapeHtml(
+        ok ? "accepts an injected clock" : "wall clock only (no clock parameter)"
+      )}">${escapeHtml(label)}</span>`;
+    })
+    .join("");
+
+  const badges = [];
+  const tc = c.threaded_count || 0;
+  const tt = c.threaded_total || 5;
+  badges.push(["CLOCK THREADED " + tc + "/" + tt, tc >= tt ? "" : "ret-bad"]);
+  if (c.store_wall_bound) badges.push(["STORE WALL-BOUND (DEP-024)", "ret-warn"]);
+  else badges.push(["STORE TAKES A CLOCK", ""]);
+  const epoch = String(c.epoch || "empty");
+  badges.push([
+    "ANCHOR EPOCH " + epoch.toUpperCase(),
+    epoch === "wall" || epoch === "empty" ? "" : epoch === "mixed" ? "ret-bad" : "ret-warn",
+  ]);
+  badges.push(["CLOCK SELF-TEST " + (c.self_test_passed ? "PASS" : "FAIL"), c.self_test_passed ? "" : "ret-bad"]);
+  if (c.anchor_clamp_present) badges.push(["ANCHOR CLAMP PRESENT", ""]);
+  else badges.push(["NO ANCHOR CLAMP \u00b7 MONOTONE CLOCK", "ret-warn"]);
+
+  const warns = [];
+  if (c.future_anchor_count > 0) {
+    const head = (c.future_anchors || [])[0] || {};
+    warns.push([
+      `FUTURE ANCHOR \u00d7${c.future_anchor_count} \u2014 retention lag clamps to 0, the entry reads as never-decaying` +
+        (head.ahead_s !== undefined ? ` (${head.id || "?"} ${fmtRetDuration(head.ahead_s)} ahead)` : ""),
+      "ret-bad",
+    ]);
+  }
+  if (epoch === "mixed") {
+    warns.push([
+      "MIXED EPOCHS \u2014 wall-born and driven-clock entries share this store; lag and TTL are not comparable",
+      "ret-bad",
+    ]);
+  } else if (epoch === "injected") {
+    warns.push([
+      "INJECTED EPOCH \u2014 lag/TTL above are computed at the wall clock and are not meaningful on a driven clock",
+      "ret-warn",
+    ]);
+  }
+  if (c.anchor_before_created > 0) {
+    warns.push([
+      `ANCHOR < CREATED \u00d7${c.anchor_before_created} \u2014 back-dated or driven-clock entries`,
+      epoch === "wall" ? "ret-bad" : "",
+    ]);
+  }
+
+  const selfOk = ["recall_honoured", "recall_stored_honoured", "rehearse_honoured",
+    "rehearse_by_tags_honoured", "rehearse_due_honoured"].filter((k) => st[k]).length;
+  const cells = [
+    `entries scanned <b>${c.entries_scanned === undefined ? "--" : c.entries_scanned}</b>`,
+    `anchor span <b>${fmtRetDuration(c.anchor_span_s || 0)}</b>`,
+    `future anchors <b${c.future_anchor_count > 0 ? ' class="ret-bad"' : ''}>${c.future_anchor_count || 0}</b>`,
+    `anchor &lt; created <b>${c.anchor_before_created || 0}</b>`,
+    `self-test <b>${selfOk}/5 honoured</b>`,
+    `store born <b>${st.store_born_wall ? "wall" : "NOT wall"}</b>`,
+    `default path <b>${st.default_stamps_wall ? "wall" : "NOT wall"}</b>`,
+  ];
+
+  el.innerHTML = `<div class="ret-clock">
+    <div class="ret-clock-title">CLOCK CONTRACT \u00b7 DEP-023 resolved / DEP-024 open</div>
+    <div class="ret-badges">${badges
+      .map(([text, cls]) => `<span class="ret-badge ${cls}">${escapeHtml(String(text))}</span>`)
+      .join("")}</div>
+    <div class="ret-chips">${chips}</div>
+    <div class="ret-cells">${cells.map((s) => `<span>${s}</span>`).join("")}</div>
+    ${warns.map(([t, cls]) => `<div class="ret-warnline ${cls}">${escapeHtml(String(t))}</div>`).join("")}
+    <div class="ret-clock-note">Clock chips are a runtime signature read and the self-test runs on a throwaway store (cached per process); the anchor scan reads this agent's live entries. recall/rehearse/consolidate honour an injected clock (iter-049), store() still stamps wall time and there is no anchor clamp, so an injected clock must be monotone. The lag/TTL rows above assume wall-time anchors.</div>
+  </div>`;
 }
 
 function renderTaskTypeHomeostasis(state) {
