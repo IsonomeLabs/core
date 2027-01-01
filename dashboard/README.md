@@ -637,6 +637,53 @@ exit streams, live cache runs, completion protocol, startup latency).
   `groups`, `arguments_*`, `options_*`, `help_chars_total`, `exit_code_literals`,
   `root`, `io`, `docs`, `extension`, `versions`, `flags`.
 
+### 🧊 Calibration Cache · TTL Wall Clock (DEP-059 / iteration-063)
+
+The two calibration cache entries — `CalibrationCacheEntry` (core) and
+`UnifiedCacheEntry` (unified) — advertise a TTL, and direction 12 measured that
+the stamp they serialized was `time.monotonic()`: per-boot, so a persisted stamp
+from a previous boot reported a negative age and the entry *never expired*
+(DEP-059). iteration-063 replaced it with a wall clock (`measured_at`, epoch),
+kept the monotonic `cached_at` in-process only, and made an expired read count
+an eviction. `dashboard/cache_ttl.py` is the static twin of
+`examples/cache_coherence_probe.py --cell H`: AST reads of both dataclasses plus
+a temporary round-trip that never sleeps (every age is injected via `now=`).
+
+- **Defaults row**: `measured_at DEFAULT` `both time.time`, `cached_at DEFAULT`
+  `both time.monotonic` (the one stamp kept in-process, never serialized),
+  `STORED STAMP` `measured_at`, `MONOTONIC SERIALIZED` `NO`.
+- **Expiry row**: `REBOOT 24H` `EXPIRED` (a fresh `UnifiedCalibrationCache`
+  reading a 24 h-old wall stamp does not load it), `LEGACY STAMP` `REFUSED` (a
+  pre-fix payload with only a monotonic `cached_at` and a `ttl` is expired, not
+  fresh), `LEGACY NO-TTL` `LOADS` (the same payload with `ttl=None` still loads
+  — the upgrade is not a cliff for non-expiring entries).
+- **Clock row**: `CLOCK now=1030` `HIT` / `CLOCK now=1100` `MISS` for a 60 s TTL
+  written at `measured_at=1000` on the unified cache; `CORE EVICTIONS`
+  `0 → 1` (an expired `get` counts an eviction as well as a miss, and
+  `evict_expired()` after it returns 0); `UNIFIED EVICTIONS` `COUNTED`;
+  `CORE ROUND-TRIP` `PRESERVED` (`from_dict(to_dict())` keeps `measured_at`);
+  `INJECTABLE now=` `6/6` (`get`/`has`/`evict_expired` on both caches).
+- **Contract** (`contract`, six statements, `CONTRACT` `6/6`): one wall stamp
+  serialized; defaults wall-and-monotonic; unreadable clock refused; reboot does
+  not extend the TTL; clock injectable; expired read is an eviction. The flag
+  `dep059` is CLEAR while all six hold and fires on any of them — including
+  `cached_at` reappearing in a `to_dict`, an `is_expired` that stops reading
+  `measured_at`, or a `now=` parameter removed from a cache method. Badge
+  `6/6 HELD` (or `TTL REGRESSION`, red); `NO DATA` / `NO SOURCE` when the block
+  or either module is absent.
+- **Table**: one row per contract statement — statement, side that measured it
+  (`static + round-trip`), verdict `PASS` / `FAIL`.
+- **Honest scope**: the panel is a *same-process* round-trip over a temp dir,
+  not a real reboot; the "24 h" entry is written by rewriting `measured_at` in
+  `entry.json` and reading it with a new cache object. The probe's own cell H
+  does the same and sleeps 0.02 s for the core path — the panel injects `now=`
+  instead, so its core stats read `puts 1` where the probe (two puts) reads
+  `puts 2`; misses and evictions agree (1 and 1). It does not measure DEP-056
+  (no coherence link to the calibrator), DEP-057 (three `certified` definitions)
+  or DEP-058 (overwrite in place) — those are the directions 13/14 scope.
+  `state["cache_ttl"]` is the full payload: `static`, `measured`, `contract`,
+  `contract_held`, `contract_total`, `error`, `flags`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
