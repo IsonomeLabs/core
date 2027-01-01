@@ -75,7 +75,7 @@ class Agent:
 
         # Core layers
         self.soma = SomaLayer(
-            urdf_path=Path(config.soma.urdf_path),
+            urdf_path=Path(config.soma.urdf_path) if config.soma.urdf_path else None,
             frequency_hz=config.reflex.frequency_hz,
             body_bridge=self._body_bridge,
         )

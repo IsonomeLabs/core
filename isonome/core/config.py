@@ -25,7 +25,10 @@ class CortexConfig(BaseModel):
 
 
 class SomaConfig(BaseModel):
-    urdf_path: str = ""
+    #: Path to the robot URDF.  ``None`` means "no body declared": the Agent
+    #: constructs and boots, and only the body mapping raises (MissingURDFError)
+    #: naming this key (DEP-045).  An empty string is treated as unset.
+    urdf_path: str | None = None
     kernel_path: str | None = None
 
 

@@ -27,12 +27,42 @@ from isonome.utils.morphology import BaseMorphology, MorphologyAnalyzer, Topolog
 CANONICAL_DIM = 14
 
 
+class MissingURDFError(FileNotFoundError):
+    """The body mapping needs a URDF, but ``soma.urdf_path`` is unset or unreadable.
+
+    ``SomaConfig.urdf_path`` defaults to ``None``.  An ``Agent`` constructs and
+    boots without a body; the first thing that needs the body (joint count,
+    morphology, kernel hash, perceive) raises this error naming the config key,
+    instead of parsing ``Path("") == "."`` into an ``IsADirectoryError``.
+    """
+
+
+def _require_urdf(urdf_path: Path | None) -> Path:
+    """Return a readable URDF path or raise ``MissingURDFError`` naming the key."""
+    if urdf_path is None or str(urdf_path).strip() == "":
+        raise MissingURDFError(
+            "SomaLayer needs a URDF: set soma.urdf_path to a URDF file "
+            "(soma.urdf_path is unset)"
+        )
+    path = Path(urdf_path)
+    if path.is_dir():
+        raise MissingURDFError(
+            f"SomaLayer cannot read soma.urdf_path={str(path)!r}: "
+            "it is a directory, not a URDF file"
+        )
+    if not path.exists():
+        raise MissingURDFError(
+            f"SomaLayer cannot read soma.urdf_path={str(path)!r}: file not found"
+        )
+    return path
+
+
 class NaiveMapper:
     """Initial guess mapping from canonical action space to robot DOF."""
     
-    def __init__(self, urdf_path: Path) -> None:
-        self.urdf_path = urdf_path
-        self.joint_count = self._parse_urdf_actuated_joints(urdf_path)
+    def __init__(self, urdf_path: Path | None) -> None:
+        self.urdf_path = _require_urdf(urdf_path)
+        self.joint_count = self._parse_urdf_actuated_joints(self.urdf_path)
         self.action_space = self._infer_action_space(self.joint_count)
         self._logger = get_layer_logger("soma.naive_mapper")
         self._logger.info(
@@ -111,20 +141,39 @@ class SomaLayer(LayerBase):
     
     def __init__(
         self,
-        urdf_path: Path,
+        urdf_path: Path | str | None = None,
         frequency_hz: float = 100.0,
         canonical_dim: int = CANONICAL_DIM,
         body_bridge: BodyBridge | None = None,
     ) -> None:
         super().__init__(name="soma", frequency_hz=frequency_hz)
-        self.urdf_path = Path(urdf_path)
-        self.naive_mapper = NaiveMapper(self.urdf_path)
+        # No URDF (None or "") means "no body declared": the layer constructs
+        # and boots, and the body-dependent paths raise MissingURDFError.
+        raw = None if urdf_path is None else str(urdf_path).strip()
+        self.urdf_path: Path | None = Path(raw) if raw else None
+        self.naive_mapper: Optional[NaiveMapper] = None
         self._canonical_dim = canonical_dim
         self._kernel: Optional[SomaKernel] = None
         self._body_bridge = body_bridge
-        self._morphology_analyzer = MorphologyAnalyzer(self.urdf_path)
+        self._morphology_analyzer: Optional[MorphologyAnalyzer] = None
+        if self.urdf_path is not None:
+            self.naive_mapper = NaiveMapper(self.urdf_path)
+            self._morphology_analyzer = MorphologyAnalyzer(self.urdf_path)
         self._logger = get_layer_logger("soma")
         self._last_command: torch.Tensor | None = None
+
+    @property
+    def has_urdf(self) -> bool:
+        """Whether a URDF was configured (and parsed) for this body."""
+        return self.naive_mapper is not None
+
+    def _require_mapper(self, what: str) -> NaiveMapper:
+        if self.naive_mapper is None:
+            raise MissingURDFError(
+                f"SomaLayer.{what} needs a URDF: set soma.urdf_path to a URDF file "
+                "(soma.urdf_path is unset)"
+            )
+        return self.naive_mapper
     @property
     def body_bridge(self) -> BodyBridge | None:
         return self._body_bridge
@@ -140,11 +189,19 @@ class SomaLayer(LayerBase):
     @property
     def morphology(self) -> BaseMorphology:
         """Parsed morphology features from the URDF."""
+        if self._morphology_analyzer is None:
+            raise MissingURDFError(
+                "SomaLayer.morphology needs a URDF: set soma.urdf_path to a URDF file"
+            )
         return self._morphology_analyzer.base_morphology
 
     @property
     def topology_vector(self) -> TopologyVector:
         """32-D topology vector and SHA-256 topology hash."""
+        if self._morphology_analyzer is None:
+            raise MissingURDFError(
+                "SomaLayer.topology_vector needs a URDF: set soma.urdf_path to a URDF file"
+            )
         return self._morphology_analyzer.topology_vector
         
     def load_kernel(self, weights_path: Path) -> None:
@@ -155,7 +212,7 @@ class SomaLayer(LayerBase):
         state = torch.load(weights_path, map_location="cpu", weights_only=True)
         # Infer dims from saved state if possible, else use defaults
         canonical_dim = state.get("canonical_dim", self._canonical_dim)
-        robot_state_dim = state.get("robot_state_dim", self.naive_mapper.joint_count)
+        robot_state_dim = state.get("robot_state_dim", self._require_mapper("load_kernel").joint_count)
         self._kernel = SomaKernel(canonical_dim, robot_state_dim)
         self._kernel.load_state_dict(state["net"])
         self._kernel.eval()
@@ -169,14 +226,15 @@ class SomaLayer(LayerBase):
         """Apply the learned kernel to correct canonical actions for this body."""
         if self._kernel is None:
             raise RuntimeError("No calibrated kernel loaded")
+        mapper = self._require_mapper("apply_kernel")
         actions = canonical_chunk.actions  # [chunk_size, canonical_dim]
         proprio = raw_state.proprioception
         if proprio.ndim == 1:
             proprio = proprio.unsqueeze(0).expand(actions.shape[0], -1)
         with torch.no_grad():
-            base = self.naive_mapper.map(actions)
+            base = mapper.map(actions)
             residual = self._kernel(actions, proprio)
-            corrected = base + self.naive_mapper.map(residual)
+            corrected = base + mapper.map(residual)
         return CorrectedMotorCommand(
             commands=corrected,
             robot_hash=self._robot_hash(),
@@ -189,15 +247,28 @@ class SomaLayer(LayerBase):
         from the 32-D topology vector, ensuring the hash captures semantic
         morphology rather than incidental file formatting.
         """
+        if self._morphology_analyzer is None:
+            raise MissingURDFError(
+                "SomaLayer._robot_hash needs a URDF: set soma.urdf_path to a URDF file"
+            )
         return self._morphology_analyzer.topology_vector.topology_hash[:16]
         
     async def on_boot(self) -> None:
         self._logger.info(
             "soma_layer_booting",
-            extra={"urdf": str(self.urdf_path), "joints": self.naive_mapper.joint_count},
+            extra={
+                "urdf": str(self.urdf_path) if self.urdf_path is not None else None,
+                "joints": self.naive_mapper.joint_count if self.naive_mapper is not None else None,
+            },
         )
         if self._body_bridge is not None:
             await self._body_bridge.boot()
+            if self.naive_mapper is None:
+                self._logger.warning(
+                    "soma_bridge_without_urdf",
+                    extra={"bridge_joints": self._body_bridge.joint_count},
+                )
+                return
             bridge_joints = self._body_bridge.joint_count
             urdf_joints = self.naive_mapper.joint_count
             if bridge_joints != urdf_joints:
@@ -227,7 +298,7 @@ class SomaLayer(LayerBase):
         calls the bridge's async ``perceive()`` directly instead of this
         method.  This sync fallback exists for testing and subclasses.
         """
-        joint_count = self.naive_mapper.joint_count
+        joint_count = self._require_mapper("perceive").joint_count
         return RawSensorState(
             proprioception=torch.zeros(joint_count),
             camera_frames=[],
@@ -248,7 +319,7 @@ class SomaLayer(LayerBase):
         Note: when a ``BodyBridge`` is connected, ``Agent._async_observe_result``
         calls the bridge's async ``observe_result()`` directly.
         """
-        joint_count = self.naive_mapper.joint_count
+        joint_count = self._require_mapper("observe_result").joint_count
         return ExecutionResult(
             final_proprioception=torch.zeros(joint_count),
             success=True,

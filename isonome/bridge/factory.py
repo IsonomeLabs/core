@@ -23,10 +23,10 @@ def build_body_bridge(config: AppConfig) -> BodyBridge | None:
 
     bridge_cfg = config.bridge
     engine = bridge_cfg.engine
-    urdf_path = Path(config.soma.urdf_path)
 
     if engine == "none" or not config.soma.urdf_path:
         return None
+    urdf_path = Path(config.soma.urdf_path)
 
     if engine == "mock":
         from isonome.bridge.adapters.mock_adapter import MockBridgeAdapter

@@ -49,6 +49,76 @@ sim:
 bridge:
   engine: pybullet
 ''',
+    "urdf/robot.urdf": '''<?xml version="1.0"?>
+<!-- Minimal three-joint arm written by `isonome init`.
+     `soma.urdf_path` in config.yaml points here; replace links/joints with
+     your own robot.  Every non-fixed <joint> counts as an actuated DOF. -->
+<robot name="my_robot">
+  <link name="base_link">
+    <inertial>
+      <mass value="1.0"/>
+      <inertia ixx="0.1" iyy="0.1" izz="0.1" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <geometry><box size="0.2 0.2 0.1"/></geometry>
+    </visual>
+  </link>
+
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="l1"/>
+    <origin xyz="0 0 0.15" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.14" upper="3.14" effort="10" velocity="1"/>
+  </joint>
+
+  <link name="l1">
+    <inertial>
+      <mass value="0.8"/>
+      <inertia ixx="0.05" iyy="0.05" izz="0.05" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.15" rpy="0 0 0"/>
+      <geometry><box size="0.08 0.08 0.3"/></geometry>
+    </visual>
+  </link>
+
+  <joint name="j2" type="revolute">
+    <parent link="l1"/><child link="l2"/>
+    <origin xyz="0 0 0.3" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="10" velocity="1"/>
+  </joint>
+
+  <link name="l2">
+    <inertial>
+      <mass value="0.7"/>
+      <inertia ixx="0.04" iyy="0.04" izz="0.04" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.15" rpy="0 0 0"/>
+      <geometry><box size="0.07 0.07 0.3"/></geometry>
+    </visual>
+  </link>
+
+  <joint name="j3" type="revolute">
+    <parent link="l2"/><child link="l3"/>
+    <origin xyz="0 0 0.3" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="10" velocity="1"/>
+  </joint>
+
+  <link name="l3">
+    <inertial>
+      <mass value="0.5"/>
+      <inertia ixx="0.03" iyy="0.03" izz="0.03" ixy="0" ixz="0" iyz="0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.1" rpy="0 0 0"/>
+      <geometry><box size="0.05 0.05 0.2"/></geometry>
+    </visual>
+  </link>
+</robot>
+''',
     "layers/__init__.py": "",
     "layers/reflex.py": '''from isonome.core.layers.reflex import ReflexLayer
 
