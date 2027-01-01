@@ -273,8 +273,21 @@ Since iteration-038 the framework owns the fleet aggregate
 (`isonome.equilibrium.fleet.FleetTensionView`). The dashboard no longer
 re-derives it: `extract_fleet_state` builds the frozen view over the same
 agents with `coupling_w=0.0`, `envelope=1.0` (|deviation| = 1.0 is a pole on
-the axis's [-1, 1] range) and the slow-mode weights from the table above, and
-reports it beside the per-agent table.
+the axis's [-1, 1] range) and `derive_weights=True`, and reports it beside the
+per-agent table.
+
+Since iteration-047 (DEP-013) the framework also owns the slow-mode *selection*
+(`isonome.equilibrium.slow_mode.slow_mode_weights`): mean reversal rate per
+axis over the contributing agents, the standard median as the cut,
+`rate <= median` as the slow half, `1/(1+rate)` normalised over it. The panel's
+per-axis `slow_weight` / `selected` columns are read from that selection
+(`weights_source: "derived_slow_mode"`), not re-derived here. The dashboard's
+old upper-median cut was wrong: it selected `n/2 + 1` axes on distinct rates
+and all 8/8 on a clean 4/4 split. `state["slow_mode"]` carries the selection's
+own `summary()` (median, boundary rate, `ties_at_boundary`, `clean_split`,
+`uniform_weights`, `rate_spread`), and `plain_mean_equivalent` is now True when
+the derived weights are numerically uniform — a fleet whose trackers have no
+history yet ties on every axis and *is* a plain mean.
 
 - `max_medium_saturation` / per-axis `medium_saturation` (Ω_a):
   `mean|deviation| / envelope`, *unsigned* load on the shared medium. Ω ≥ 1.0
@@ -282,7 +295,9 @@ reports it beside the per-agent table.
   mean deviation is at/over the viability bound — unsigned load, not a
   direction. Panel shows `MEDIUM Ω max` and a `MEDIUM SATURATED` warning.
 - `weighted_deviation`: |fleet_deviation| weighted over the slow-mode axis
-  subset (`weights_source: "caller"`, `plain_mean_equivalent: false`). The
+  subset derived by the framework (`weights_source: "derived_slow_mode"`),
+  with `plain_mean_equivalent: false` only when the derived weights actually
+  differ per axis. The
   signed per-axis `fleet_deviation` is carried per axis and is *not* Ω: two
   agents on opposite poles have fleet_deviation ≈ 0 and Ω ≈ 1.
 - `reciprocal`: identity health (distinct identified agents / snapshots,
