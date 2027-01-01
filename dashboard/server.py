@@ -57,6 +57,7 @@ from isonome.equilibrium import AdaptiveDampingController
 from isonome.equilibrium.fleet import FleetTensionView
 from isonome.equilibrium.health import EquilibriumHealthScore
 from isonome.equilibrium.convergence import ConvergenceDetector
+from isonome.equilibrium.safety_filter import TensionSafetyFilter
 from isonome.types import Task
 
 
@@ -322,6 +323,84 @@ def _safety_envelope_state(agent: IsonomeAgent) -> dict[str, Any] | None:
         "static_damping_clean": not latched_axes,
         "latched_axes": latched_axes,
         "max_boost": round(max((r["damping_boost"] for r in rows), default=0.0), 4),
+        "axes": rows,
+        "filter": _safety_filter_state(agent),
+    }
+
+
+#: |position| within this of a band bound counts as sitting on the band edge.
+BAND_EDGE_EPS = 1e-6
+
+
+def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
+    """Band-filter view (DEP-020 P3 / iter-045) over the agent's engine.
+
+    The band filter (``TensionSafetyFilter``) is **default off**: an agent or
+    ``LiveAgent`` only has one if something called ``attach_safety_filter`` or
+    passed ``safety_filter=`` / ``enable_safety_filter=True`` to the engine.
+    So ``attached == False`` is the normal reading, not a failure.  When one is
+    attached this reports the configuration (band, mode), the engine's own
+    counters (``filter_steps`` / ``filter_interventions`` — the same ones the
+    ``FILTERED`` event log refers to) and, per axis, the band intersected with
+    ``axis.clip`` as ``band_bounds`` computes it, whether the current position
+    is inside it, and how far the position sits from the nearer bound.
+
+    Read-only: nothing here calls ``filter()`` or advances any counter.
+    """
+    engine = getattr(agent, "engine", None)
+    if engine is None:
+        return None
+    sf = getattr(engine, "safety_filter", None)
+    steps = int(getattr(engine, "filter_steps", 0))
+    interventions = int(getattr(engine, "filter_interventions", 0))
+    filtered_event = any("FILTER" in member.name for member in TensionEventType)
+    rows: list[dict[str, Any]] = []
+    out_of_band: list[str] = []
+    on_edge: list[str] = []
+    clip_limited: list[str] = []
+    if sf is not None:
+        for axis_id, axis in engine._axes.items():
+            lo, hi = sf.band_bounds(axis)
+            clip_lo, clip_hi = axis.clip
+            limited = (axis.default_position - sf.band) < clip_lo - 1e-12 or (
+                axis.default_position + sf.band
+            ) > clip_hi + 1e-12
+            pos = float(axis.position)
+            margin = min(pos - lo, hi - pos)
+            in_band = lo <= pos <= hi
+            edge = abs(margin) <= BAND_EDGE_EPS
+            rows.append(
+                {
+                    "axis_id": axis_id,
+                    "pillar": axis.pillar.value,
+                    "position": round(pos, 4),
+                    "default_position": round(float(axis.default_position), 4),
+                    "band_low": round(float(lo), 4),
+                    "band_high": round(float(hi), 4),
+                    "in_band": bool(in_band),
+                    "edge_margin": round(float(margin), 4),
+                    "on_band_edge": bool(edge),
+                    "clip_limited": bool(limited),
+                }
+            )
+            if not in_band:
+                out_of_band.append(axis_id)
+            if edge:
+                on_edge.append(axis_id)
+            if limited:
+                clip_limited.append(axis_id)
+    return {
+        "source": "engine.safety_filter + filter_steps/filter_interventions (iteration-045)",
+        "attached": sf is not None,
+        "band": float(sf.band) if sf is not None else None,
+        "mode": sf.mode if sf is not None else None,
+        "steps": steps,
+        "interventions": interventions,
+        "intervention_rate": round(interventions / steps, 4) if steps else None,
+        "filtered_event_type": filtered_event,
+        "axes_out_of_band": out_of_band,
+        "axes_on_band_edge": on_edge,
+        "clip_limited_axes": clip_limited,
         "axes": rows,
     }
 
@@ -1910,10 +1989,19 @@ def main():
         default=3,
         help="Number of agents in the read-only fleet view (0 disables; default: 3)",
     )
+    parser.add_argument(
+        "--attach-safety-filter",
+        action="store_true",
+        help="Attach a default TensionSafetyFilter (band 0.8, project) to the live agent's "
+        "engine so the BAND FILTER section has live numbers (default: off, as in the framework)",
+    )
     args = parser.parse_args()
 
     print(f"Starting live agent (tick interval: {args.tick_interval}s)")
     live = LiveAgent()
+    if args.attach_safety_filter:
+        live.agent.engine.attach_safety_filter(TensionSafetyFilter(band=0.8, mode="project"))
+        print("Band safety filter attached to live agent (band 0.8, project)")
     DashboardHandler.live = live
     t = threading.Thread(target=run_live_ticker, args=(live, args.tick_interval), daemon=True)
     t.start()

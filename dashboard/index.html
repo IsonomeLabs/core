@@ -1249,6 +1249,29 @@
 .sv-latch-bad { color: var(--accent-red); font-weight: 600; }
 .sv-latch-ok { color: var(--accent-green); }
 
+/* ── Safety Envelope: band filter section (DEP-020 P3 / iter-045) ── */
+.sf-subtitle {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sv-mark.sv-out-of-band { background: var(--accent-red); }
+.sv-band-wall {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 1px;
+  background: var(--accent-amber);
+  opacity: 0.7;
+}
+.sf-on-edge { color: var(--accent-amber); font-weight: 600; }
+
 /* ── Tension Event Log ───────────────────────────────── */
 .eventlog-summary {
     display: flex;
@@ -2353,6 +2376,27 @@
     </table>
   </div>
   <div class="fleet-note" id="safety-note"></div>
+  <div class="sf-subtitle">BAND FILTER · DEP-020 P3 (DEFAULT OFF)
+    <span class="desc-badge" id="sf-badge">NOT ATTACHED</span>
+  </div>
+  <div class="fleet-summary" id="sf-summary">
+    <span>ATTACHED: <strong id="sf-attached">--</strong></span>
+    <span>BAND: <strong id="sf-band">--</strong></span>
+    <span>MODE: <strong id="sf-mode">--</strong></span>
+    <span>FILTER STEPS: <strong id="sf-steps">0</strong></span>
+    <span>INTERVENTIONS: <strong id="sf-interventions">0</strong> (<strong id="sf-rate">--</strong>)</span>
+    <span>OUT OF BAND NOW: <strong id="sf-out">--</strong></span>
+    <span>ON BAND EDGE: <strong id="sf-edge">--</strong></span>
+    <span>FILTERED EVENT TYPE: <strong id="sf-filtered-event">--</strong></span>
+  </div>
+  <div class="fleet-warning" id="sf-warning" style="display:none;"></div>
+  <div class="fleet-table-wrap">
+    <table class="fleet-table" id="sf-table">
+      <thead id="sf-thead"></thead>
+      <tbody id="sf-tbody"></tbody>
+    </table>
+  </div>
+  <div class="fleet-note" id="sf-note"></div>
   </div>
 
   <!-- Attention Budget -->
@@ -2970,6 +3014,129 @@ function renderAdaptiveDamping(state) {
  }
 }
 
+function renderSafetyFilter(sf) {
+  // Band filter section of SAFETY ENVELOPE (DEP-020 P3 / iter-045).
+  const attachedEl = document.getElementById("sf-attached");
+  if (!attachedEl) return;
+  const badge = document.getElementById("sf-badge");
+  const warn = document.getElementById("sf-warning");
+  const note = document.getElementById("sf-note");
+  const thead = document.getElementById("sf-thead");
+  const tbody = document.getElementById("sf-tbody");
+  const filteredEl = document.getElementById("sf-filtered-event");
+
+  const evPresent = !!(sf && sf.filtered_event_type);
+  filteredEl.textContent = sf ? (evPresent ? "PRESENT" : "ABSENT") : "--";
+  filteredEl.className = evPresent ? "sv-latch-ok" : "desc-status-warn";
+
+  if (!sf || !sf.attached) {
+    attachedEl.textContent = "NO";
+    document.getElementById("sf-band").textContent = "--";
+    document.getElementById("sf-mode").textContent = "--";
+    document.getElementById("sf-steps").textContent = sf && sf.steps ? String(sf.steps) : "0";
+    document.getElementById("sf-interventions").textContent =
+      sf && sf.interventions ? String(sf.interventions) : "0";
+    document.getElementById("sf-rate").textContent = "--";
+    document.getElementById("sf-out").textContent = "--";
+    document.getElementById("sf-edge").textContent = "--";
+    badge.textContent = sf && sf.steps ? "DETACHED (COUNTERS LEFT)" : "NOT ATTACHED";
+    badge.className = "desc-badge";
+    warn.style.display = "none";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent =
+      "No TensionSafetyFilter attached — it is default off (iter-045): an IsonomeAgent tick does " +
+      "not attach one, so this is the normal reading, not a failure. It is a band on the step " +
+      "target |p - p*| <= band intersected with axis.clip (project scales the signal to the " +
+      "boundary, reject drops the feedback), counted on the engine's own filter_steps / " +
+      "filter_interventions. It bounds steps, not states. Registered band-0.8 run at a " +
+      "U(-0.5,0.5) per-axis load: 13.33% of steps intervened, an axis on the band edge on 68.4% " +
+      "of ticks (a wall, not a restoring term), 0 band violations inside the filter; at amp 0.05 " +
+      "the rate is 0.14%, so a low rate here means the band is not binding at this load.";
+    return;
+  }
+
+  const rows = sf.axes || [];
+  const outOfBand = sf.axes_out_of_band || [];
+  const onEdge = sf.axes_on_band_edge || [];
+  const clipLimited = sf.clip_limited_axes || [];
+  const rate = sf.intervention_rate === null || sf.intervention_rate === undefined
+    ? "--" : (Number(sf.intervention_rate) * 100).toFixed(2) + "%";
+
+  attachedEl.textContent = "YES";
+  document.getElementById("sf-band").textContent = Number(sf.band || 0).toFixed(2);
+  document.getElementById("sf-mode").textContent = String(sf.mode || "--");
+  document.getElementById("sf-steps").textContent = String(sf.steps || 0);
+  document.getElementById("sf-interventions").textContent = String(sf.interventions || 0);
+  document.getElementById("sf-rate").textContent = rate;
+  document.getElementById("sf-out").textContent = outOfBand.length + "/" + rows.length;
+  document.getElementById("sf-edge").textContent = onEdge.length + "/" + rows.length;
+
+  badge.textContent = "BAND " + Number(sf.band || 0).toFixed(2) + " · " + String(sf.mode || "").toUpperCase();
+  badge.className = "desc-badge";
+
+  if (outOfBand.length) {
+    warn.style.display = "block";
+    warn.textContent = "OUTSIDE THE BAND: " + outOfBand.join(", ") + " at |p - p*| > " +
+      Number(sf.band || 0).toFixed(2) + " — the filter bounds steps, not states: an axis already " +
+      "outside is only refused further outward steps and can still step inward. The position " +
+      "itself is bounded by the clamp, not by this filter.";
+  } else if (onEdge.length) {
+    warn.style.display = "block";
+    warn.textContent = "ON THE BAND EDGE: " + onEdge.join(", ") +
+      " at the band bound — the filter projects onto the boundary (a wall, not a restoring term); " +
+      "the registered band-0.8 run sat on the band edge on 68.4% of ticks.";
+  } else {
+    warn.style.display = "none";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th>Axis</th><th>Position (band marked)</th>" +
+    "<th title=\"lower band bound, intersected with axis.clip\">Band low</th>" +
+    "<th title=\"upper band bound, intersected with axis.clip\">Band high</th>" +
+    "<th>In band</th>" +
+    "<th title=\"min(p - low, high - p): >0 inside, <0 outside, ~0 on the bound\">Edge margin</th>" +
+    "<th title=\"un-intersected band would exceed axis.clip, so the clip is the effective bound\">Clip-limited</th>" +
+    "</tr>";
+
+  tbody.innerHTML = rows.map(function(row) {
+    const pos = Number(row.position || 0);
+    const pct = Math.max(0, Math.min(100, ((pos + 1) / 2) * 100));
+    const loPct = Math.max(0, Math.min(100, ((Number(row.band_low || 0) + 1) / 2) * 100));
+    const hiPct = Math.max(0, Math.min(100, ((Number(row.band_high || 0) + 1) / 2) * 100));
+    const inBand = !!row.in_band;
+    const onEdge = !!row.on_band_edge;
+    const margin = Number(row.edge_margin || 0);
+    return "<tr>" +
+      "<td>" + escapeHtml(String(row.axis_id)) +
+        ' <span style="font-size:8px;color:var(--text-dim)">' + escapeHtml(String(row.pillar || "")) + "</span></td>" +
+      '<td><span class="sv-track">' +
+        '<span class="sv-band-wall" style="left:' + loPct.toFixed(1) + '%"></span>' +
+        '<span class="sv-band-wall" style="left:' + hiPct.toFixed(1) + '%"></span>' +
+        '<span class="sv-mark' + (inBand ? (onEdge ? " sv-on-wall" : "") : " sv-out-of-band") +
+          '" style="left:' + pct.toFixed(1) + '%"></span>' +
+        '</span><span class="sv-pos-val">' + pos.toFixed(3) + "</span></td>" +
+      "<td>" + Number(row.band_low || 0).toFixed(2) + "</td>" +
+      "<td>" + Number(row.band_high || 0).toFixed(2) + "</td>" +
+      '<td class="' + (inBand ? "sv-latch-ok" : "sv-latch-bad") + '">' + (inBand ? "YES" : "NO") + "</td>" +
+      '<td class="' + (margin < 0 ? "sv-latch-bad" : (onEdge ? "sf-on-edge" : "")) + '">' +
+        margin.toFixed(3) + "</td>" +
+      "<td>" + (row.clip_limited ? "CLIP" : "\u2014") + "</td>" +
+      "</tr>";
+  }).join("");
+
+  note.textContent =
+    "TensionSafetyFilter counts are the engine's own (filter_steps / filter_interventions, the " +
+    "denominator of TENSION FILTERED events, delta = keep fraction). Band bounds are " +
+    "|p - p*| <= band intersected with axis.clip" +
+    (clipLimited.length ? " — clipped on " + clipLimited.join(", ") + " (band wider than clip)" : "") +
+    ". It bounds steps, not states: an axis already outside is only refused further outward steps. " +
+    "Registered band-0.8 U(-0.5,0.5) measurement: 13.33% interventions, 68.4% boundary-ticks (a " +
+    "wall, not a restoring term), 0 band violations, 0 CLIPPED steps; at amp 0.05 the rate is " +
+    "0.14% and the live +-0.15 gaussian fixture sits well inside the band, so zeros here do not " +
+    "mean the filter is inert at load.";
+}
+
 function renderSafetyEnvelope(state) {
   const container = document.getElementById("safety-panel");
   if (!container) return;
@@ -2996,6 +3163,7 @@ function renderSafetyEnvelope(state) {
     thead.innerHTML = "";
     tbody.innerHTML = "";
     note.textContent = "No equilibrium engine on the agent — boundedness is not observable.";
+    renderSafetyFilter(null);
     return;
   }
 
@@ -3105,6 +3273,8 @@ function renderSafetyEnvelope(state) {
     "+-0.5 coherent load on this 8-axis engine: 10.2% of steps bind and an axis sits on " +
     "+-1 on 54% of ticks; the live tick signal is +-0.15 gaussian, so zeros here mean " +
     "nothing has drifted to a pole yet, not that the clamp is inactive.";
+
+  renderSafetyFilter(se.filter);
 }
 
 function buildSparkline(history, defaultPos, strokeColor) {
