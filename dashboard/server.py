@@ -1974,6 +1974,167 @@ def extract_descriptor_state(
     }
 
 
+# ── Fleet cut: the logical time a fleet reading was taken at (DEP-026) ───
+#
+# DEP-026 measured that a fleet aggregate carried no logical time: the members
+# were read at different ticks (12/10/4 → skew 8) while the only timestamp on
+# a member was read time (µs skew), so nothing in the payload could say the
+# aggregate mixed ticks.  iteration-052 added TensionSnapshot.tick and
+# FleetTensionView.cut(); the fleet payload now carries that label.
+#
+# The self-test measures the *contract* on throwaway fleets — behaviour, not
+# signatures — so the badge flips if the framework ever stops labelling the
+# cut: an uneven fleet must report skew 8 / mixed True, an even one skew 0 /
+# mixed False, a bare engine snapshot must be reported as an incomplete cut
+# (never silently counted as tick 0), and the aggregate arithmetic must not
+# move when the ticks are stripped.  The live numbers come from the fleet
+# being displayed, so the skew shown is the reader's own.
+
+#: Field names a member snapshot may carry the agent tick under.
+CUT_TICK_FIELD_NAMES = ("tick", "agent_tick", "tick_count")
+
+_FLEET_CUT_SELF_TEST_CACHE: dict[str, Any] | None = None
+
+
+def _tick_throwaway_agent(agent: IsonomeAgent, ticks: int, seed: int = 0) -> None:
+    """Tick a throwaway agent ``ticks`` times with deterministic feedback.
+
+    Mirrors ``examples/distributed_semantics_probe.py::walk`` so the self-test
+    measures the same workload the framework's own probe does.
+    """
+    from isonome.types import Feedback, Pillar
+
+    axis_ids = sorted(agent.engine._axes.keys())
+    for t in range(ticks):
+        for i, axis_id in enumerate(axis_ids):
+            signal = ((t * 7 + i * 3 + seed) % 11 - 5) / 5.0 * 0.4
+            agent.engine.apply_feedback(
+                Feedback(
+                    source=Pillar.COGNITION,
+                    tension_axis_id=axis_id,
+                    signal=signal,
+                    reason="fleet cut self-test",
+                )
+            )
+        agent.tick()
+
+
+def _fleet_cut_self_test(refresh: bool = False) -> dict[str, Any]:
+    """Measure the fleet cut contract (DEP-026) on throwaway fleets.
+
+    Cells (all behavioural):
+    * ``snapshot_has_tick`` — a member snapshot can carry the agent tick at all;
+    * ``skew_matches_tick_skew`` — a fleet ticked 12/10/4 reports skew 8;
+    * ``even_is_simultaneous`` — an evenly ticked fleet reports skew 0 / mixed
+      False, so ``mixed`` is a measurement and not a constant;
+    * ``summary_cut_present`` — ``cut()`` is also under ``summary()["cut"]``;
+    * ``descriptor_cut_agrees`` — the bounded-descriptor path reports the same
+      cut as the agent path (the projection keeps the tick);
+    * ``bare_is_incomplete`` — a snapshot built straight off an engine carries
+      no tick and is reported missing, never counted as tick 0;
+    * ``arithmetic_unchanged_without_ticks`` — stripping the ticks moves no
+      aggregate number (the cut is read-only).
+    """
+    global _FLEET_CUT_SELF_TEST_CACHE
+    if _FLEET_CUT_SELF_TEST_CACHE is not None and not refresh:
+        return _FLEET_CUT_SELF_TEST_CACHE
+
+    from isonome.equilibrium.descriptor import AgentDescriptor
+    from isonome.types import TensionSnapshot
+
+    plan = (12, 10, 4)
+    agents = [_fresh_agent(f"cut-{i}") for i in range(len(plan))]
+    for i, (agent, n) in enumerate(zip(agents, plan)):
+        _tick_throwaway_agent(agent, n, seed=i)
+
+    view = FleetTensionView.from_agents(agents)
+    cut = view.cut()
+    snapshot_fields = sorted(TensionSnapshot.model_fields)
+
+    res: dict[str, Any] = {
+        "plan": list(plan),
+        "snapshot_fields": snapshot_fields,
+        "snapshot_has_tick": any(f in snapshot_fields for f in CUT_TICK_FIELD_NAMES),
+        "member_tick_counts": [a.tick_count for a in agents],
+        "member_snapshot_ticks": [getattr(s, "tick", None) for s in view.snapshots],
+        "cut": cut,
+        "skew_matches_tick_skew": bool(
+            cut.get("skew") == (max(plan) - min(plan))
+            and cut.get("min_tick") == min(plan)
+            and cut.get("max_tick") == max(plan)
+            and cut.get("mixed") is True
+            and cut.get("complete") is True
+        ),
+        "summary_cut_present": view.summary().get("cut") == cut,
+    }
+
+    # The same reading taken at one tick: skew 0, mixed False.
+    even_agents = [_fresh_agent(f"cut-even-{i}") for i in range(len(plan))]
+    for i, agent in enumerate(even_agents):
+        _tick_throwaway_agent(agent, 6, seed=i)
+    even_cut = FleetTensionView.from_agents(even_agents).cut()
+    res["even_cut"] = {
+        k: even_cut.get(k) for k in ("min_tick", "max_tick", "skew", "mixed", "complete")
+    }
+    res["even_is_simultaneous"] = bool(
+        even_cut.get("skew") == 0
+        and even_cut.get("mixed") is False
+        and even_cut.get("complete") is True
+    )
+
+    # The bounded descriptor projection must keep the tick (DEP-017 P1).
+    descriptors = [AgentDescriptor.from_agent(a) for a in agents]
+    desc_cut = FleetTensionView.from_descriptors(descriptors).cut()
+    res["descriptor_cut_agrees"] = desc_cut == cut
+
+    # A snapshot built straight off an engine has no tick: the engine cannot
+    # know the agent tick, its own counter is the event ordinal (DEP-025).
+    bare = agents[0].engine.snapshot(agent_id=str(agents[0].identity.id))
+    bare_cut = FleetTensionView(snapshots=(bare,), envelope=FLEET_ENVELOPE).cut()
+    res["bare_snapshot_tick"] = getattr(bare, "tick", None)
+    res["bare_cut"] = {
+        k: bare_cut.get(k)
+        for k in ("min_tick", "max_tick", "skew", "mixed", "complete", "missing_tick")
+    }
+    res["bare_is_incomplete"] = bool(
+        res["bare_snapshot_tick"] is None
+        and bare_cut.get("complete") is False
+        and bare_cut.get("skew") is None
+        and bool(bare_cut.get("missing_tick"))
+    )
+
+    # Read-only: no aggregate number may move when the ticks are stripped.
+    stripped = FleetTensionView(
+        snapshots=tuple(s.model_copy(update={"tick": None}) for s in view.snapshots),
+        coupling_w=view.coupling_w,
+        envelope=view.envelope,
+        axis_weights=view.axis_weights,
+    )
+    res["weighted_deviation_with_ticks"] = float(view.weighted_deviation())
+    res["weighted_deviation_stripped"] = float(stripped.weighted_deviation())
+    res["arithmetic_unchanged_without_ticks"] = bool(
+        abs(res["weighted_deviation_with_ticks"] - res["weighted_deviation_stripped"])
+        <= 1e-12
+        and abs(
+            float(view.summary()["stress"]["mean_stress"])
+            - float(stripped.summary()["stress"]["mean_stress"])
+        )
+        <= 1e-12
+    )
+
+    res["passed"] = bool(
+        res["snapshot_has_tick"]
+        and res["skew_matches_tick_skew"]
+        and res["summary_cut_present"]
+        and res["even_is_simultaneous"]
+        and res["descriptor_cut_agrees"]
+        and res["bare_is_incomplete"]
+        and res["arithmetic_unchanged_without_ticks"]
+    )
+    _FLEET_CUT_SELF_TEST_CACHE = res
+    return res
+
+
 def extract_fleet_state(
     agents: list[IsonomeAgent],
     history: dict[str, list[float]] | None = None,
@@ -2068,6 +2229,16 @@ def extract_fleet_state(
 
     fw_stress = framework_view["stress"]
     fw_reciprocal = framework_view["reciprocal"]
+
+    # Cut (DEP-026): which ticks this aggregate mixes.  The live check is that
+    # the ticks the cut reports are the same numbers the per-agent rows carry —
+    # if the two surfaces ever disagree the panel says so instead of picking one.
+    fw_cut = framework_view.get("cut") or {}
+    cut_members = dict(fw_cut.get("members") or {})
+    row_ticks = {r["agent_id"]: int(r["tick_count"]) for r in rows}
+    cut_member_ticks_agree = bool(
+        cut_members and all(row_ticks.get(label) == t for label, t in cut_members.items())
+    )
     # Worst-agent id from the framework is the label of the max-stress snapshot:
     # compare it against the dashboard's worst_agent_id (both are agent ids).
     fw_worst_agent = None
@@ -2107,6 +2278,11 @@ def extract_fleet_state(
             "mean_hides_worst": bool(fw_stress["mean_hides_worst"]),
             "per_agent": dict(fw_stress["per_agent"]),
         },
+        # DEP-026: the logical-time label of this reading (FleetTensionView.cut)
+        # and the contract self-test that keeps the label honest.
+        "cut": fw_cut,
+        "cut_self_test": _fleet_cut_self_test(),
+        "cut_member_ticks_agree": cut_member_ticks_agree,
         "reciprocal": {
             "n_agents": fw_reciprocal["n_agents"],
             "reciprocal": float(fw_reciprocal["reciprocal"]),

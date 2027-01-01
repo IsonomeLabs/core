@@ -2112,6 +2112,37 @@
 .fleet-slow-verdict.fleet-slow-ok { border-color: var(--accent-green); color: var(--accent-green); }
 .fleet-slow-verdict.fleet-slow-warn { border-color: var(--accent-amber); color: var(--accent-amber); }
 .fleet-slow-verdict.fleet-slow-dim { border-color: var(--border); color: var(--text-dim); }
+.fleet-cut {
+  margin: 2px 0 6px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--grid);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+.fleet-cut-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.fleet-cut-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--grid);
+  font-size: 8px;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.fleet-cut-badge.ok { border-color: var(--accent-green); color: var(--accent-green); }
+.fleet-cut-badge.warn { border-color: var(--accent-amber); color: var(--accent-amber); }
+.fleet-cut-badge.bad { border-color: var(--accent-red); color: var(--accent-red); }
+.fleet-cut-cells { display: flex; flex-wrap: wrap; gap: 3px 14px; font-size: 9px; }
+.fleet-cut-cells b { color: var(--text-bright); font-variant-numeric: tabular-nums; font-weight: 600; }
+.fleet-cut-note { margin-top: 5px; font-size: 9px; font-style: italic; }
 
 /* ── Responsive ──────────────────────────────────────── */
 @media (max-width: 900px) {
@@ -2309,6 +2340,7 @@
       <span title="slow-mode weight per selected axis = 1/(1+rate), normalised; 0.0 for excluded axes">SLOW WEIGHTS: <strong id="fleet-slow-weights">--</strong></span>
     </div>
     <div class="fleet-note" id="fleet-slow-note"></div>
+    <div id="fleet-cut"></div>
     <div class="fleet-warning" id="fleet-warning" style="display:none;"></div>
     <div class="fleet-axis-list" id="fleet-axis-list"></div>
     <div class="fleet-table-wrap">
@@ -5179,8 +5211,90 @@ function fleetHeatStyle(drift) {
   return "background: rgba(" + r + "," + g + "," + b + "," + (0.05 + 0.45 * t).toFixed(2) + ");";
 }
 
+// FLEET CUT (DEP-026) — the logical time a fleet reading was taken at.
+// FleetTensionView.cut() labels which agent ticks the members were read at
+// (min_tick / max_tick / skew / mixed / complete).  A read-time timestamp is
+// not a simultaneity proxy (members stamped in one call differ by ~µs while
+// the logical skew can be 8 ticks), so the skew here is in TICKS and the unit
+// is printed.  This is the consumer half of DEP-026: the label is rendered,
+// not re-derived, and the self-test keeps the label honest.
+function renderFleetCut(f) {
+  const host = document.getElementById("fleet-cut");
+  if (!host) return;
+  const fw = (f && f.framework) || {};
+  const cut = fw.cut;
+  const st = fw.cut_self_test || {};
+  if (!cut) {
+    host.innerHTML = '<div class="fleet-cut"><div class="fleet-cut-head">' +
+      '<span>FLEET CUT</span><span class="fleet-cut-badge warn">ABSENT</span></div>' +
+      '<div class="fleet-cut-note">no cut block in this fleet payload — the aggregate does not ' +
+      'say which ticks it mixes</div></div>';
+    return;
+  }
+
+  const members = cut.members || {};
+  const names = {};
+  (f.agents || []).forEach(function(a) { names[a.agent_id] = a.name; });
+  const labels = Object.keys(members);
+  const missing = cut.missing_tick || [];
+  const known = labels.filter(function(k) { return members[k] !== null && members[k] !== undefined; });
+  const mixed = cut.mixed === true;
+  const complete = cut.complete === true;
+  const agree = fw.cut_member_ticks_agree === true;
+  const passed = st.passed === true;
+
+  const badges = [];
+  badges.push([mixed ? "MIXED TICKS" : "ONE TICK", mixed ? "warn" : "ok"]);
+  badges.push([complete ? "CUT COMPLETE" : "CUT INCOMPLETE \u00d7" + missing.length,
+               complete ? "ok" : "warn"]);
+  badges.push(["CUT SELF-TEST " + (st.passed === undefined ? "\u2014" : (passed ? "PASS" : "FAIL")),
+               st.passed === undefined ? "" : (passed ? "ok" : "bad")]);
+  badges.push(agree ? ["MEMBER TICKS AGREE", "ok"] : ["TICKS DISAGREE", "bad"]);
+
+  function fmt(v) { return (v === null || v === undefined) ? "\u2014" : String(v); }
+  const tickList = labels.length
+    ? labels.map(function(k) { return escapeHtml(names[k] || k) + " <b>" + fmt(members[k]) + "</b>"; }).join(" \u00b7 ")
+    : "\u2014";
+  const cells = [
+    "min tick <b>" + fmt(cut.min_tick) + "</b>",
+    "max tick <b>" + fmt(cut.max_tick) + "</b>",
+    "skew <b>" + (cut.skew === null || cut.skew === undefined ? "\u2014" : cut.skew + " ticks") + "</b>",
+    "unit <b>" + escapeHtml(String(cut.unit || "agent_tick")) + "</b>",
+    "members <b>" + tickList + "</b>",
+    "dashboard fleet tick <b>" + fmt(f.fleet_tick) + "</b>",
+    "missing tick <b>" + (missing.length ? escapeHtml(missing.map(function(k) { return names[k] || k; }).join(", ")) : "none") + "</b>",
+    "self-test plan <b>" + ((st.plan || []).join("/") || "\u2014") + "</b>",
+    "self-test skew <b>" + ((st.cut || {}).skew === undefined ? "\u2014" : (st.cut || {}).skew) + "</b>",
+  ];
+
+  const note = "skew is in " + (cut.unit || "agent_tick") + " \u2014 the agent tick counter, NOT the engine event ordinal " +
+    "(E\u27e8n\u27e9 in the event feed). " +
+    (mixed
+      ? "This reading mixes ticks (skew " + cut.skew + "): it must not be acted on as simultaneous. "
+      : "Every member was read at the same tick (skew 0) \u2014 here, not in general: the dashboard ticker steps all " +
+        "members in lockstep, so a zero skew says the ticker is even, not that simultaneity is free. ") +
+    (complete
+      ? "Every member carries a tick. "
+      : "No tick on " + missing.length + " member(s): an unknown tick is reported missing, never counted as 0. ") +
+    "The self-test forces the uneven case (" + ((st.plan || []).join("/") || "12/10/4") + " \u2192 skew " +
+    (((st.cut || {}).skew === undefined) ? "\u2014" : (st.cut || {}).skew) + ", mixed " +
+    String(((st.cut || {}).mixed === true)) + ") and pins the aggregate arithmetic identical with and without ticks. " +
+    "Read-only: no aggregate number reads the cut.";
+
+  host.innerHTML = '<div class="fleet-cut">' +
+    '<div class="fleet-cut-head"><span>FLEET CUT \u00b7 DEP-026</span>' +
+    badges.map(function(b) {
+      return '<span class="fleet-cut-badge ' + b[1] + '">' + escapeHtml(String(b[0])) + '</span>';
+    }).join("") + '</div>' +
+    '<div class="fleet-cut-cells">' +
+    cells.map(function(c) { return '<span>' + c + '</span>'; }).join("") + '</div>' +
+    '<div class="fleet-cut-note">' + note + '</div>' +
+    '</div>';
+}
+
 function renderFleet(f) {
   if (!f || !f.agents) return;
+  renderFleetCut(f);
   document.getElementById("fleet-n").textContent = f.n_agents;
   document.getElementById("fleet-coupling").textContent = Number(f.coupling_w || 0).toFixed(2);
   document.getElementById("fleet-mean-stress").textContent = Number(f.fleet_mean_stress || 0).toFixed(3);
