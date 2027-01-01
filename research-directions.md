@@ -32,12 +32,6 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-7. **Interference, Retrieval-Induced Forgetting, and Reconsolidation**
-   - Is forgetting decay, interference, or inference? What would a retriever-competition mechanism look like in a text-entry store?
-   - Can retrieval-induced suppression (retrieving A makes competitor B less recallable) implement the "Specific" half of `specific_general`?
-   - Does a retrieval-triggered update window (reconsolidation) have an observable signature without synapses?
-   - Literature: Anderson, Bjork & Bjork (1994); Wixted (2004); Nader/Lee reconsolidation; Bayesian context models of interference
-
 8. **Liveness Monitors for Adaptive Components**
    - Every adaptive component (calibrator, damping, delegation gate, rehearsal
      scheduler) can degrade responsiveness in the name of a safety statistic.
@@ -71,6 +65,36 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   ticks have an axis on the wall. Proposes read-only `EnvelopeAudit` +
   `TensionSafetyFilter` (band p_max < 1); certificate objects are the filter
   and the cooldown budget, not the controller. `examples/safety_envelope_probe.py`.
+
+### 7. Interference, Retrieval-Induced Forgetting, and Reconsolidation — 2027-01-01
+- **Findings**: research/interference-reconsolidation.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: Decay, interference, or inference? In Mneme, decay. Measured on a
+  retrieval-practice paradigm built from the framework's own API
+  (`examples/interference_probe.py`): after six retrievals Rp+ gains +0.056126
+  while Rp− and Nrp are **bit-identical** to their pre-practice values; the RIF
+  signature mean(Rp−) − mean(Nrp) is +0.000000000000 at 0 h, 1 h and 24 h (at
+  7 d the episodic tier is pruned, 0 of 12 alive, so the framework cannot even
+  represent the week-delay test). Blocking exists only as a rank swap: practising
+  the weakest of 12 tied candidates moves it rank 11 → 0 while the rival falls
+  1 → 2 with strength 0.943874 → 0.943874, the whole interference budget being
+  the +5.95% headroom to the 1.0 ceiling. Retrieval practice is a no-op on fresh
+  entries (strength 1.0, access +0.03 clipped). The literature's missing object
+  is Bjork & Bjork's Assumption 5 — a conservation law on the cue set ("any gain
+  in retrieval strength … is offset by a corresponding loss … summed across other
+  items") — and Mneme has neither of the two mechanisms (inhibition in the trace,
+  blocking by a shared resource). `specific_general < 0` today multiplies Jaccard
+  ×1.5 (a ranking bias, never a durability bias): the half Specific is missing is
+  RIF. Reconsolidation does have a synapse-free signature — content blending /
+  intrusions after a reminder, time- and context-gated (Hupbach 2007/2008) — and
+  Mneme scores 0 (a store after a reminder creates a new entry, 12 → 13).
+  Two defects: DEP-022 (no interference term) and DEP-023 (`recall()` takes no
+  clock, so `access()` stamps wall time into `last_decayed`; on DEP-015's
+  injected clock the accessed entry stops decaying — 0.973874 vs 0.925875, a
+  spurious +0.048 "retrieval protection", exactly the signature reconsolidation
+  predicts, which makes a λ experiment on the wall clock uninterpretable).
+  25 sources; proposes read-only `competition_report` (cue size, HHI, top1
+  margin) before any λ, and a default-off λ gated on score share.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
