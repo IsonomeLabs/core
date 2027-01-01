@@ -51,7 +51,7 @@ SIM_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 from isonome.agent import IsonomeAgent
 from isonome.cognition.pillar import CognitionPillar
 from isonome.praxis.pillar import PraxisPillar
-from isonome.praxis.orchestrator import Action, ActionRisk
+from isonome.praxis.orchestrator import Action, ActionRisk, RetryPolicy
 from isonome.mneme.pillar import MnemePillar
 from isonome.equilibrium.velocity import TensionVelocityTracker
 from isonome.equilibrium.event_log import TensionEventLog, TensionEventType
@@ -1088,6 +1088,275 @@ def _authority_state(agent: IsonomeAgent, gate: Any) -> dict[str, Any]:
     return out
 
 
+# ── Credit assignment · report identity (DEP-041 resolved, DEP-042/043 open) ──
+#
+# Direction 10 (temporal credit assignment) measured what one execution outcome
+# credits, at which tick, how many times and against which prediction.
+#
+#   DEP-041  RESOLVED (iteration-055): ExecutionReport.report_id is the
+#            orchestrator batch ordinal and the agent stamps
+#            _last_consumed_report_id after mechanisms 1-3, so an idle tick
+#            credits nothing.  This panel re-measures that: it keeps the last
+#            observed counters per agent and attributes the deltas to the tick
+#            whose consumed id moved (on_consume) or to ticks after it (idle).
+#            One credit -> idle credits 0 -> multiplier 1.0 = "one outcome, one
+#            credit".  report_id == 0 (no identity) is the legacy path and
+#            will show idle credits > 0.
+#   DEP-042  OPEN: the calibrator's "prediction" is the outcome —
+#            record(success_rate, True) and calibrate(success_rate,
+#            success_rate >= 0.8).  This panel shows the last write the
+#            calibrator received (new (pred, outcome) pairs this tick) and
+#            flags the two tell-tale shapes: the same predicted value written
+#            with both outcomes in one tick (all-failing batch: (0.0, True) and
+#            (0.0, False)), and outcomes that are just the prediction
+#            thresholded at 0.8.  ``cold_start`` = total_predictions == 0: the
+#            recording gate is ``total_predictions > 0`` so a cold calibrator
+#            is starved while its defaults drift.
+#   DEP-043  OPEN: adaptive damping and the feedback cooldown are clocked by
+#            feedback events, not ticks.  ``silent_boosted_ticks`` counts
+#            ticks that advanced with no new feedback while some axis was
+#            still boosted: DEP-043 claims that number can be large ("50
+#            silent ticks leave damping at 0.95").
+#
+# Every number here is read from state or from a delta this module records
+# itself; nothing asserts a formula.  Measured counterpart:
+# examples/credit_assignment_probe.py cells B/E/F/G (credit assignment) and
+# tests/dashboard/test_credit_viz.py pins the two against each other.
+
+_CREDIT_LEDGER: dict[str, dict[str, Any]] = {}
+_CREDIT_CHANNELS = ("default_adjustments", "calibrator_records", "task_type_observations")
+_DEP042_THRESHOLD = 0.8  # reasoning.calibrate(pred, pred >= 0.8)
+
+
+def _calibrator_of(agent: IsonomeAgent) -> Any:
+    cog = getattr(agent, "cognition", None)
+    reasoning = getattr(cog, "reasoning", None) if cog is not None else None
+    return getattr(reasoning, "calibrator", None) if reasoning is not None else None
+
+
+def _credit_counters(agent: IsonomeAgent) -> dict[str, int | None]:
+    """The three credit channels, counted.  None = not observable."""
+    engine = agent.engine
+    out: dict[str, int | None] = {ch: None for ch in _CREDIT_CHANNELS}
+
+    log = engine.event_log
+    if log is not None:
+        try:
+            out["default_adjustments"] = int(
+                log.count_by_type().get(TensionEventType.DEFAULT_ADJUSTED, 0)
+            )
+        except Exception:
+            pass
+
+    cal = _calibrator_of(agent)
+    if cal is not None:
+        out["calibrator_records"] = int(getattr(cal, "total_predictions", 0))
+
+    try:
+        tth = agent.task_type_homeostasis
+        out["task_type_observations"] = int(
+            sum(p.total_observations for p in tth._profiles.values())
+        )
+    except Exception:
+        pass
+
+    return out
+
+
+def _credit_damping(agent: IsonomeAgent) -> tuple[int, float]:
+    """(boosted axes, max effective-minus-base damping) — DEP-043 clock read."""
+    ad = agent.engine.adaptive_damping
+    if ad is None:
+        return 0, 0.0
+    boosted = 0
+    worst = 0.0
+    try:
+        for axis_id, eff in ad.all_effective_dampings().items():
+            axis_obj = agent.engine._axes.get(axis_id)
+            base = axis_obj.damping if axis_obj is not None else eff
+            delta = float(eff) - float(base)
+            if delta > 1e-9:
+                boosted += 1
+            worst = max(worst, delta)
+    except Exception:
+        pass
+    return boosted, worst
+
+
+def _credit_state(agent: IsonomeAgent) -> dict[str, Any]:
+    """Read-only credit ledger for one agent (see the DEP-041..043 block above)."""
+    praxis = getattr(agent, "praxis", None)
+    report = getattr(praxis, "last_report", None) if praxis is not None else None
+    report_id = int(getattr(report, "report_id", 0) or 0) if report is not None else 0
+    consumed_id = int(getattr(agent, "_last_consumed_report_id", 0) or 0)
+    counters = _credit_counters(agent)
+    tick = int(getattr(agent, "_tick_count", 0))
+    feedback_count = int(getattr(agent.engine, "_feedback_count", 0) or 0)
+
+    key = str(agent.identity.id)
+    led = _CREDIT_LEDGER.get(key)
+    if led is None:
+        led = {
+            "tick": None,
+            "prev": None,
+            "consumed": 0,
+            "on_consume": None,
+            "idle_ticks": 0,
+            "idle_credits": {ch: 0 for ch in _CREDIT_CHANNELS},
+            "prev_feedback": None,
+            "silent_boosted_ticks": 0,
+            "last_write": [],
+        }
+        _CREDIT_LEDGER[key] = led
+
+    # DEP-043 clock: a boosted axis across a tick that brought no feedback.
+    boosted_axes, max_damping_delta = _credit_damping(agent)
+    if led["tick"] != tick:
+        if (
+            led["prev_feedback"] is not None
+            and feedback_count == led["prev_feedback"]
+            and boosted_axes > 0
+        ):
+            gap = tick - led["tick"] if led["tick"] is not None else 1
+            led["silent_boosted_ticks"] += max(1, gap)
+    # Always refresh: feedback can land between two reads of the same tick.
+    led["prev_feedback"] = feedback_count
+
+    if led["tick"] != tick:
+        prev = led["prev"]
+        delta: dict[str, int | None] = {ch: None for ch in _CREDIT_CHANNELS}
+        if prev is not None:
+            for ch in _CREDIT_CHANNELS:
+                cur, old = counters.get(ch), prev.get(ch)
+                if cur is not None and old is not None:
+                    delta[ch] = int(cur - old)
+
+        # Calls are not guaranteed one per tick (a poll can be skipped), so a
+        # gap is counted as the ticks it spans; the deltas are what was
+        # observed over that span.
+        elapsed = tick - led["tick"] if led["tick"] is not None else 1
+        elapsed = max(1, elapsed)
+
+        if consumed_id and consumed_id != led["consumed"]:
+            # The call whose consume stamp moved: the credits belong to this
+            # report (DEP-041 makes it exactly one credit tick per report).
+            led["consumed"] = consumed_id
+            led["on_consume"] = delta
+            led["idle_ticks"] = 0
+            led["idle_credits"] = {ch: 0 for ch in _CREDIT_CHANNELS}
+        elif consumed_id and led["on_consume"] is not None:
+            led["idle_ticks"] += elapsed
+            for ch in _CREDIT_CHANNELS:
+                led["idle_credits"][ch] += int(delta.get(ch) or 0)
+        elif report is not None and report_id == 0:
+            # No identity (hand-built or legacy report): the agent re-reads it
+            # on every tick, so the credits keep landing with no consume stamp
+            # to attribute them to — counted as idle credits, which is exactly
+            # the DEP-041 defect.
+            led["idle_ticks"] += elapsed
+            for ch in _CREDIT_CHANNELS:
+                led["idle_credits"][ch] += int(delta.get(ch) or 0)
+
+        # DEP-042: the (pred, outcome) pairs this tick wrote to the calibrator.
+        cal = _calibrator_of(agent)
+        if cal is not None and prev is not None:
+            added = (counters.get("calibrator_records") or 0) - (
+                prev.get("calibrator_records") or 0
+            )
+            if added > 0:
+                pairs = list(getattr(cal, "_predictions", ()) or ())
+                led["last_write"] = [
+                    [round(float(p), 4), bool(o)] for p, o in pairs[-added:]
+                ]
+        led["prev"] = dict(counters)
+
+    led["tick"] = tick
+
+    on_consume = led["on_consume"]
+    idle_credits = led["idle_credits"]
+    multiplier = None
+    if on_consume:
+        ratios = [
+            (on_consume[ch] + idle_credits[ch]) / on_consume[ch]
+            for ch in _CREDIT_CHANNELS
+            if on_consume.get(ch)
+        ]
+        if ratios:
+            multiplier = round(max(ratios), 6)
+
+    idle_per_tick = {
+        ch: (round(idle_credits[ch] / led["idle_ticks"], 6) if led["idle_ticks"] else 0.0)
+        for ch in _CREDIT_CHANNELS
+    }
+
+    # DEP-042 label shape, from the last write only.
+    write = led["last_write"]
+    by_pred: dict[float, set[bool]] = {}
+    for pred, outcome in write:
+        by_pred.setdefault(pred, set()).add(bool(outcome))
+    conflict = any(len(v) > 1 for v in by_pred.values())
+    derived = sum(
+        1 for pred, outcome in write if bool(outcome) == (pred >= _DEP042_THRESHOLD)
+    )
+    all_true = bool(write) and all(outcome for _, outcome in write)
+    cal = _calibrator_of(agent)
+    total_predictions = int(getattr(cal, "total_predictions", 0)) if cal is not None else 0
+
+    cooldown = getattr(agent.engine, "feedback_cooldown", None)
+
+    flags = {
+        "dep041": any(idle_credits[ch] > 0 for ch in _CREDIT_CHANNELS),
+        "dep042": bool(conflict or derived or (cal is not None and total_predictions == 0)),
+        "dep043": led["silent_boosted_ticks"] > 0,
+    }
+
+    return {
+        "available": True,
+        "report": (
+            {
+                "id": report_id,
+                "actions_total": int(getattr(report, "actions_total", 0) or 0),
+                "success_rate": round(float(getattr(report, "success_rate", 0.0) or 0.0), 4),
+                "actions_failed": int(getattr(report, "actions_failed", 0) or 0),
+            }
+            if report is not None
+            else None
+        ),
+        "consumed_id": consumed_id,
+        "consumed": bool(consumed_id) and report_id == consumed_id,
+        # Attribution survives only if this ledger was reading when the
+        # consume stamp moved: a dashboard opened after the batch sees
+        # consumed_id set and an all-None delta, and the credit tick is gone.
+        "attributed": on_consume is not None
+        and any(v is not None for v in on_consume.values()),
+        "counters": dict(counters),
+        "on_consume": on_consume,
+        "idle": {
+            "ticks": led["idle_ticks"],
+            "credits": {ch: int(idle_credits[ch]) for ch in _CREDIT_CHANNELS},
+            "per_tick": idle_per_tick,
+        },
+        "credit_multiplier": multiplier,
+        "calibrator": {
+            "total_predictions": total_predictions,
+            "cold_start": cal is not None and total_predictions == 0,
+            "last_write": write,
+            "conflict": conflict,
+            "derived_labels": derived,
+            "all_true": all_true,
+        },
+        "clocks": {
+            "tick": tick,
+            "feedback": feedback_count,
+            "boosted_axes": boosted_axes,
+            "max_damping_delta": round(max_damping_delta, 4),
+            "silent_boosted_ticks": led["silent_boosted_ticks"],
+            "cooldown_enabled": cooldown is not None,
+        },
+        "flags": flags,
+    }
+
+
 def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     """Extract all dashboard-relevant state from a live agent."""
     engine = agent.engine
@@ -1428,6 +1697,13 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     # grant-field coverage, evidence-scope.  Read-only; see _authority_state.
     authority = _authority_state(agent, gate)
 
+    # Credit assignment / report identity (direction 10, DEP-041..043).  Keeps
+    # a per-agent ledger of counter deltas; read-only, see _credit_state.
+    try:
+        credit = _credit_state(agent)
+    except Exception:
+        credit = None
+
     # Task type homeostasis
     tth = agent.task_type_homeostasis
     profiles = {}
@@ -1615,6 +1891,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "meta_persistence": meta_persistence,
         "delegation": delegation,
         "authority": authority,
+        "credit": credit,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
         "event_log": event_log_data,
@@ -1639,7 +1916,7 @@ class LiveAgent:
         self.agent = IsonomeAgent(
             name=name,
             cognition=CognitionPillar(),
-            praxis=PraxisPillar(),
+            praxis=PraxisPillar(executor_fn=self._demo_executor),
             mneme=MnemePillar(),
         )
         # Optional persistent perturbation plan: {axis_id: signal} applied every
@@ -1668,6 +1945,10 @@ class LiveAgent:
         self.agent.engine._convergence_detector = ConvergenceDetector()
         self.agent.start()
         self.tick_count = 0
+        self._demo_executed = False
+        # Seeded so the demo roster's pass/fail pattern (and therefore the
+        # credit ledger's numbers) is reproducible run to run.
+        self._demo_rng = random.Random(7)
         self._lock = threading.Lock()
 
         # Seed initial attention and memory state
@@ -1681,6 +1962,45 @@ class LiveAgent:
         if probe_calibrator is not None and self.agent.praxis is not None:
             self.agent.praxis.set_delegation_gate(calibrator=probe_calibrator)
         self._seed_metacognition()
+        # Warm the reasoning calibrator so the credit ledger's calibrator
+        # channel is live: the recording block in
+        # IsonomeAgent._process_execution_outcomes is gated on
+        # ``calibrator.total_predictions > 0`` (DEP-042 cold start).  Three
+        # pairs is the same seed the credit-assignment probe uses.
+        cal = getattr(getattr(self.agent.cognition, "reasoning", None), "calibrator", None)
+        if cal is not None and cal.total_predictions == 0:
+            for _ in range(3):
+                cal.record(0.8, True)
+
+    def _demo_executor(self, action):
+        """Executor for the demo roster: mostly succeeds, sometimes raises.
+
+        A 15% failure rate gives the credit ledger something to show on both
+        sides (success_rate < 1, an (0.8, False) record when the calibrator is
+        warm).  Actions are registered with max_retries=0 so a raising call
+        costs no sleep.
+        """
+        if self._demo_rng.random() < 0.15:
+            raise RuntimeError("demo executor: simulated tool failure")
+        return "ok"
+
+    def _register_demo_actions(self):
+        """Register the one-shot demo roster (LOW risk, no retries)."""
+        roster = (
+            ("survey the equilibrium state", "probe"),
+            ("apply the calibration patch", "patch"),
+            ("verify the tension snapshot", "verify"),
+        )
+        for i, (desc, tool) in enumerate(roster):
+            self.agent.praxis.orchestrator.register_action(
+                Action(
+                    description=desc,
+                    tool_name=tool,
+                    params={"demo": i},
+                    risk=ActionRisk.TRIVIAL,
+                    retry_policy=RetryPolicy(max_retries=0),
+                )
+            )
 
     def _seed_metacognition(self):
         """Seed the five-dimensional probe so the metacognition panel is live."""
@@ -1745,7 +2065,7 @@ class LiveAgent:
     def tick(self):
         """Execute one agent tick: apply feedback, process pillars."""
         with self._lock:
-            from isonome.types import Feedback, Pillar
+            from isonome.types import Feedback, Pillar, Signal
             # DEP-025: this driver advances the agent's tick counter itself, so
             # it must also bind the event attribution before any feedback lands
             # — same order as IsonomeAgent.tick() (increment, bind, record).
@@ -1799,8 +2119,28 @@ class LiveAgent:
                 task = Task(description=random.choice(tasks))
                 self.agent.submit_task(task)
 
+            # One demo execution batch at tick 5 (credit ledger panel, DEP-041):
+            # a one-shot roster so the report ids and the idle-tick credit
+            # count stay readable (a second batch would re-credit, and the
+            # orchestrator's total_actions counts every action ever registered).
+            if self.tick_count == 5 and not self._demo_executed:
+                self._demo_executed = True
+                self._register_demo_actions()
+                self.agent.send_signal(
+                    Signal(source=Pillar.COGNITION, target=Pillar.PRAXIS,
+                           kind="execute_pending", payload={})
+                )
+
             for pillar in self.agent._pillar_map.values():
                 pillar.process_queued()
+
+            # Framework step 5 of IsonomeAgent.tick(): process execution
+            # outcomes (calibrator feed, default adaptation, task-type
+            # recording).  This driver advances the tick counter itself and
+            # bypasses agent.tick(), so without this call the credit ledger
+            # panel would have nothing to measure and no report would ever be
+            # consumed.
+            self.agent._process_execution_outcomes()
 
             self.agent._dashboard_safety_probe.sample_tick()
 

@@ -375,6 +375,67 @@ State block: `state["authority"]` — `available`, `roster`, `tools`,
 the static facts (`available: false`, `flags.dep038: true`) and the panel
 renders `NO GATE`.
 
+### 🧾 Credit Ledger · Report Identity (direction 10 / DEP-041..043)
+
+What one execution outcome credits, at which tick, how many times, and against
+which prediction. Research direction 10
+(`research/credit-assignment-across-ticks.md`) measured the accounting; the
+framework probe (`examples/credit_assignment_probe.py` cells B/E/F/G) is the
+measurement and this panel re-measures the same run:
+
+- **DEP-041 · RESOLVED.** `ExecutionReport.report_id` is the orchestrator's
+  batch ordinal and the agent stamps `_last_consumed_report_id` after
+  mechanisms 1–3, so an idle tick credits nothing. The server keeps the last
+  observed counters per agent and attributes the deltas to the tick whose
+  consumed id moved (`on_consume`) or to the ticks after it (`idle`). Summary
+  row: `REPORT ID`, `CONSUMED ID`, `IDLE TICKS`, `MULTIPLIER`
+  (max over channels of `(on-consume + idle) / on-consume` — 1.0 is "one
+  outcome, one credit"), `ADJ / CAL / TTOBS` (the three channels on the
+  consume tick) and `IDLE ADJ / IDLE CAL / IDLE TTOBS`. Badge:
+  `ONE OUTCOME · ONE CREDIT`, or `RE-CREDITED` when idle ticks added credit,
+  `UNCONSUMED` when the report was never stamped, `UNATTRIBUTED` when the
+  report was consumed but this ledger was not reading on the consume tick
+  (the first read becomes the baseline, so the delta is all-None, the
+  multiplier stays `--` and the banner says `CONSUMED BEFORE OBSERVATION` —
+  the ledger attributes deltas between its own reads, so an observer that
+  starts too late cannot claim the credit), `NO REPORT` without one.
+  `report_id == 0` (hand-built / legacy) is the no-identity path and is
+  expected to re-credit: `_CREDIT_LEDGER` counts it under idle credits.
+- **DEP-042 · OPEN, label is the outcome.** The calibrator's "prediction" is
+  the success rate reflected back (`record(success_rate, True)`,
+  `calibrate(success_rate, success_rate >= 0.8)`), and the recording block is
+  gated on `total_predictions > 0`, so a cold calibrator receives 0
+  predictions forever. The panel shows `PREDICTIONS`, `COLD START`,
+  `CONFLICT` (one predicted value written with both outcomes in one tick —
+  an all-failing batch writes `(0.0, True)` and `(0.0, False)`),
+  `DERIVED LABELS` (outcomes equal to `prediction >= 0.8`) and `ALL TRUE`,
+  plus a table of the pairs written on the last tick (`Prediction` × `Outcome`
+  × `Derived`).
+- **DEP-043 · OPEN, feedback-event clock.** Adaptive damping and the feedback
+  cooldown are clocked by feedback events, not ticks. The panel shows `TICK`,
+  `FEEDBACK` (engine `_feedback_count`), `BOOSTED AXES` (effective damping
+  above base), `MAX DAMPING Δ`, `COOLDOWN` and `SILENT BOOSTED TICKS` — ticks
+  that advanced with no new feedback while an axis stayed boosted.
+
+Flag chips: `DEP-041 · IDLE TICKS RE-CREDIT` (expected clear),
+`DEP-042 · LABEL IS THE OUTCOME`, `DEP-043 · FEEDBACK-EVENT CLOCK`. Warning
+banner collects the active ones in sentences. Nothing in the panel asserts a
+formula: every number is read from state or from a delta the server records
+itself. `tests/dashboard/test_credit_viz.py` pins the panel against the probe
+(3 calibrator pairs, 5 successful actions, 20 idle ticks, seed 3) and includes
+a `report_id == 0` legacy render that must show re-crediting.
+
+State block: `state["credit"]` — `available`, `report` (`id`,
+`actions_total`, `success_rate`, `actions_failed`), `consumed_id`,
+`consumed`, `attributed`, `counters`, `on_consume`, `idle` (`ticks`, `credits`,
+`per_tick`), `credit_multiplier`, `calibrator` (`total_predictions`,
+`cold_start`, `last_write`, `conflict`, `derived_labels`, `all_true`),
+`clocks` (`tick`, `feedback`, `boosted_axes`, `max_damping_delta`,
+`silent_boosted_ticks`, `cooldown_enabled`), `flags` (`dep041`, `dep042`,
+`dep043`). The ledger itself is `_CREDIT_LEDGER` keyed by agent id; it holds
+no framework objects, only counter snapshots, so it is safe to clear between
+runs (the tests do).
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`

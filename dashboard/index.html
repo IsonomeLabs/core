@@ -1281,6 +1281,27 @@
 .auth-state-delegated { color: var(--accent-green); font-weight: 600; }
 .auth-state-blocked { color: var(--accent-red); }
 .auth-state-execute { color: var(--text-bright); }
+
+/* ── Credit ledger · report identity (direction 10 / DEP-041..043) ── */
+.credit-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px 0;
+}
+.credit-flag {
+  display: inline-block;
+  padding: 1px 6px;
+  font-size: 9px;
+  letter-spacing: 0.05em;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.credit-flag.credit-flag-active { border-color: var(--accent-red); color: var(--accent-red); }
+.credit-flag.credit-flag-clear { border-color: var(--accent-green); color: var(--accent-green); }
+.credit-ok { color: var(--accent-green); font-weight: 600; }
+.credit-bad { color: var(--accent-red); font-weight: 600; }
+.credit-dim { color: var(--text-dim); }
 .auth-cell-track {
   display: inline-block;
   width: 70px;
@@ -2384,6 +2405,48 @@
     </div>
     <div class="fleet-note" id="auth-note"></div>
   </div>
+  <!-- Credit ledger · report identity (direction 10 / DEP-041..043) -->
+  <div class="panel panel-wide" id="credit-panel">
+    <div class="panel-title">CREDIT LEDGER · REPORT IDENTITY
+      <span class="desc-badge" id="credit-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="credit-summary">
+      <span title="ExecutionReport.report_id = the orchestrator batch ordinal (DEP-041)">REPORT ID: <strong id="credit-report">--</strong></span>
+      <span title="the report id the agent last stamped as consumed">CONSUMED ID: <strong id="credit-consumed">--</strong></span>
+      <span title="ticks since the consume tick that added no credit to any channel">IDLE TICKS: <strong id="credit-idle-ticks">0</strong></span>
+      <span title="max over channels of (on-consume + idle) / on-consume; 1.0 = one outcome, one credit">MULTIPLIER: <strong id="credit-mult">--</strong></span>
+      <span title="credits on the tick the consume stamp moved: set-point adjustments (DEFAULT_ADJUSTED events)">ADJ: <strong id="credit-on-adj">--</strong></span>
+      <span title="calibrator records on the consume tick">CAL: <strong id="credit-on-cal">--</strong></span>
+      <span title="task-type observations on the consume tick">TTOBS: <strong id="credit-on-tt">--</strong></span>
+      <span title="credits added on idle ticks since the consume tick (must be 0 after DEP-041)">IDLE ADJ: <strong id="credit-idle-adj">0</strong></span>
+      <span title="calibrator records added on idle ticks">IDLE CAL: <strong id="credit-idle-cal">0</strong></span>
+      <span title="task-type observations added on idle ticks">IDLE TTOBS: <strong id="credit-idle-tt">0</strong></span>
+    </div>
+    <div class="fleet-warning" id="credit-warning" style="display:none;"></div>
+    <div class="credit-flags" id="credit-flags"></div>
+    <div class="fleet-summary" id="credit-label-summary">
+      <span title="total calibrator predictions recorded">PREDICTIONS: <strong id="credit-preds">0</strong></span>
+      <span title="the recording block is gated on total_predictions > 0: 0 means the calibrator is starved (DEP-042)">COLD START: <strong id="credit-cold">--</strong></span>
+      <span title="the same predicted value was written with both outcomes in one tick — an all-failing batch writes (0.0, True) and (0.0, False)">CONFLICT: <strong id="credit-conflict">--</strong></span>
+      <span title="outcomes that are just prediction >= 0.8 — the calibrate(pred, pred >= 0.8) shape (DEP-042)">DERIVED LABELS: <strong id="credit-derived">--</strong></span>
+      <span title="every outcome in the last write was True — outcome is the prediction, not a result">ALL TRUE: <strong id="credit-alltrue">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="credit-clock-summary">
+      <span title="agent tick counter">TICK: <strong id="credit-tick">0</strong></span>
+      <span title="engine feedback events — the clock adaptive damping and the cooldown actually use (DEP-043)">FEEDBACK: <strong id="credit-feedback">0</strong></span>
+      <span title="axes whose effective damping is above base">BOOSTED AXES: <strong id="credit-boosted">0</strong></span>
+      <span title="max effective − base damping">MAX DAMPING &Delta;: <strong id="credit-damp">0</strong></span>
+      <span title="ticks that advanced with no new feedback while an axis stayed boosted — the DEP-043 defect, counted">SILENT BOOSTED TICKS: <strong id="credit-silent">0</strong></span>
+      <span title="FeedbackCooldownManager present on the engine">COOLDOWN: <strong id="credit-cooldown">--</strong></span>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="credit-table">
+        <thead id="credit-thead"></thead>
+        <tbody id="credit-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="credit-note"></div>
+  </div>
   <!-- Fleet View Panel (read-only, direction 4 / DEP-011) -->
   <div class="panel panel-wide" id="fleet-panel">
     <div class="panel-title">FLEET VIEW <span class="fleet-mode-badge" id="fleet-mode">OBSERVATION ONLY</span></div>
@@ -2856,6 +2919,7 @@ function render(state) {
   renderMetacognition(state);
   renderDelegation(state);
   renderAuthority(state);
+  renderCredit(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
 }
@@ -5184,6 +5248,196 @@ function renderAuthority(state) {
     "with records cleared, so the live gate's counters and records do not move. " +
     "Measured counterpart: examples/authority_bitmask_probe.py cells F/G. " +
     "Reachable risk classes: " + (reachable.length ? reachable.join(", ") : "none") + ".";
+}
+
+function renderCredit(state) {
+  const c = state && state.credit;
+  const badge = document.getElementById("credit-badge");
+  const warn = document.getElementById("credit-warning");
+  const flagsEl = document.getElementById("credit-flags");
+  const note = document.getElementById("credit-note");
+  const thead = document.getElementById("credit-thead");
+  const tbody = document.getElementById("credit-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const fmt = (v) => (v === null || v === undefined ? "--" : String(v));
+  const zero = () => {
+    for (const id of ["credit-report", "credit-consumed", "credit-mult",
+                      "credit-on-adj", "credit-on-cal", "credit-on-tt",
+                      "credit-idle-ticks", "credit-idle-adj", "credit-idle-cal",
+                      "credit-idle-tt", "credit-preds", "credit-cold",
+                      "credit-conflict", "credit-derived", "credit-alltrue",
+                      "credit-tick", "credit-feedback", "credit-boosted",
+                      "credit-damp", "credit-silent", "credit-cooldown"]) {
+      put(id, "--");
+    }
+  };
+
+  if (!c) {
+    badge.textContent = "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = "No credit block in this tick.";
+    return;
+  }
+
+  const flags = c.flags || {};
+  // Honest attribution: the server sets `attributed` from whether the
+  // on-consume delta carried numbers. Fall back to on_consume for older
+  // payloads that predate the field.
+  const attributed = c.attributed === undefined
+    ? (c.on_consume !== null && c.on_consume !== undefined)
+    : !!c.attributed;
+  const report = c.report || null;
+  const onC = c.on_consume || null;
+  const idle = c.idle || { ticks: 0, credits: {}, per_tick: {} };
+  const cal = c.calibrator || {};
+  const clocks = c.clocks || {};
+  const idleCredits = idle.credits || {};
+
+  put("credit-report", report ? report.id : "--");
+  put("credit-consumed", c.consumed_id || 0);
+  put("credit-idle-ticks", idle.ticks || 0);
+  put("credit-mult", c.credit_multiplier === null || c.credit_multiplier === undefined
+    ? "--" : Number(c.credit_multiplier).toFixed(2));
+  put("credit-on-adj", onC ? fmt(onC.default_adjustments) : "--");
+  put("credit-on-cal", onC ? fmt(onC.calibrator_records) : "--");
+  put("credit-on-tt", onC ? fmt(onC.task_type_observations) : "--");
+  put("credit-idle-adj", idleCredits.default_adjustments || 0);
+  put("credit-idle-cal", idleCredits.calibrator_records || 0);
+  put("credit-idle-tt", idleCredits.task_type_observations || 0);
+
+  put("credit-preds", cal.total_predictions || 0);
+  put("credit-cold", cal.cold_start ? "YES" : "NO");
+  put("credit-conflict", cal.conflict ? "YES" : "NO");
+  put("credit-derived", cal.derived_labels || 0);
+  put("credit-alltrue", cal.all_true ? "YES" : "NO");
+
+  put("credit-tick", clocks.tick || 0);
+  put("credit-feedback", clocks.feedback || 0);
+  put("credit-boosted", clocks.boosted_axes || 0);
+  put("credit-damp", clocks.max_damping_delta || 0);
+  put("credit-silent", clocks.silent_boosted_ticks || 0);
+  put("credit-cooldown", clocks.cooldown_enabled ? "ON" : "OFF");
+
+  if (!c.available) {
+    badge.textContent = "NO AGENT";
+    badge.className = "desc-badge";
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = "Credit ledger is unavailable for this agent.";
+    return;
+  }
+
+  if (!report) {
+    badge.textContent = "NO REPORT";
+    badge.className = "desc-badge";
+  } else if (flags.dep041) {
+    badge.textContent = "RE-CREDITED";
+    badge.className = "desc-badge desc-over";
+  } else if (!c.consumed) {
+    badge.textContent = "UNCONSUMED";
+    badge.className = "desc-badge desc-over";
+  } else if (!attributed) {
+    // Consumed before this ledger's first read: the credit tick was not
+    // observed (all-None delta), so "one outcome, one credit" cannot be claimed.
+    badge.textContent = "UNATTRIBUTED";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = "ONE OUTCOME · ONE CREDIT";
+    badge.className = "desc-badge";
+  }
+
+  // Flag chips: DEP-041 (resolved check), DEP-042 label, DEP-043 clock.
+  const flagDefs = [
+    ["dep041", "DEP-041 \u00b7 IDLE TICKS RE-CREDIT"],
+    ["dep042", "DEP-042 \u00b7 LABEL IS THE OUTCOME"],
+    ["dep043", "DEP-043 \u00b7 FEEDBACK-EVENT CLOCK"],
+  ];
+  flagsEl.innerHTML = flagDefs.map(function(pair) {
+    const active = !!flags[pair[0]];
+    return '<span class="credit-flag ' + (active ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (active ? "" : "CLEAR \u00b7 ") + pair[1] + "</span>";
+  }).join("");
+
+  const warnings = [];
+  if (flags.dep041) {
+    warnings.push("RE-CREDITED (DEP-041): idle ticks added " +
+      (idleCredits.default_adjustments || 0) + " set-point adjustments, " +
+      (idleCredits.calibrator_records || 0) + " calibrator records and " +
+      (idleCredits.task_type_observations || 0) + " task-type observations over " +
+      (idle.ticks || 0) + " ticks — one report is being credited more than once " +
+      "(a report with report_id == 0 has no identity and keeps the legacy replay).");
+  }
+  if (cal.cold_start) {
+    warnings.push("COLD CALIBRATOR (DEP-042): 0 predictions — the recording block is " +
+      "gated on total_predictions > 0, so the calibrator is starved while the defaults drift.");
+  }
+  if (cal.conflict) {
+    warnings.push("CONFLICTING LABELS (DEP-042): the same predicted value was written " +
+      "with both outcomes in one tick — the prediction is the outcome, reflected back.");
+  }
+  if (cal.derived_labels > 0) {
+    warnings.push("DERIVED LABELS (DEP-042): " + cal.derived_labels + " of the last " +
+      "write's outcomes are just prediction >= 0.8 (calibrate(pred, pred >= 0.8)).");
+  }
+  if (flags.dep043) {
+    warnings.push("FEEDBACK-EVENT CLOCK (DEP-043): " + (clocks.silent_boosted_ticks || 0) +
+      " ticks passed with no new feedback while " + (clocks.boosted_axes || 0) +
+      " axis(es) stayed boosted (max \u0394 " + (clocks.max_damping_delta || 0) + ").");
+  }
+  if (c.consumed && !attributed) {
+    warnings.push("CONSUMED BEFORE OBSERVATION: report " + (report ? report.id : "?") +
+      " was consumed before this ledger started reading, so the credit tick was " +
+      "never observed and the multiplier is unknown — attribution needs a read " +
+      "on the consume tick.");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th title=\"predicted_confidence written to the calibrator\">Prediction</th>" +
+    "<th title=\"actual_success written with it\">Outcome</th>" +
+    "<th title=\"outcome == (prediction >= 0.8) — the calibrate() shape\">Derived</th>" +
+    "</tr>";
+
+  const write = cal.last_write || [];
+  if (!write.length) {
+    tbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No calibrator write yet.</td></tr>';
+  } else {
+    tbody.innerHTML = write.map(function(pair) {
+      const pred = Number(pair[0]);
+      const outcome = !!pair[1];
+      const derived = outcome === (pred >= 0.8);
+      return "<tr>" +
+        "<td>" + escapeHtml(pred.toFixed(2)) + "</td>" +
+        '<td class="' + (outcome ? "credit-ok" : "credit-bad") + '">' +
+          (outcome ? "TRUE" : "FALSE") + "</td>" +
+        '<td class="' + (derived ? "credit-bad" : "credit-dim") + '">' +
+          (derived ? "YES" : "no") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  note.textContent = "Credits are counted, not derived: the server keeps each agent's " +
+    "(DEFAULT_ADJUSTED events, calibrator.total_predictions, task-type total_observations) " +
+    "and attributes the deltas to the tick whose consumed report id moved (on-consume) or to " +
+    "the ticks after it (idle). One outcome, one credit reads multiplier 1.0 with idle credits 0. " +
+    "DEP-042 label shape and DEP-043 clock are shown from the same read. " +
+    "Measured counterpart: examples/credit_assignment_probe.py cells B/E/F/G.";
 }
 
 function renderDelegation(state) {
