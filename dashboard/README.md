@@ -263,6 +263,31 @@ weight is ever reported).
 - Slow-mode axis chips: per-axis mean reversal rate, slow-mode weight
   (`1/(1+rate)`, normalised over the slow half of axes, zero for the fast
   half), and position spread across agents.
+
+#### Slow-mode cut row (`state["slow_mode"]`, DEP-013)
+
+Since iteration-047 the framework derives the selection cut
+(`SlowModeSelection.summary()`), and the panel renders the *cut*, not just the
+weights: a derived weighting that is numerically a plain mean must not read as
+a found subset.
+
+| Cell | Field | Meaning |
+|---|---|---|
+| verdict badge | `clean_split` / `uniform_weights` / `ties_at_boundary` | `UNIFORM · PLAIN MEAN` (all axes tied at the median, weight 1/n), `CLEAN SPLIT` (unambiguous cut, `n_selected` = the slow half), `TIE AT CUT` (a boundary tie widened the selection), `ALL AXES SELECTED` (no axis excluded), `ABSENT` / `NO AXES` |
+| `SLOW CUT` | `n_selected` / `n_axes` | axes passing `rate <= median_rate` |
+| `MEDIAN RATE` | `median_rate` | standard median of the per-axis mean reversal rate (mean of the two middle values on an even axis count — the pre-047 dashboard rule took the upper median) |
+| `BOUNDARY × N at cut` | `boundary_rate`, `ties_at_boundary` | the rate the cut actually fell on and how many axes share it (1 = unambiguous) |
+| `RATE SPREAD` | `rate_spread` | max rate − min rate (0.0 on a flat/unfed fleet) |
+| `SLOW WEIGHTS` | `weights`, `uniform_weights` | `1/(1+r)` normalised over the selected axes, or `0.125 each (1/8)` when uniform |
+
+The panel note states the honest limit of the cut: iteration-047 measured
+selection frequency 0.35–0.70 per axis and `clean_split` 11/20 on i.i.d. noise
+(χ² 3.091, df 7, crit 14.07 → not distinguishable from noise; mean
+mean abs(weighted − plain mean) 0.052, max 0.228). A clean split is a precondition for
+a slow-mode claim, not evidence of one. Per-axis chips also show `r <rate>
+(<count>)` from `slow_mode.rates` / `slow_mode.counts`, with the cut value and
+whether the axis is selected in the chip title.
+
 - `extract_fleet_state(agents)` is pure (never mutates an agent); `Fleet`
   keeps the tick history (mean/worst stress, last 60 ticks) and per-agent
   settled streaks that the panel reads.

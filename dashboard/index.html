@@ -2065,6 +2065,27 @@
 .fleet-axis-chip .fleet-omega { color: var(--text-dim); }
 .fleet-axis-chip .fleet-omega.fleet-omega-bad { color: var(--accent-red); }
 .fleet-sat-bad { color: var(--accent-red); }
+.fleet-axis-chip .fleet-rate { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.fleet-slow-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 10px;
+  color: var(--text-dim);
+  padding: 2px 0 6px 0;
+  border-top: 1px dashed var(--grid);
+}
+.fleet-slow-summary strong { color: var(--text-bright); font-variant-numeric: tabular-nums; }
+.fleet-slow-verdict {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  font-size: 9px;
+  letter-spacing: 0.05em;
+}
+.fleet-slow-verdict.fleet-slow-ok { border-color: var(--accent-green); color: var(--accent-green); }
+.fleet-slow-verdict.fleet-slow-warn { border-color: var(--accent-amber); color: var(--accent-amber); }
+.fleet-slow-verdict.fleet-slow-dim { border-color: var(--border); color: var(--text-dim); }
 
 /* ── Responsive ──────────────────────────────────────── */
 @media (max-width: 900px) {
@@ -2253,6 +2274,15 @@
       <span title="FleetTensionView.weighted_deviation over the slow-mode axis subset">SLOW-WEIGHT DEV: <strong id="fleet-wdev">0.000</strong></span>
       <span>FRAMEWORK: <strong id="fleet-fw">--</strong></span>
     </div>
+    <div class="fleet-slow-summary" id="fleet-slow-summary">
+      <span>SLOW MODE <span class="fleet-slow-verdict" id="fleet-slow-verdict">--</span></span>
+      <span title="axes selected / axes present; selected = rate &lt;= median">SLOW CUT: <strong id="fleet-slow-cut">--</strong></span>
+      <span title="standard median of the per-axis mean reversal rate (middle value, mean of the two middle values on an even axis count)">MEDIAN RATE: <strong id="fleet-slow-median">--</strong></span>
+      <span title="highest selected rate — the value the cut actually fell on">BOUNDARY: <strong id="fleet-slow-boundary">--</strong> &times; <strong id="fleet-slow-ties">0</strong> at cut</span>
+      <span title="max rate - min rate across axes (0.0 on a flat or unfed fleet)">RATE SPREAD: <strong id="fleet-slow-spread">--</strong></span>
+      <span title="slow-mode weight per selected axis = 1/(1+rate), normalised; 0.0 for excluded axes">SLOW WEIGHTS: <strong id="fleet-slow-weights">--</strong></span>
+    </div>
+    <div class="fleet-note" id="fleet-slow-note"></div>
     <div class="fleet-warning" id="fleet-warning" style="display:none;"></div>
     <div class="fleet-axis-list" id="fleet-axis-list"></div>
     <div class="fleet-table-wrap">
@@ -4910,6 +4940,83 @@ function renderFleet(f) {
   fwEl.textContent = fw.source ? ("FleetTensionView · agrees " + agreeCount + "/4") : "absent";
   fwEl.style.color = agreeCount === 4 ? "var(--accent-green)" : "var(--accent-amber)";
 
+  // Slow-mode selection cut (DEP-013, iteration-047).  The framework derives the
+  // rule (isonome/equilibrium/slow_mode.py) and state["slow_mode"] is
+  // SlowModeSelection.summary(): rates, counts, the median cut, boundary ties,
+  // clean_split, uniform_weights.  Render the CUT, not just the weights — a
+  // derived weighting is only "the slow half" when the cut is unambiguous.
+  const sm = f.slow_mode || null;
+  const smCut = document.getElementById("fleet-slow-cut");
+  const smMedian = document.getElementById("fleet-slow-median");
+  const smBoundary = document.getElementById("fleet-slow-boundary");
+  const smTies = document.getElementById("fleet-slow-ties");
+  const smSpread = document.getElementById("fleet-slow-spread");
+  const smWeights = document.getElementById("fleet-slow-weights");
+  const smVerdict = document.getElementById("fleet-slow-verdict");
+  const smNote = document.getElementById("fleet-slow-note");
+  if (!sm) {
+    smCut.textContent = "--";
+    smMedian.textContent = "--";
+    smBoundary.textContent = "--";
+    smTies.textContent = "0";
+    smSpread.textContent = "--";
+    smWeights.textContent = "--";
+    smVerdict.textContent = "ABSENT";
+    smVerdict.className = "fleet-slow-verdict fleet-slow-dim";
+    smNote.textContent = "no slow_mode block in this fleet payload";
+  } else if (!sm.n_axes) {
+    smCut.textContent = "0/0";
+    smMedian.textContent = "0.000";
+    smBoundary.textContent = "0.000";
+    smTies.textContent = "0";
+    smSpread.textContent = "0.000";
+    smWeights.textContent = "none";
+    smVerdict.textContent = "NO AXES";
+    smVerdict.className = "fleet-slow-verdict fleet-slow-dim";
+    smNote.textContent = "empty fleet: no axes to select";
+  } else {
+    const nAxes = Number(sm.n_axes || 0);
+    const nSel = Number(sm.n_selected || 0);
+    smCut.textContent = nSel + "/" + nAxes;
+    smMedian.textContent = Number(sm.median_rate || 0).toFixed(3);
+    smBoundary.textContent = Number(sm.boundary_rate || 0).toFixed(3);
+    smTies.textContent = String(sm.ties_at_boundary || 0);
+    smSpread.textContent = Number(sm.rate_spread || 0).toFixed(3);
+    let why;
+    if (sm.uniform_weights) {
+      smVerdict.textContent = "UNIFORM · PLAIN MEAN";
+      smVerdict.className = "fleet-slow-verdict fleet-slow-dim";
+      smWeights.textContent = (1 / nAxes).toFixed(3) + " each (1/" + nAxes + ")";
+      why = "every axis tied at the median, so all " + nAxes +
+        " are selected and every weight is 1/" + nAxes +
+        " — a derived weighting that is numerically a plain mean";
+    } else if (sm.clean_split) {
+      smVerdict.textContent = "CLEAN SPLIT";
+      smVerdict.className = "fleet-slow-verdict fleet-slow-ok";
+      smWeights.textContent = "1/(1+r) over " + nSel + "/" + nAxes + " axes";
+      why = "unambiguous cut (" + (sm.ties_at_boundary || 1) + " axis holds the boundary rate, " +
+        nSel + " = the slow half) — selected really is the slow subset";
+    } else if (nSel >= nAxes) {
+      smVerdict.textContent = "ALL AXES SELECTED";
+      smVerdict.className = "fleet-slow-verdict fleet-slow-warn";
+      smWeights.textContent = "1/(1+r) over " + nSel + "/" + nAxes + " axes";
+      why = "a tie at the cut swallowed the selection: " + (sm.ties_at_boundary || 0) +
+        " axes share the boundary rate, so no axis is excluded and 'selected' is not a subset";
+    } else {
+      smVerdict.textContent = "TIE AT CUT";
+      smVerdict.className = "fleet-slow-verdict fleet-slow-warn";
+      smWeights.textContent = "1/(1+r) over " + nSel + "/" + nAxes + " axes";
+      why = (sm.ties_at_boundary || 0) + " axes share the boundary rate, so " + nSel +
+        "/" + nAxes + " are selected — wider than the slow half";
+    }
+    smNote.textContent = "slow-mode cut (median reversal rate " +
+      Number(sm.median_rate || 0).toFixed(3) + "): " + why +
+      ". A clean split is a precondition, not evidence of structure: iteration-047 measured " +
+      "selection frequency 0.35-0.70 per axis and clean_split 11/20 on i.i.d. noise " +
+      "(\u03c7\u00b2 3.091, df 7, crit 14.07 \u2192 not distinguishable from noise; " +
+      "mean |weighted \u2212 plain mean| 0.052, max 0.228).";
+  }
+
   const mode = document.getElementById("fleet-mode");
   if (Number(f.coupling_w || 0) === 0) {
     mode.textContent = "OBSERVATION ONLY · coupling_w 0.00";
@@ -4956,15 +5063,24 @@ function renderFleet(f) {
     const sel = pa.selected ? " fleet-axis-selected" : "";
     const om = Number(pa.medium_saturation || 0);
     const omCls = pa.saturation_exceeded ? " fleet-omega-bad" : "";
+    // rate / contributing-agent count straight from the framework selection
+    // (slow_mode.rates / slow_mode.counts); the per-axis mean is the fallback.
+    const rate = (sm && sm.rates && (a in sm.rates))
+      ? Number(sm.rates[a]) : Number(pa.mean_reversal_rate || 0);
+    const cnt = (sm && sm.counts && (a in sm.counts)) ? Number(sm.counts[a]) : null;
     return '<span class="fleet-axis-chip' + sel + '" title="' +
       "spread " + Number(pa.spread || 0).toFixed(3) + ", worst " + (pa.worst_agent || "--") +
-      ", reversal " + Number(pa.mean_reversal_rate || 0).toFixed(3) +
+      ", reversal rate " + rate.toFixed(3) + (cnt === null ? "" : " over " + cnt + " agents") +
+      (sm ? (", cut " + Number(sm.median_rate || 0).toFixed(3) +
+        (rate <= Number(sm.median_rate || 0) ? " (selected)" : " (excluded)")) : "") +
       ", fleet_deviation " + Number(pa.fleet_deviation || 0).toFixed(3) +
       ", medium saturation \u03a9 " + om.toFixed(3) + '">' +
       '<span>' + fleetShortAxis(a) + '</span>' +
       '<span class="fleet-weight-track"><span class="fleet-weight-fill" style="width:' +
       (100 * w / maxWeight).toFixed(0) + '%"></span></span>' +
       '<span>' + w.toFixed(2) + '</span>' +
+      '<span class="fleet-rate">r ' + rate.toFixed(2) +
+      (cnt === null ? "" : " (" + cnt + ")") + '</span>' +
       '<span>spread ' + Number(pa.spread || 0).toFixed(2) + '</span>' +
       '<span class="fleet-omega' + omCls + '">\u03a9 ' + om.toFixed(2) + '</span>' +
       '</span>';
