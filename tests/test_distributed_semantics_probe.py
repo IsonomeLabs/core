@@ -72,20 +72,50 @@ def test_engine_event_counter_is_zero_without_a_log(cut: dict) -> None:
 # ── B: event log ──────────────────────────────────────────────────────────
 
 
-def test_event_has_no_identity_and_no_agent(events: dict) -> None:
-    assert events["has_event_id"] is False
-    assert events["has_agent_id"] is False
+def test_event_carries_an_identity_and_its_recorder(events: dict) -> None:
+    """DEP-025: event_id, agent_id and agent_tick are on the event."""
+    assert events["has_event_id"] is True
+    assert events["has_agent_id"] is True
+    assert events["has_agent_tick"] is True
     assert "tick" in events["event_fields"]
+    assert events["event_ids_monotone"] is True
+    assert events["agent_id_matches_recorder"] is True
 
 
-def test_agent_does_not_enable_an_event_log(events: dict) -> None:
+def test_agent_does_not_enable_an_event_log_by_default(events: dict) -> None:
     assert events["agent_has_event_log_by_default"] is True
 
 
-def test_event_tick_is_not_the_agent_tick(events: dict) -> None:
+def test_agent_can_ask_for_a_log(events: dict) -> None:
+    """``IsonomeAgent(enable_event_log=True)`` — the flag is opt-in."""
+    assert events["agent_enables_log_on_request"] is True
+    # ...and without it the ordinal never moves
+    assert events["plain_ordinal_before_after_walk"] == [0, 0]
+
+
+def test_event_tick_is_still_not_the_agent_tick(events: dict) -> None:
     assert events["agent_ticks"] == [10, 10, 10]
     assert events["event_counter_ticks"] == [80, 80, 80]
     assert events["event_tick_equals_agent_tick"] is False
+    # hand-applied feedback lands *before* the tick that counts it, so those
+    # events carry the tick count at that moment: 0…9, never 10.
+    assert events["hand_applied_agent_ticks"] == list(range(10))
+    assert events["hand_applied_agent_tick_max"] == 9
+
+
+def test_tick_driven_agent_tick_reads_ten_while_the_ordinal_reads_eighty(
+    events: dict,
+) -> None:
+    """The DEP-025 exit question, on the real path (feedback inside tick())."""
+    td = events["tick_driven"]
+    assert td["agent_ticks"] == 10
+    assert td["feedback_events"] == 80
+    assert td["ordinal"] >= 80
+    assert td["agent_tick_values"] == list(range(1, 11))
+    assert td["agent_tick_max"] == 10
+    assert td["agent_tick_equals_ordinal"] is False
+    assert td["agent_id_ok"] is True
+    assert td["event_ids_monotone"] is True
 
 
 def test_tick_numbers_collide_across_agents(events: dict) -> None:
@@ -93,10 +123,24 @@ def test_tick_numbers_collide_across_agents(events: dict) -> None:
     assert events["tick_is_global"] is False
 
 
-def test_bounded_log_evicts_oldest(events: dict) -> None:
+def test_merged_log_keeps_agent_attribution(events: dict) -> None:
+    """Two logs merged: ordinals still collide, agent_id still separates."""
+    mg = events["merged"]
+    assert mg["events"] == 160
+    assert mg["by_agent"] == [80, 80]
+    assert mg["attribution_kept"] is True
+    assert mg["distinct_agent_ids"] == 2
+    assert mg["ordinals_collide"] is True
+    assert mg["ids_unique_per_agent"] is True
+
+
+def test_bounded_log_evicts_oldest_and_reports_dropped_before(events: dict) -> None:
     assert events["bounded_log_keeps"] == 5
     assert events["bounded_log_total"] == 8
     assert events["bounded_log_evicts_oldest"] is True
+    # ids are never reused: after 8 records with max 5, the front is id 3
+    assert events["bounded_log_dropped_before"] == 3
+    assert events["bounded_log_first_event_id"] == 3
 
 
 # ── C: bus ────────────────────────────────────────────────────────────────

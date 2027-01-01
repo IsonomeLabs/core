@@ -14,9 +14,14 @@ asks which of them the framework can state *at all*:
   D  idempotency  can a duplicated write be recognised?  (Helland; Kafka KIP-98)
 
 Everything measured is a read: no controller is written, no production path
-changes.  The only private access is attaching a ``TensionEventLog`` to an
-already-constructed engine (``IsonomeAgent`` does not enable one) and reading
+changes.  The only private access is reading ``_tick`` (the event ordinal) and
 ``_working`` for an entry count.
+
+Cell B has two halves.  The first keeps the original hand-applied walk
+(feedback to the engine, then ``agent.tick()``) and measures the identity
+fields now present.  The second is the exit question of DEP-025: a pillar that
+emits one feedback per axis *inside* ``agent.tick()`` — 10 agent ticks × 8
+axes — reports ``agent_tick`` 10 while the event ordinal reads 80.
 
 Usage:
     python examples/distributed_semantics_probe.py
@@ -33,6 +38,7 @@ import pathlib
 import re
 
 from isonome.agent import IsonomeAgent
+from isonome.base import BasePillar
 from isonome.cognition.pillar import CognitionPillar
 from isonome.core.bus import Channel, MessageBus
 from isonome.equilibrium import FleetTensionView
@@ -46,13 +52,60 @@ from isonome.types import Feedback, Pillar, TensionSnapshot
 PACKAGE = pathlib.Path(__file__).resolve().parent.parent / "isonome"
 
 
-def make_agent(name: str) -> IsonomeAgent:
+def make_agent(
+    name: str,
+    *,
+    enable_event_log: bool = False,
+    event_log_max_events: int = 1000,
+) -> IsonomeAgent:
     return IsonomeAgent(
         name=name,
         cognition=CognitionPillar(),
         praxis=PraxisPillar(),
         mneme=MnemePillar(),
+        enable_event_log=enable_event_log,
+        event_log_max_events=event_log_max_events,
     )
+
+
+class NudgePillar(BasePillar):
+    """Emits one feedback per axis on every tick, drained inside ``tick()``.
+
+    The hand-applied ``walk()`` pushes feedback into the engine *before* the
+    agent tick, so those events are attributed to the tick count at that
+    moment (0…9).  This pillar is the real path: the feedback is drained and
+    applied inside ``IsonomeAgent.tick()``, after ``tick_count`` has been
+    incremented, so the events of tick 10 carry ``agent_tick == 10``.
+    """
+
+    def __init__(self, axis_ids: tuple[str, ...]):
+        super().__init__(name="nudge")
+        self._axis_ids = axis_ids
+
+    @property
+    def pillar(self) -> Pillar:
+        return Pillar.COGNITION
+
+    def _on_initialize(self, state) -> None:
+        pass
+
+    def _on_signal(self, signal) -> None:
+        pass
+
+    def _on_shutdown(self) -> None:
+        pass
+
+    def drain_feedback(self) -> list[Feedback]:
+        return [
+            Feedback(
+                source=self.pillar,
+                tension_axis_id=axis_id,
+                signal=0.2 if i % 2 == 0 else -0.2,
+                confidence=0.6,
+                reason="tick-driven probe feedback",
+            )
+            for i, axis_id in enumerate(self._axis_ids)
+        ]
 
 
 def walk(agent: IsonomeAgent, ticks: int, seed: int = 0) -> None:
@@ -132,11 +185,29 @@ def _keys_with(obj: object, needle: str) -> list[str]:
 
 
 def cell_event_log(ticks: int = 10) -> dict:
-    agents = [make_agent(f"e{i}") for i in range(3)]
-    for agent in agents:
-        # IsonomeAgent never enables an event log; attach one read-only.
-        agent.engine._event_log = TensionEventLog(max_events=100_000)
-    default_log = make_agent("default").engine.event_log is None
+    """The event log's identity surface (DEP-025).
+
+    Two drivers, because they attribute differently:
+
+    * the hand-applied ``walk()`` (feedback to the engine, then ``tick()``) —
+      events land *before* the tick that counts them, so they carry the tick
+      count at that moment (0…9);
+    * a pillar drained *inside* ``tick()`` — the real path — where the events
+      of tick 10 carry ``agent_tick == 10`` while the engine's event ordinal
+      has reached 80.
+    """
+    # (1) a bare agent: no log by default, ordinal 0, and the ordinal only
+    #     moves while a log is attached.
+    plain = make_agent("plain")
+    default_log_off = plain.engine.event_log is None
+    plain_ordinal_before = plain.engine._tick
+    walk(plain, 2, seed=0)
+    plain_ordinal_after = plain.engine._tick
+
+    # (2) the agent can ask for a log: enable_event_log=True
+    agents = [make_agent(f"e{i}", enable_event_log=True, event_log_max_events=100_000)
+              for i in range(3)]
+    asked_agent_has_log = all(a.engine.event_log is not None for a in agents)
     for i, agent in enumerate(agents):
         walk(agent, ticks, seed=i)
 
@@ -152,8 +223,47 @@ def cell_event_log(ticks: int = 10) -> dict:
     per_agent_tick_multiplicity = {
         name: _max_multiplicity(evs) for name, evs in per_agent.items()
     }
+    first = per_agent["e0"]
+    ids = [e.event_id for e in first]
+    agent_ticks_seen = sorted({e.agent_tick for e in first})
 
-    # FIFO eviction: a bounded log keeps the newest and loses the rest.
+    # (3) the exit question: a pillar drained inside tick(), 10 ticks x 8 axes
+    axis_ids = tuple(sorted(agents[0].engine._axes.keys()))
+    driven = IsonomeAgent(
+        name="driven", cognition=NudgePillar(axis_ids), enable_event_log=True
+    )
+    for _ in range(ticks):
+        driven.tick()
+    driven_events = driven.engine.event_log.events()
+    driven_feedback = [e for e in driven_events if e.event_type.value == "feedback_applied"]
+    driven_ticks = sorted({e.agent_tick for e in driven_feedback})
+    driven_agent_tick_equals_ordinal = (
+        max(e.tick for e in driven_events) == driven.tick_count
+    )
+
+    # (4) merge two agents' logs: attribution survives, ordinals collide.
+    merged = TensionEventLog(max_events=100_000)
+    for events in (per_agent["e0"], per_agent["e1"]):
+        for e in events:
+            merged.record(
+                event_type=e.event_type,
+                axis_id=e.axis_id,
+                source_pillar=e.source_pillar,
+                position_before=e.position_before,
+                position_after=e.position_after,
+                delta=e.delta,
+                confidence=e.confidence,
+                tick=e.tick,
+                event_id=e.event_id,
+                agent_id=e.agent_id,
+                agent_tick=e.agent_tick,
+            )
+    merged_e0 = merged.query(agent_id=str(agents[0].identity.id))
+    merged_e1 = merged.query(agent_id=str(agents[1].identity.id))
+    merged_ordinals = {e.tick for e in merged.events()}
+
+    # (5) FIFO eviction: a bounded log keeps the newest and now says what it
+    #     dropped; ids are never reused.
     small = TensionEventLog(max_events=5)
     for i in range(8):
         small.record(
@@ -164,14 +274,17 @@ def cell_event_log(ticks: int = 10) -> dict:
             position_after=0.0,
             delta=0.0,
             confidence=1.0,
-            tick=i,
+            tick=i + 1,
         )
 
     return {
         "event_fields": fields,
         "has_event_id": any(f in fields for f in ("event_id", "id", "seq", "sequence")),
         "has_agent_id": "agent_id" in fields,
-        "agent_has_event_log_by_default": default_log,
+        "has_agent_tick": "agent_tick" in fields,
+        "agent_has_event_log_by_default": default_log_off,
+        "agent_enables_log_on_request": asked_agent_has_log,
+        "plain_ordinal_before_after_walk": [plain_ordinal_before, plain_ordinal_after],
         "events_per_agent": {k: len(v) for k, v in per_agent.items()},
         "agent_ticks": [a.tick_count for a in agents],
         "event_counter_ticks": [a.engine._tick for a in agents],
@@ -183,11 +296,45 @@ def cell_event_log(ticks: int = 10) -> dict:
         "tick_is_global": len(shared) == 0,
         "max_events_per_tick": max(per_agent_tick_multiplicity.values()),
         "log_max_events": 100_000,
+        "event_ids_monotone": ids == list(range(len(ids))),
+        "event_id_first_last": [ids[0], ids[-1]],
+        "agent_id_matches_recorder": all(
+            e.agent_id == str(agents[0].identity.id) for e in first
+        ),
+        "hand_applied_agent_ticks": agent_ticks_seen,
+        "hand_applied_agent_tick_max": max(agent_ticks_seen),
+        "tick_driven": {
+            "agent_ticks": driven.tick_count,
+            "events": len(driven_events),
+            "feedback_events": len(driven_feedback),
+            "ordinal": driven.engine.event_ordinal,
+            "agent_tick_values": driven_ticks,
+            "agent_tick_max": max(driven_ticks) if driven_ticks else None,
+            "agent_tick_equals_ordinal": driven_agent_tick_equals_ordinal,
+            "agent_id_ok": all(
+                e.agent_id == str(driven.identity.id) for e in driven_events
+            ),
+            "event_ids_monotone": [e.event_id for e in driven_events]
+            == list(range(len(driven_events))),
+        },
+        "merged": {
+            "events": len(merged.events()),
+            "by_agent": [len(merged_e0), len(merged_e1)],
+            "attribution_kept": (
+                len(merged_e0) == len(per_agent["e0"])
+                and len(merged_e1) == len(per_agent["e1"])
+            ),
+            "distinct_agent_ids": len({e.agent_id for e in merged.events()}),
+            "ordinals_collide": len(merged_ordinals) < len(merged.events()),
+            "ids_unique_per_agent": len({e.event_id for e in merged_e0}) == len(merged_e0),
+        },
         "bounded_log_keeps": len(small.events()),
         "bounded_log_total": small.total_events,
         "bounded_log_evicts_oldest": (
             len(small.events()) == 5 and small.total_events == 8
         ),
+        "bounded_log_dropped_before": small.dropped_before,
+        "bounded_log_first_event_id": small.events()[0].event_id,
     }
 
 
@@ -342,16 +489,26 @@ def main() -> None:
     print(f"  descriptor ticks           {c['descriptor_ticks']}")
     print("B event log")
     print(f"  fields                     {e['event_fields']}")
-    print(f"  has event id / agent id    {e['has_event_id']} / {e['has_agent_id']}")
-    print(f"  agent log on by default    {not e['agent_has_event_log_by_default']}")
+    print(f"  has event id / agent id    {e['has_event_id']} / {e['has_agent_id']} / agent_tick {e['has_agent_tick']}")
+    print(f"  agent log off by default   {e['agent_has_event_log_by_default']}  on request {e['agent_enables_log_on_request']}")
+    print(f"  plain ordinal no log       {e['plain_ordinal_before_after_walk']}")
     print(f"  events per agent           {e['events_per_agent']}")
     print(
         f"  agent ticks / event ticks  {e['agent_ticks']} / {e['event_counter_ticks']}"
     )
     print(f"  ticks shared across agents {e['ticks_present_in_every_agent']}")
     print(f"  max events per tick        {e['max_events_per_tick']}")
+    print(f"  event ids monotone         {e['event_ids_monotone']}  range {e['event_id_first_last']}")
+    print(f"  agent id matches recorder  {e['agent_id_matches_recorder']}")
+    print(f"  hand-applied agent_tick    {e['hand_applied_agent_ticks'][0]}..{e['hand_applied_agent_tick_max']}  (events land before the tick)")
+    td = e["tick_driven"]
+    print(f"  tick-driven 10x8           agent ticks {td['agent_ticks']}  events {td['events']}  ordinal {td['ordinal']}")
+    print(f"  tick-driven agent_tick     {td['agent_tick_values']}  equals ordinal: {td['agent_tick_equals_ordinal']}")
+    mg = e["merged"]
+    print(f"  merged log                 events {mg['events']}  by agent {mg['by_agent']}  attribution kept {mg['attribution_kept']}")
+    print(f"  merged ordinals collide    {mg['ordinals_collide']}  agent ids {mg['distinct_agent_ids']}")
     print(
-        f"  bounded log keeps/total    {e['bounded_log_keeps']}/{e['bounded_log_total']}"
+        f"  bounded log keeps/total    {e['bounded_log_keeps']}/{e['bounded_log_total']}  dropped_before {e['bounded_log_dropped_before']}  first id {e['bounded_log_first_event_id']}"
     )
     print("C bus")
     print(
