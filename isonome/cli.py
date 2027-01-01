@@ -4,20 +4,53 @@ import json
 import shutil
 import tempfile
 import zipfile
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 
 import typer
 
 from isonome import __version__
 
+#: Exit-code table (DEP-054).  Click owns the usage error (2); a command
+#: body chooses one of the codes below so a caller can branch on status
+#: alone instead of regexing stderr.
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_MISSING_INPUT = 3
+EXIT_NOT_FOUND = 4
+EXIT_ALREADY_EXISTS = 5
+
 #: Root help footer.  The exit-code table is the contract the rest of the
-#: commands obey (0 success, 1 command failed, 2 usage error); it is stated
-#: here because ``--help`` is the only reference document the CLI ships.
+#: commands obey; it is stated here because ``--help`` is the only reference
+#: document the CLI ships.
 _EPILOG = (
-    "Exit codes: 0 success, 1 command failed, 2 usage error.\n"
+    "Exit codes: 0 success, 1 command failed, "
+    "2 usage error, 3 input missing, "
+    "4 not found (a lookup matched nothing), 5 already exists.\n"
+    "Command errors are one line on stderr: 'error: <message>'.\n"
     "Docs: https://github.com/IsonomeLabs/core#cli"
 )
+
+
+class Protocol(str, Enum):
+    """Deployment transports accepted by ``deploy --protocol``."""
+
+    ros2 = "ros2"
+    mqtt = "mqtt"
+    serial = "serial"
+    http = "http"
+
+
+def _fail(message: str, code: int) -> NoReturn:
+    """Print ``error: <message>`` to stderr and exit with ``code``.
+
+    One shape for every failure a command body reports (DEP-054): a single
+    lowercase-prefixed line on stderr.  Usage errors stay Click's (rc 2, its
+    own panel) because the parser, not the command, detects them.
+    """
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code)
 
 app = typer.Typer(
     name="isonome",
@@ -213,8 +246,7 @@ def init(name: str) -> None:
     """Scaffold a new robot project."""
     base = Path(name)
     if base.exists():
-        typer.echo(f"Error: {name}/ already exists", err=True)
-        raise typer.Exit(1)
+        _fail(f"{name}/ already exists", EXIT_ALREADY_EXISTS)
 
     base.mkdir(parents=True)
 
@@ -242,8 +274,7 @@ def sim(
     from isonome.core.config import AppConfig, BridgeConfig
 
     if not config.exists():
-        typer.echo(f"Config not found: {config}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Config not found: {config}", EXIT_MISSING_INPUT)
 
     app_cfg = AppConfig.from_yaml(config)
     app_cfg.bridge = BridgeConfig(engine=bridge)
@@ -285,28 +316,24 @@ def run(
     from isonome.core.config import AppConfig, BridgeConfig
 
     if not config.exists():
-        typer.echo(f"Config not found: {config}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Config not found: {config}", EXIT_MISSING_INPUT)
 
     app_cfg = AppConfig.from_yaml(config)
 
     if package is not None:
         if not package.exists():
-            typer.echo(f"Policy package not found: {package}", err=True)
-            raise typer.Exit(1)
+            _fail(f"Policy package not found: {package}", EXIT_MISSING_INPUT)
         app_cfg = _load_package_into_config(app_cfg, package)
 
     if not app_cfg.soma.urdf_path:
-        typer.echo(
-            "Hardware mode requires ``soma.urdf_path`` to be set in config.",
-            err=True,
+        _fail(
+            "Hardware mode requires soma.urdf_path to be set in config.",
+            EXIT_MISSING_INPUT,
         )
-        raise typer.Exit(1)
 
     urdf_path = Path(app_cfg.soma.urdf_path)
     if not urdf_path.exists():
-        typer.echo(f"URDF not found: {urdf_path}", err=True)
-        raise typer.Exit(1)
+        _fail(f"URDF not found: {urdf_path}", EXIT_MISSING_INPUT)
 
     app_cfg.bridge = BridgeConfig(engine="hardware", engine_options=app_cfg.bridge.engine_options)
 
@@ -337,10 +364,10 @@ def deploy(
     robot_ip: Optional[str] = typer.Option(
         None, "--robot-ip", help="Target robot IP / hostname (recorded in manifest)"
     ),
-    protocol: str = typer.Option(
-        "ros2",
+    protocol: Protocol = typer.Option(
+        Protocol.ros2,
         "--protocol",
-        help="Deployment protocol: ros2 | mqtt | serial | http",
+        help="Deployment protocol.",
     ),
     config: Optional[Path] = typer.Option(
         None,
@@ -358,23 +385,19 @@ def deploy(
     enterprise step.
     """
     if not package.exists():
-        typer.echo(f"Policy package not found: {package}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Policy package not found: {package}", EXIT_MISSING_INPUT)
 
     if package.suffix != ".zip":
-        typer.echo(f"Package must be a .zip file: {package}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Package must be a .zip file: {package}", EXIT_FAILED)
 
     manifest = _read_package_manifest(package)
     if manifest is None:
-        typer.echo("Invalid package: manifest.json is missing.", err=True)
-        raise typer.Exit(1)
+        _fail("Invalid package: manifest.json is missing.", EXIT_FAILED)
 
     target = target.expanduser()
     deploy_dir = target / package.stem
     if deploy_dir.exists():
-        typer.echo(f"Deployment directory already exists: {deploy_dir}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Deployment directory already exists: {deploy_dir}", EXIT_ALREADY_EXISTS)
 
     deploy_dir.mkdir(parents=True)
 
@@ -386,8 +409,7 @@ def deploy(
     copied_config: Optional[Path] = None
     if config is not None:
         if not config.exists():
-            typer.echo(f"Config file not found: {config}", err=True)
-            raise typer.Exit(1)
+            _fail(f"Config file not found: {config}", EXIT_MISSING_INPUT)
         copied_config = deploy_dir / "config.yaml"
         shutil.copy2(config, copied_config)
 
@@ -396,7 +418,7 @@ def deploy(
         "source_package": str(package.resolve()),
         "package_manifest": manifest,
         "robot_ip": robot_ip,
-        "protocol": protocol,
+        "protocol": protocol.value,
         "copied_config": str(copied_config) if copied_config else None,
         "deployed_at": _utc_now_iso(),
     }
@@ -445,11 +467,7 @@ def _load_package_into_config(app_cfg: "AppConfig", package: Path) -> "AppConfig
         try:
             torch.load(policy_pt, map_location="cpu", weights_only=True)
         except Exception as exc:
-            typer.echo(
-                f"Policy checkpoint appears corrupt: {exc}",
-                err=True,
-            )
-            raise typer.Exit(1)
+            _fail(f"Policy checkpoint appears corrupt: {exc}", EXIT_FAILED)
         app_cfg.soma.kernel_path = str(policy_pt)
 
     return app_cfg
@@ -481,11 +499,9 @@ def calibrate(
     from isonome.praxis.calibration import CalibrationConfig, CalibrationPipeline
 
     if not config.exists():
-        typer.echo(f"Config not found: {config}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Config not found: {config}", EXIT_MISSING_INPUT)
     if not urdf.exists():
-        typer.echo(f"URDF not found: {urdf}", err=True)
-        raise typer.Exit(1)
+        _fail(f"URDF not found: {urdf}", EXIT_MISSING_INPUT)
 
     app_cfg = AppConfig.from_yaml(config)
     cal_cfg = CalibrationConfig(
@@ -527,7 +543,9 @@ def cache_lookup(
     task_type: str,
     vla_version: str,
     namespace: str = typer.Option("public", "--namespace", "-n", help="Cache namespace"),
-    near_match: bool = typer.Option(False, "--near-match", help="Include topology-near matches"),
+    near_match: bool = typer.Option(
+        False, "--near-match/--no-near-match", help="Include topology-near matches"
+    ),
     epsilon: float = typer.Option(0.1, "--epsilon", "-e", help="Near-match distance threshold"),
     cache_root: Path = typer.Option(Path("~/.isonome/cache"), "--cache-root"),
 ) -> None:
@@ -553,8 +571,7 @@ def cache_lookup(
         ]
 
     if result["exact_match"] is None and not result["near_matches"]:
-        typer.echo("No matching cache entry found.", err=True)
-        raise typer.Exit(1)
+        _fail("No matching cache entry found.", EXIT_NOT_FOUND)
 
     typer.echo(json.dumps(result, indent=2))
 
@@ -576,8 +593,7 @@ def cache_put(
     from isonome.praxis.calibration_cache import CacheKey, CertifiedPolicyPackage
 
     if not package.exists():
-        typer.echo(f"Package file not found: {package}", err=True)
-        raise typer.Exit(1)
+        _fail(f"Package file not found: {package}", EXIT_MISSING_INPUT)
 
     cache = _load_cache(cache_root)
     key = CacheKey(topology_hash=topology_hash, task_type=task_type, vla_version=vla_version)
@@ -587,13 +603,14 @@ def cache_put(
     vec: torch.Tensor | None = None
     if topology_vector is not None:
         if not topology_vector.exists():
-            typer.echo(f"Topology vector file not found: {topology_vector}", err=True)
-            raise typer.Exit(1)
+            _fail(f"Topology vector file not found: {topology_vector}", EXIT_MISSING_INPUT)
         vec_list = json.loads(topology_vector.read_text(encoding="utf-8"))
         vec = torch.tensor(vec_list, dtype=torch.float32)
         if vec.shape != (32,):
-            typer.echo(f"Topology vector must have shape (32,), got {tuple(vec.shape)}", err=True)
-            raise typer.Exit(1)
+            _fail(
+                f"Topology vector must have shape (32,), got {tuple(vec.shape)}",
+                EXIT_FAILED,
+            )
 
     entry_dir = cache.put(key, pkg, namespace=namespace, topology_vector=vec)
     typer.echo(f"Cached at {entry_dir}")

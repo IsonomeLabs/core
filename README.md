@@ -78,7 +78,7 @@ describes one command.
 | `isonome run [options]` | Run robot on hardware. |
 | `isonome sim [options]` | Run robot in simulation mode. |
 
-Exit codes: `0` success, `1` command failed, `2` usage error.
+Exit codes: `0` success, `1` command failed, `2` usage error, `3` input missing, `4` not found, `5` already exists.  Command errors are one line on stderr: `error: <message>`.
 
 Reference: <https://github.com/IsonomeLabs/core#cli>
 <!-- cli-section:end -->

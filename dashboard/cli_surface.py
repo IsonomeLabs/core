@@ -263,24 +263,117 @@ def _command_io(tree: ast.Module) -> dict[str, dict[str, int]]:
     return out
 
 
-def _exit_codes(fn: ast.FunctionDef) -> list[int]:
-    """Literal ``raise typer.Exit(N)`` codes in a command body."""
+def _enum_members(src: str, annotation: str, enum_classes: set[str]) -> list[str]:
+    """Member values of an Enum class declared in cli.py, or Literal args."""
+    if annotation.startswith("Literal["):
+        return [a.strip().strip('\'"') for a in annotation[8:-1].split(",")]
+    if annotation in enum_classes:
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            return []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == annotation:
+                return [
+                    stmt.value.value
+                    for stmt in node.body
+                    if isinstance(stmt, ast.Assign)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ]
+    return []
+
+
+def _int_constants(tree: ast.Module) -> dict[str, int]:
+    """Module-level ``NAME = <int>`` constants (the EXIT_* table)."""
+    out: dict[str, int] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, int)
+        ):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    out[t.id] = node.value.value
+    return out
+
+
+def _resolve_int(node: ast.AST | None, consts: dict[str, int]) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return node.value
+    if isinstance(node, ast.Name):
+        return consts.get(node.id)
+    return None
+
+
+def _exit_codes(fn: ast.FunctionDef, consts: dict[str, int] | None = None) -> list[int]:
+    """Every exit code a command body can return.
+
+    Two shapes, both resolved through the module's EXIT_* table since
+    iteration-062: ``raise typer.Exit(N)`` (literal or constant) and the
+    uniform ``_fail(message, CODE)`` helper that prints ``error: …``.
+    """
+    consts = consts or {}
     codes: set[int] = set()
     for node in ast.walk(fn):
-        if not isinstance(node, ast.Raise) or node.exc is None:
-            continue
-        exc = node.exc
-        if isinstance(exc, ast.Call):
-            if not (isinstance(exc.func, ast.Attribute) and exc.func.attr == "Exit"):
-                continue
-            arg = exc.args[0] if exc.args else None
-            if arg is None:
-                for kw in exc.keywords:
-                    if kw.arg in ("code", "exit_code"):
-                        arg = kw.value
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, int):
-                codes.add(arg.value)
+        if isinstance(node, ast.Raise) and node.exc is not None:
+            exc = node.exc
+            if (
+                isinstance(exc, ast.Call)
+                and isinstance(exc.func, ast.Attribute)
+                and exc.func.attr == "Exit"
+            ):
+                arg = exc.args[0] if exc.args else None
+                if arg is None:
+                    for kw in exc.keywords:
+                        if kw.arg in ("code", "exit_code"):
+                            arg = kw.value
+                code = _resolve_int(arg, consts)
+                if code is not None:
+                    codes.add(code)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_fail"
+        ):
+            arg = node.args[1] if len(node.args) > 1 else None
+            code = _resolve_int(arg, consts)
+            if code is not None:
+                codes.add(code)
     return sorted(codes)
+
+
+def _stderr_echo_sites(tree: ast.Module) -> dict[str, int]:
+    """How many command-body failures bypass ``_fail``.
+
+    ``_fail`` itself echoes ``error: <message>`` to stderr; every other
+    ``typer.echo(..., err=True)`` is a second error shape, so the count is the
+    defect measure for DEP-054's "one error format" rule.
+    """
+
+    def is_stderr_echo(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "echo"
+            and any(
+                kw.arg == "err" and isinstance(kw.value, ast.Constant) and kw.value.value
+                for kw in node.keywords
+            )
+        )
+
+    total = sum(1 for n in ast.walk(tree) if is_stderr_echo(n))
+    helper = next(
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_fail"
+        ),
+        None,
+    )
+    in_helper = sum(1 for n in ast.walk(helper) if is_stderr_echo(n)) if helper else 0
+    return {"stderr_echoes_total": total, "fail_helper_echoes": in_helper, "raw_stderr_echoes": total - in_helper}
 
 
 def _module_constants(tree: ast.Module) -> list[str]:
@@ -361,6 +454,8 @@ def analyze(root: Path | str) -> dict[str, Any]:
         return {"available": False, "root": str(root), "error": "cli.py syntax error"}
 
     group_vars = _groups(tree, src)
+    consts = _int_constants(tree)
+    stderr_sites = _stderr_echo_sites(tree)
     root_var = "app"
     commands: list[dict[str, Any]] = []
     root_params: list[dict[str, Any]] = []
@@ -393,7 +488,7 @@ def analyze(root: Path | str) -> dict[str, Any]:
                 "help": _docstring(fn),
                 "help_chars": len(_docstring(fn)),
                 "params": params,
-                "exit_codes": _exit_codes(fn),
+                "exit_codes": _exit_codes(fn, consts),
             })
             decorated = True
             break
@@ -521,6 +616,28 @@ def analyze(root: Path | str) -> dict[str, Any]:
         if p["kind"] == "option" and p["help"] and "|" in p["help"]
     ]
 
+    # options whose type is a closed set the parser enforces (DEP-054): an
+    # Enum class declared in cli.py, a Literal[...] annotation or a Choice
+    enum_classes = set(re.findall(r"\bclass (\w+)\([^)]*Enum\)", src))
+    enforced_choice_opts = [
+        {
+            "command": c["path"],
+            "option": p["name"],
+            "tokens": p["opts"],
+            "annotation": p["annotation"],
+            "choices": _enum_members(src, p["annotation"], enum_classes),
+        }
+        for c in commands
+        for p in c["params"]
+        if p["kind"] == "option"
+        and p["annotation"]
+        and (
+            p["annotation"] in enum_classes
+            or p["annotation"].startswith("Literal[")
+            or "Choice" in p["annotation"]
+        )
+    ]
+
     flags = {
         # DEP-052 resolved in iteration-060; fires on regression
         "dep052": bool("--version" not in root_tokens or versions["version_skew"]),
@@ -530,12 +647,15 @@ def analyze(root: Path | str) -> dict[str, Any]:
             or mixed_fns
             or not json_fns
         ),
-        # DEP-054: help is not a contract
+        # DEP-054: help is not a contract.  Resolved in iteration-062 for its
+        # four scope items (protocol choice set, split exit codes, one error
+        # shape, negated boolean flag); fires on regression of any of them.
+        # The still-open "7 of 9 args undocumented / 0 examples" is DEP-056.
         "dep054": bool(
-            arg_missing
-            or opt_missing
-            or not any("example" in c["help"].lower() for c in commands)
-            or any(not c["enforced"] for c in choice_opts)
+            any(not c["enforced"] for c in choice_opts)
+            or not enforced_choice_opts
+            or stderr_sites["raw_stderr_echoes"] > 0
+            or len({code for c in commands for code in c["exit_codes"]}) < 3
         ),
         # DEP-055: no extension surface, stale checkout metadata shadows the dist
         "dep055": bool(
@@ -627,12 +747,13 @@ def analyze(root: Path | str) -> dict[str, Any]:
             "static_command_decorators": src.count("@app.command(")
             + src.count("@cache_app.command("),
             "choice_valued_options": choice_opts,
+            "enforced_choice_options": enforced_choice_opts,
+            "enforced_choice_option_count": len(enforced_choice_opts),
             "enum_literal_or_choice_types_in_cli": len(
                 re.findall(r"\bEnum\b|\bLiteral\[|typer\.Choice", src)
             ),
-            "choices_enforced": bool(
-                re.search(r"\bEnum\b|\bLiteral\[|typer\.Choice", src)
-            ),
+            "choices_enforced": bool(enforced_choice_opts),
+            "error_sites": stderr_sites,
             "checkout_shadow_egg_info_present": egg_info.is_dir(),
             "checkout_shadow_egg_info_version": egg_version,
         },

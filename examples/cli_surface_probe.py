@@ -205,6 +205,59 @@ def _help_flag_present(cmd: Any) -> bool:
     return "--help" in names
 
 
+def _param_choices(p: Any) -> list[str]:
+    """The values a parameter will actually accept, or [] if it takes any string.
+
+    Typer 0.35 vendors click and keeps the Enum in
+    ``p.type_descriptor.annotation`` rather than in a ``click.Choice``; a real
+    ``click.Choice`` (``p.choices`` / ``p.type.choices``) counts too.
+    """
+    from enum import Enum
+
+    td = getattr(p, "type_descriptor", None)
+    ann = getattr(td, "annotation", None)
+    if isinstance(ann, type) and issubclass(ann, Enum):
+        return [str(m.value) for m in ann]
+    span = getattr(ann, "__args__", None)  # typing.Literal["a", "b"]
+    if type(ann).__name__ == "_LiteralGenericAlias" and span:
+        return [str(a) for a in span]
+    choices = getattr(p, "choices", None) or getattr(
+        getattr(p, "type", None), "choices", None
+    )
+    return [str(c) for c in choices] if choices else []
+
+
+def _enforced_choice_options() -> list[dict[str, Any]]:
+    """Every option whose declared `choices` the parser enforces (built tree)."""
+    from typer.main import get_command
+
+    from isonome.cli import app
+
+    root = get_command(app)
+    out: list[dict[str, Any]] = []
+
+    def walk(group: Any, prefix: list[str]) -> None:
+        for name in sorted(group.commands or {}):
+            cmd = group.commands[name]
+            path = prefix + [name]
+            if getattr(cmd, "commands", None):
+                walk(cmd, path)
+                continue
+            for p in cmd.params:
+                choices = _param_choices(p)
+                if choices:
+                    out.append(
+                        {
+                            "command": " ".join(path),
+                            "option": p.opts[0] if p.opts else p.name,
+                            "choices": choices,
+                        }
+                    )
+
+    walk(root, [])
+    return out
+
+
 def _nodes() -> list[dict[str, Any]]:
     """Walk the Typer command tree into plain dicts (in-process, no subprocess)."""
     from typer.main import get_command
@@ -452,16 +505,33 @@ def exit_cell() -> dict[str, Any]:
     codes = sorted({v["rc"] for v in results.values()})
     error_codes = sorted({v["rc"] for v in results.values() if v["rc"] != 0})
     unknown_cmd_text = results["unknown_command"]["message"]
+    # An "app error" is one a command body reports: not success (0) and not
+    # the parser's usage error (2).  Before DEP-054 every app error was rc 1;
+    # the probe counts the class, not the code, so the cell keeps measuring
+    # the same thing after the split.
+    app_errors = {k: v for k, v in results.items() if v["rc"] not in (0, 2)}
+    by_kind: dict[str, list[int]] = {}
+    for rec in results.values():
+        if rec["kind"] == "success":
+            continue
+        by_kind.setdefault(rec["kind"], [])
+        if rec["rc"] not in by_kind[rec["kind"]]:
+            by_kind[rec["kind"]].append(rec["rc"])
+    by_kind = {k: sorted(v) for k, v in by_kind.items()}
+    code_kinds: dict[int, list[str]] = {}
+    for kind, kind_codes in by_kind.items():
+        for code in kind_codes:
+            code_kinds.setdefault(code, []).append(kind)
     return {
         "cases": results,
         "exit_codes_used": codes,
         "error_codes_used": error_codes,
         "distinct_error_codes": len(error_codes),
-        "error_kinds_collapsed_to_one_code": [
-            v["kind"]
-            for v in results.values()
-            if v["rc"] == 1 and v["kind"] != "success"
-        ],
+        "error_codes_by_kind": by_kind,
+        "codes_claimed_by_multiple_kinds": {
+            c: ks for c, ks in code_kinds.items() if len(ks) > 1
+        },
+        "error_kinds_collapsed_to_one_code": [] if code_kinds.get(1) is None else code_kinds[1],
         "all_errors_on_stderr": all(
             v["error_on_stderr"] for v in results.values() if v["rc"] != 0
         ),
@@ -475,24 +545,19 @@ def exit_cell() -> dict[str, Any]:
         "near_miss_message": results["near_miss_command"]["message"],
         "near_miss_suggests_deploy": "deploy"
         in results["near_miss_command"]["message"].lower(),
+        "app_error_cases": sorted(app_errors),
         "app_errors_with_error_prefix": sum(
-            1
-            for v in results.values()
-            if v["rc"] == 1 and v["message"].startswith("Error")
+            1 for v in app_errors.values() if v["message"].startswith("error: ")
         ),
-        "app_errors_total": sum(1 for v in results.values() if v["rc"] == 1),
+        "app_errors_total": len(app_errors),
+        "app_errors_all_prefixed": bool(app_errors)
+        and all(v["message"].startswith("error: ") for v in app_errors.values()),
         "type_error_message": results["unknown_option_type"]["message"],
         "usage_errors_panel_formatted": sum(
             1 for v in results.values() if v["panel_formatted"]
         ),
         "app_errors_panel_formatted": sum(
-            1 for v in results.values() if v["rc"] == 1 and v["panel_formatted"]
-        ),
-        "app_error_prefixed": results["target_exists"]["message"].startswith("Error: "),
-        "two_error_formats": bool(
-            sum(1 for v in results.values() if v["panel_formatted"])
-            and results["target_exists"]["message"].startswith("Error: ")
-            and not results["target_exists"]["panel_formatted"]
+            1 for v in app_errors.values() if v["panel_formatted"]
         ),
     }
 
@@ -782,6 +847,8 @@ def plugins_cell() -> dict[str, Any]:
     protocol_decl = (
         re.search(r"protocol:\s*str\s*=\s*typer\.Option\(\s*\"ros2\"", src) is not None
     )
+    enforced = _enforced_choice_options()
+    deploy_help = _run(["deploy", "--help"])["stdout"]
     return {
         "entry_point_groups": groups,
         "entry_point_group_count": len(groups),
@@ -805,15 +872,25 @@ def plugins_cell() -> dict[str, Any]:
         "plugin_hooks_in_cli": src.count("plugin") + src.count("hook"),
         "framework_layer_registry_types": 0,
         "choice_valued_options": choice_opts,
+        # the promise as a user sees it: the rendered help shows the value set
+        "protocol_choices_rendered_in_help": "<ros2|mqtt|serial|http>" in deploy_help,
         "protocol_help_lists_four_values": bool(
             re.search(r"ros2 \| mqtt \| serial \| http", src)
         ),
         "protocol_declared_as_plain_str": protocol_decl,
+        "enum_class_declarations_in_cli": len(
+            re.findall(r"\bclass \w+\([^)]*Enum\)", src)
+        ),
+        "literal_or_choice_annotations_in_cli": len(re.findall(r"\bLiteral\[", src))
+        + len(re.findall(r"typer\.Choice", src)),
+        # The real measure of R0: a param whose `choices` set the parser will
+        # enforce, taken from the built Click tree — not a regex on the source.
+        "enforced_choice_options": enforced,
+        "enforced_choice_option_count": len(enforced),
+        "choices_enforced": bool(enforced),
         "enum_literal_or_choice_types_in_cli": len(
             re.findall(r"\bEnum\b|\bLiteral\[|typer\.Choice", src)
         ),
-        "choices_enforced": len(re.findall(r"\bEnum\b|\bLiteral\[|typer\.Choice", src))
-        > 0,
     }
 
 

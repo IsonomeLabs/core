@@ -20,7 +20,7 @@ scaffold writes, what can be extended, and how stable the version is.
 
 The static numbers are pinned against the subprocess probe
 (``examples/sdk_surface_probe.py``): the same 13 modules, the same namespace
-counts (107 files, 234 classes, 28 functions, 0.8702 docstring coverage).
+counts (107 files, 235 classes, 28 functions, 0.8707 docstring coverage).
 """
 
 from __future__ import annotations
@@ -221,9 +221,9 @@ class TestOtherSurfaces:
     def test_namespace_counts_match_the_probe(self, sdk):
         ns = sdk["namespace"]
         assert ns["python_files"] == 107
-        assert ns["public_classes"] == 234
+        assert ns["public_classes"] == 235
         assert ns["public_functions"] == 28
-        assert ns["docstring_coverage"] == pytest.approx(0.8702, abs=1e-4)
+        assert ns["docstring_coverage"] == pytest.approx(0.8707, abs=1e-4)
         assert ns["top_level_exports"] == ["SERIALIZATION_SCHEMA_VERSION"]
         assert ns["top_level_has_all"] is False
 
@@ -396,7 +396,7 @@ class TestRender:
     def test_namespace_row(self, live_payload):
         out = _render(live_payload)
         assert out["files"] == "107"
-        assert out["classes"] == "234"
+        assert out["classes"] == "235"
         assert out["funcs"] == "28"
         assert out["doc"] == "87%"
         assert out["exports"] == "SERIALIZATION_SCHEMA_VERSION"

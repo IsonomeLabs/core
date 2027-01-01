@@ -75,14 +75,14 @@ def _make_package(
 
 def test_run_missing_config(cli_runner: CliRunner) -> None:
     result = cli_runner.invoke(app, ["run", "--config", "missing.yaml"])
-    assert result.exit_code == 1
+    assert result.exit_code == 3
     assert "Config not found" in result.output
 
 
 def test_run_missing_urdf(cli_runner: CliRunner, tmp_path: Path) -> None:
     config = _make_config(tmp_path, tmp_path / "missing.urdf")
     result = cli_runner.invoke(app, ["run", "--config", str(config)])
-    assert result.exit_code == 1
+    assert result.exit_code == 3
     assert "URDF not found" in result.output
 
 
@@ -153,7 +153,7 @@ def test_deploy_missing_package(cli_runner: CliRunner, tmp_path: Path) -> None:
             str(tmp_path / "deployments"),
         ],
     )
-    assert result.exit_code == 1
+    assert result.exit_code == 3
     assert "Policy package not found" in result.output
 
 
@@ -249,7 +249,7 @@ def test_deploy_target_already_exists(cli_runner: CliRunner, tmp_path: Path) -> 
         app,
         ["deploy", str(pkg), "--target", str(target)],
     )
-    assert result.exit_code == 1
+    assert result.exit_code == 5
     assert "Deployment directory already exists" in result.output
 
 
@@ -290,7 +290,13 @@ def test_version_is_a_root_option_not_a_subcommand(cli_runner: CliRunner) -> Non
 def test_root_help_states_exit_codes_docs_url_and_version(cli_runner: CliRunner) -> None:
     result = cli_runner.invoke(app, ["--help"])
     assert result.exit_code == 0, result.output
-    assert "Exit codes: 0 success, 1 command failed, 2 usage error." in result.output
+    # the epilog is wrapped to the terminal width; compare on collapsed space
+    flat = " ".join(result.output.split())
+    assert (
+        "Exit codes: 0 success, 1 command failed, 2 usage error, 3 input missing, "
+        "4 not found (a lookup matched nothing), 5 already exists." in flat
+    )
+    assert "Command errors are one line on stderr: 'error: <message>'." in flat
     assert "https://github.com/IsonomeLabs/core#cli" in result.output
     assert "--version" in result.output
 
@@ -312,3 +318,97 @@ def test_help_subcommand_is_not_offered(cli_runner: CliRunner) -> None:
     result = cli_runner.invoke(app, ["help"])
     assert result.exit_code == 2
     assert "No such command 'help'." in result.output
+
+# ---------------------------------------------------------------------------
+# DEP-054: the help string is the contract — choices enforced, exit codes split
+# ---------------------------------------------------------------------------
+
+
+def test_deploy_protocol_is_a_closed_choice_set(cli_runner: CliRunner) -> None:
+    """`--protocol` documents four values; a fifth is a usage error, not a manifest."""
+    import tempfile
+    import zipfile
+
+    from isonome.cli import Protocol
+
+    assert [p.value for p in Protocol] == ["ros2", "mqtt", "serial", "http"]
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = Path(tmp) / "pkg.zip"
+        with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps({"task": "reach"}))
+        result = cli_runner.invoke(
+            app,
+            ["deploy", str(pkg), "--protocol", "bogus", "--target", str(Path(tmp) / "d")],
+        )
+        assert result.exit_code == 2, result.output
+        assert "bogus" in result.output
+        assert not (Path(tmp) / "d" / "pkg").exists()
+
+
+def test_deploy_protocol_help_lists_the_choices(cli_runner: CliRunner) -> None:
+    result = cli_runner.invoke(app, ["deploy", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "ros2|mqtt|serial|http" in result.output.replace(" ", "")
+
+
+def test_deploy_accepts_every_documented_protocol(
+    cli_runner: CliRunner, tmp_path: Path
+) -> None:
+    for protocol in ("ros2", "mqtt", "serial", "http"):
+        pkg = _make_package(tmp_path, manifest={"task": "reach"})
+        target = tmp_path / f"target-{protocol}"
+        result = cli_runner.invoke(
+            app, ["deploy", str(pkg), "--protocol", protocol, "--target", str(target)]
+        )
+        assert result.exit_code == 0, result.output
+        manifest = json.loads(
+            (target / pkg.stem / "deployment_manifest.json").read_text()
+        )
+        assert manifest["protocol"] == protocol
+
+
+def test_near_match_has_a_negated_form(cli_runner: CliRunner, tmp_path: Path) -> None:
+    """A boolean flag with only a positive form cannot be turned off explicitly."""
+    cache_root = tmp_path / "cache"
+    result = cli_runner.invoke(
+        app,
+        ["cache", "lookup", "h", "t", "v", "--no-near-match", "--cache-root", str(cache_root)],
+    )
+    assert result.exit_code == 4, result.output
+    assert "No matching cache entry found." in result.output
+    assert "--no-near-match" in cli_runner.invoke(
+        app, ["cache", "lookup", "--help"]
+    ).output
+
+
+def test_cache_miss_is_its_own_exit_code(cli_runner: CliRunner, tmp_path: Path) -> None:
+    result = cli_runner.invoke(
+        app, ["cache", "lookup", "h", "t", "v", "--cache-root", str(tmp_path / "c")]
+    )
+    assert result.exit_code == 4
+
+
+def test_command_failures_use_one_error_shape(cli_runner: CliRunner, tmp_path: Path) -> None:
+    """Every command-body failure is one `error: ` line; no rich panel, no stdout."""
+    cases = [
+        (["run", "--config", str(tmp_path / "nope.yaml")], 3),
+        (["sim", "--config", str(tmp_path / "nope.yaml")], 3),
+        (["cache", "lookup", "h", "t", "v", "--cache-root", str(tmp_path / "c")], 4),
+    ]
+    for argv, code in cases:
+        result = cli_runner.invoke(app, argv)
+        assert result.exit_code == code, (argv, result.output)
+        first = result.output.strip().splitlines()[0]
+        assert first.startswith("error: "), (argv, first)
+        assert "╭" not in result.output
+        assert result.stdout == ""
+
+
+def test_init_on_existing_dir_is_already_exists(
+    cli_runner: CliRunner, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert cli_runner.invoke(app, ["init", "demo"]).exit_code == 0
+    again = cli_runner.invoke(app, ["init", "demo"])
+    assert again.exit_code == 5
+    assert again.output.strip() == "error: demo/ already exists"

@@ -608,18 +608,24 @@ exit streams, live cache runs, completion protocol, startup latency).
   the counting (the probe and this panel's tests both mention `--help`).
 - **Extension row**: `ENTRY-POINT GROUPS` 0 besides `console_scripts`,
   `DYNAMIC DISCOVERY` 0, `ADD_TYPER` 1, `DECORATORS` 8, `CHOICE OPTIONS`
-  `1 (0 enforced)` — `deploy --protocol` documents `ros2 | mqtt | serial | http`
-  on a plain `str`, `EGG-INFO` `0.1.0` (a stale checkout `isonome.egg-info`
-  shadows the installed dist on repo-first `sys.path`), `COMPLETION SHELL ARG`
-  NO (Typer's implicit `--show-completion` sniffs the parent process).
+  `1 enforced` — `deploy --protocol` is a `Protocol(str, Enum)`
+  (`ros2 | mqtt | serial | http`) the parser enforces (iteration-062), `EGG-INFO`
+  `0.1.0` (a stale checkout `isonome.egg-info` shadows the installed dist on
+  repo-first `sys.path`), `COMPLETION SHELL ARG` NO (Typer's implicit
+  `--show-completion` sniffs the parent process).
 - **Flags**: `DEP-052` is CLEAR since iteration-060 (eager root `--version`
   callback, exit-code epilog + docs URL, README CLI section rendered from the
   live tree; the flag fires again on a missing flag or a version skew).
-  `DEP-053` no declared machine channel (no `--json` / `--format` / `--output`),
-  `DEP-054` help is not the contract (15 of 36 parameters undocumented, 0
-  examples, one unenforced choice set), `DEP-055` no entry-point group and a
-  stale egg-info. Badge: `8 CMDS · 15 UNDOC` (red) or `8 CMDS · DOCUMENTED`;
-  `NO DATA` / `NO SOURCE TREE` when the block or `isonome/cli.py` is absent.
+  `DEP-054` is CLEAR since iteration-062: `--protocol` is an enforced choice
+  set, the exit table is 0–5 with one code per failure kind (`exit codes
+  [1, 3, 4, 5]` declared in command bodies), every command-body error goes
+  through `_fail` (`stderr_echoes_total` 1, `raw_stderr_echoes` 0). The flag
+  still fires on an unenforced choice option, more than one stderr echo shape,
+  or a help string that does not state the exit codes. `DEP-053` no declared
+  machine channel (no `--json` / `--format` / `--output`), `DEP-055` no
+  entry-point group and a stale egg-info. Badge: `8 CMDS · 15 UNDOC` (red) or
+  `8 CMDS · DOCUMENTED`; `NO DATA` / `NO SOURCE TREE` when the block or
+  `isonome/cli.py` is absent.
 - **Table**: one row per leaf command — help chars, documented/total args,
   documented/total options, stdout channel (`JSON` / `PROSE` / `FILE JSON` /
   `MIXED`), literal exit codes, whether the help contains an example.

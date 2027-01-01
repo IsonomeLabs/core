@@ -195,13 +195,20 @@ class TestTreeMatchesProbe:
         assert root["no_args_is_help"] is False
         assert root["completion_shell_argument"] is False
         assert root["show_completion_implicit"] is True
-        # only literal raise typer.Exit(N) codes inside command bodies
-        assert cli["exit_code_literals"] == [1]
+        # DEP-054 (iteration-062): exit codes resolve through the EXIT_* table
+        # and the _fail(message, CODE) helper, per command
+        assert cli["exit_code_literals"] == [1, 3, 4, 5]
         by_path = {c["path"]: c["exit_codes"] for c in cli["commands"]}
-        assert by_path["cache list"] == []  # a listing cannot fail on a miss
-        for path, codes in by_path.items():
-            if path != "cache list":
-                assert codes == [1], path
+        assert by_path == {
+            "init": [5],
+            "sim": [3],
+            "run": [3],
+            "deploy": [1, 3, 5],
+            "calibrate": [1, 3],
+            "cache lookup": [4],
+            "cache put": [1, 3],
+            "cache list": [],  # a listing cannot fail on a miss
+        }
 
 
 # ── Machine channel vs the probe (cell D, static half) ────────────
@@ -240,12 +247,12 @@ class TestDocsAndExtension:
         assert docs["prd_mention_total"] == cell["prd_mention_total"] == 4
         assert docs["docs_directories"] == cell["docs_directories"] == []
         assert docs["man_page_files"] == cell["man_page_files"] == []
-        assert docs["tests_asserting_help_text"] == cell["tests_asserting_help_text"] == 4
-        assert docs["cli_test_functions"] == cell["cli_test_functions"] == 17
+        assert docs["tests_asserting_help_text"] == cell["tests_asserting_help_text"] == 6
+        assert docs["cli_test_functions"] == cell["cli_test_functions"] == 24
 
     def test_suite_count_excludes_the_panel_and_probe_tests(self, cli, probe_module):
         """Both artefact test files mention --help; counting them inflates."""
-        assert cli["docs"]["tests_asserting_help_text"] == 4
+        assert cli["docs"]["tests_asserting_help_text"] == 6
         assert cli["docs"]["tests_asserting_help_text"] == (
             probe_module.docs_cell()["tests_asserting_help_text"]
         )
@@ -267,20 +274,27 @@ class TestDocsAndExtension:
         assert ext["dynamic_discovery_calls_in_package"] == cell["dynamic_discovery_calls_in_package"] == 0
         assert ext["add_typer_call_sites"] == cell["add_typer_call_sites"] == 1
         assert ext["static_command_decorators"] == cell["static_command_decorators"] == 8
-        assert ext["enum_literal_or_choice_types_in_cli"] == 0
-        assert ext["choices_enforced"] is False
+        assert ext["enum_literal_or_choice_types_in_cli"] == 2
+        assert ext["choices_enforced"] is True
+        assert ext["error_sites"]["raw_stderr_echoes"] == 0
         assert ext["checkout_shadow_egg_info_present"] is True
         assert ext["checkout_shadow_egg_info_version"] == "0.1.0"
 
-    def test_one_choice_option_is_only_a_help_string(self, cli):
-        opts = cli["extension"]["choice_valued_options"]
-        assert len(opts) == 1
-        opt = opts[0]
-        assert opt["command"] == "deploy"
-        assert opt["option"] == "protocol"
-        assert opt["annotation"] == "str"
-        assert "ros2 | mqtt | serial | http" in opt["help"]
-        assert opt["enforced"] is False
+    def test_protocol_is_an_enforced_enum_not_a_help_string(self, cli, probe_module):
+        ext = cli["extension"]
+        assert ext["choice_valued_options"] == []
+        assert ext["enforced_choice_options"] == [
+            {
+                "command": "deploy",
+                "option": "protocol",
+                "tokens": ["--protocol"],
+                "annotation": "Protocol",
+                "choices": ["ros2", "mqtt", "serial", "http"],
+            }
+        ]
+        cell = probe_module.plugins_cell()
+        assert cell["enforced_choice_option_count"] == 1
+        assert cell["choices_enforced"] is True
 
 
 # ── Defect flags ──────────────────────────────────────────────────
@@ -290,10 +304,28 @@ class TestFlags:
     def test_dep052_is_clear(self, cli):
         assert cli["flags"]["dep052"] is False
 
-    def test_dep053_dep054_dep055_are_open(self, cli):
+    def test_dep053_and_dep055_are_open_dep054_is_clear(self, cli):
         assert cli["flags"]["dep053"] is True
-        assert cli["flags"]["dep054"] is True
+        assert cli["flags"]["dep054"] is False
         assert cli["flags"]["dep055"] is True
+
+    def test_dep054_fires_when_the_choice_set_is_a_help_string(self, tmp_path):
+        """The analyzer can falsify itself: plain `str` + a `a | b` help → fires."""
+        pkg = tmp_path / "isonome"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text('__version__ = "0.2.0"\n')
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "isonome"\nversion = "0.2.0"\n'
+        )
+        (pkg / "cli.py").write_text(
+            "import typer\napp = typer.Typer()\n\n"
+            "@app.command()\ndef go(\n"
+            "    mode: str = typer.Option('a', '--mode', help='Mode: a | b'),\n"
+            ") -> None:\n    \'\'\'Go.\'\'\'\n"
+            "    if mode:\n        raise typer.Exit(1)\n"
+        )
+        res = analyze(tmp_path)
+        assert res["flags"]["dep054"] is True
 
     def test_dep052_fires_on_missing_version_flag(self, tmp_path):
         """The analyzer can falsify itself: drop --version and the flag flips."""
@@ -335,7 +367,9 @@ class TestFlags:
         # entry-point group clears DEP-055's first half (no egg-info here)
         assert res["flags"]["dep053"] is False
         assert res["flags"]["dep055"] is False
-        assert res["flags"]["dep054"] is False
+        # the synthetic source declares no choice set, no _fail and no exit
+        # codes: DEP-054 stays active there, which is the point of the flag
+        assert res["flags"]["dep054"] is True
 
     def test_missing_cli_reports_unavailable(self, tmp_path):
         res = analyze(tmp_path)
@@ -439,7 +473,7 @@ class TestRender:
         assert out["opts"] == "19/27"
         assert out["examples"] == "0"
         assert out["helpchars"] == "1088"
-        assert out["exitcodes"] == "1"
+        assert out["exitcodes"] == "1 / 3 / 4 / 5"
         assert out["jsoncmds"] == "3"
         assert out["prosecmds"] == "5"
         assert out["mixed"] == "0"
@@ -449,25 +483,25 @@ class TestRender:
         assert out["exittable"] == "YES"
         assert out["readme"] == "8/8"
         assert out["prd"] == "4"
-        assert out["helpasserts"] == "4"
-        assert out["clitests"] == "17"
+        assert out["helpasserts"] == "6"
+        assert out["clitests"] == "24"
         assert out["version"] == "0.2.0 = 0.2.0"
         assert out["epgroups"] == "0"
         assert out["addtyper"] == "1"
         assert out["decorators"] == "8"
-        assert out["choices"] == "1 (0 enforced)"
+        assert out["choices"] == "1 enforced"
         assert out["egg"] == "0.1.0"
         assert out["shellarg"] == "NO"
 
-    def test_dep052_cleared_and_three_open_chips(self, live_payload):
+    def test_dep052_and_dep054_cleared_and_two_open_chips(self, live_payload):
         out = _render(live_payload)
         assert "CLEAR \u00b7 DEP-052" in out["flags"]
+        assert "CLEAR \u00b7 DEP-054" in out["flags"]
         assert "CLEAR \u00b7 DEP-053" not in out["flags"]
         assert "DEP-053" in out["flags"]
-        assert "DEP-054" in out["flags"]
         assert "DEP-055" in out["flags"]
-        assert out["flags"].count("credit-flag-clear") == 1
-        assert out["flags"].count("credit-flag-active") == 3
+        assert out["flags"].count("credit-flag-clear") == 2
+        assert out["flags"].count("credit-flag-active") == 2
 
     def test_warnings_name_the_three_open_defects(self, live_payload):
         out = _render(live_payload)
@@ -475,8 +509,7 @@ class TestRender:
         assert "DEP-052" not in out["warning"]
         assert "MACHINE CHANNEL (DEP-053)" in out["warning"]
         assert "3 of 8 commands emit JSON on stdout" in out["warning"]
-        assert "HELP (DEP-054)" in out["warning"]
-        assert "15 of 36 parameters undocumented" in out["warning"]
+        assert "HELP (DEP-054)" not in out["warning"]
         assert "EXTENSION (DEP-055)" in out["warning"]
         assert "isonome.egg-info 0.1.0 shadows 0.2.0" in out["warning"]
 

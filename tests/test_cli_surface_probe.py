@@ -145,7 +145,7 @@ class TestTree:
 
 class TestHelp:
     def test_root_help_is_1920_chars_and_exits_zero(self, b):
-        assert b["root_help_chars"] == 2425
+        assert b["root_help_chars"] == 2627
         assert b["root_help_rc"] == 0
 
     def test_total_command_help_is_1088_chars(self, b):
@@ -200,20 +200,22 @@ class TestHelp:
 
 
 class TestExitCodes:
-    def test_three_codes_in_use(self, c):
-        assert c["exit_codes_used"] == [0, 1, 2]
+    def test_five_codes_in_use(self, c):
+        # DEP-054 (iteration-062): 0, 2 usage, 3 input missing, 4 not found,
+        # 5 already exists.  Code 1 (command failed) has no case in the matrix.
+        assert c["exit_codes_used"] == [0, 2, 3, 4, 5]
 
-    def test_two_error_codes(self, c):
-        assert c["error_codes_used"] == [1, 2]
-        assert c["distinct_error_codes"] == 2
-
-    def test_four_failure_kinds_collapse_to_code_1(self, c):
-        assert c["error_kinds_collapsed_to_one_code"] == [
-            "conflict",
-            "noinput",
-            "noinput",
-            "notfound",
-        ]
+    def test_every_failure_kind_has_its_own_code(self, c):
+        assert c["error_codes_used"] == [2, 3, 4, 5]
+        assert c["distinct_error_codes"] == 4
+        assert c["error_codes_by_kind"] == {
+            "usage": [2],
+            "conflict": [5],
+            "noinput": [3],
+            "notfound": [4],
+        }
+        assert c["codes_claimed_by_multiple_kinds"] == {}
+        assert c["error_kinds_collapsed_to_one_code"] == []
 
     @pytest.mark.parametrize(
         "case,rc",
@@ -227,10 +229,10 @@ class TestExitCodes:
             ("unknown_option_type", 2),
             ("flag_given_a_value", 2),
             ("near_miss_command", 2),
-            ("target_exists", 1),
-            ("missing_config", 1),
-            ("missing_package", 1),
-            ("cache_miss", 1),
+            ("target_exists", 5),
+            ("missing_config", 3),
+            ("missing_package", 3),
+            ("cache_miss", 4),
             ("cache_list_empty", 0),
         ],
     )
@@ -260,9 +262,16 @@ class TestExitCodes:
             c["near_miss_message"] == "No such command 'deply'. Did you mean 'deploy'?"
         )
 
-    def test_only_one_of_four_app_errors_carries_the_error_prefix(self, c):
+    def test_all_four_app_errors_carry_one_error_prefix(self, c):
+        assert c["app_error_cases"] == [
+            "cache_miss",
+            "missing_config",
+            "missing_package",
+            "target_exists",
+        ]
         assert c["app_errors_total"] == 4
-        assert c["app_errors_with_error_prefix"] == 1
+        assert c["app_errors_with_error_prefix"] == 4
+        assert c["app_errors_all_prefixed"] is True
 
     def test_type_error_names_the_flag(self, c):
         assert c["type_error_message"].startswith(
@@ -276,11 +285,12 @@ class TestExitCodes:
             == "Got unexpected extra argument(s) (true)"
         )
 
-    def test_two_error_formats(self, c):
+    def test_usage_errors_keep_the_panel_and_app_errors_never_use_it(self, c):
+        # Decision: the parser owns the usage error (typer's rich panel, rc 2);
+        # a command body reports one plain `error: ` line, rc 3/4/5.
         assert c["usage_errors_panel_formatted"] == 8
         assert c["app_errors_panel_formatted"] == 0
-        assert c["app_error_prefixed"] is True
-        assert c["two_error_formats"] is True
+        assert c["app_errors_all_prefixed"] is True
 
 
 class TestMachineReadable:
@@ -321,9 +331,9 @@ class TestMachineReadable:
         assert d["cache_list_stderr_bytes"] == 0
 
     def test_cache_miss_prints_no_json(self, d):
-        assert d["cache_lookup_miss_rc"] == 1
+        assert d["cache_lookup_miss_rc"] == 4
         assert d["cache_lookup_miss_stdout_bytes"] == 0
-        assert d["cache_lookup_miss_stderr"] == "No matching cache entry found."
+        assert d["cache_lookup_miss_stderr"] == "error: No matching cache entry found."
 
     def test_no_json_flag_no_no_color_no_isatty_in_source(self, d):
         assert d["source_mentions_json_flag"] is False
@@ -352,8 +362,8 @@ class TestDocs:
     def test_help_assertions_in_the_suite(self, e):
         # 1 before iteration-060; the 3 new ones are the surface contract tests
         # in tests/test_cli.py (epilog, --version, no-args decision).
-        assert e["tests_asserting_help_text"] == 4
-        assert e["cli_test_functions"] == 17
+        assert e["tests_asserting_help_text"] == 6
+        assert e["cli_test_functions"] == 24
 
     def test_cli_cannot_report_its_version(self, e):
         assert e["version_flag_rc"] == 0
@@ -451,12 +461,24 @@ class TestPlugins:
     def test_no_layer_registry(self, g):
         assert g["framework_layer_registry_types"] == 0
 
-    def test_one_choice_valued_option_and_it_is_unenforced(self, g):
-        assert [o["option"] for o in g["choice_valued_options"]] == ["protocol"]
-        assert g["protocol_help_lists_four_values"] is True
-        assert g["protocol_declared_as_plain_str"] is True
-        assert g["enum_literal_or_choice_types_in_cli"] == 0
-        assert g["choices_enforced"] is False
+    def test_protocol_is_an_enforced_choice_set(self, g):
+        # DEP-054(a): the four values the old help string listed are now a
+        # Python Enum, so the parser refuses a fifth and the rendered help
+        # prints the set as the metavar.
+        assert g["enforced_choice_options"] == [
+            {
+                "command": "deploy",
+                "option": "--protocol",
+                "choices": ["ros2", "mqtt", "serial", "http"],
+            }
+        ]
+        assert g["enforced_choice_option_count"] == 1
+        assert g["choices_enforced"] is True
+        assert g["protocol_choices_rendered_in_help"] is True
+        # no hand-written "a | b | c" help string left in the source to drift
+        assert g["choice_valued_options"] == []
+        assert g["protocol_declared_as_plain_str"] is False
+        assert g["enum_class_declarations_in_cli"] == 1
 
 
 class TestNpx:

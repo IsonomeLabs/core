@@ -2532,7 +2532,7 @@
       <span title="entry_points( calls inside the isonome package">DYNAMIC DISCOVERY: <strong id="cli-discovery">0</strong></span>
       <span title="app.add_typer( call sites in cli.py">ADD_TYPER: <strong id="cli-addtyper">0</strong></span>
       <span title="static @app.command / @cache_app.command decorators">DECORATORS: <strong id="cli-decorators">0</strong></span>
-      <span title="options whose help lists an `a | b | c` choice set, and how many of those are enforced by an Enum/Literal/Choice type">CHOICE OPTIONS: <strong id="cli-choices">--</strong></span>
+      <span title="options whose declared type is a closed set the parser enforces (an Enum/Literal in cli.py); `help-only` are options that list `a | b | c` in their help while the annotation is still a plain str">CHOICE OPTIONS: <strong id="cli-choices">--</strong></span>
       <span title="stale isonome.egg-info in the checkout (shadows the installed distribution on repo-first sys.path)">EGG-INFO: <strong id="cli-egg">--</strong></span>
       <span title="does --show-completion take a shell argument (Typer's implicit flag sniffs the parent process)">COMPLETION SHELL ARG: <strong id="cli-shellarg">--</strong></span>
     </div>
@@ -5834,9 +5834,11 @@ function renderCliSurface(state) {
   put("cli-addtyper", ext.add_typer_call_sites || 0);
   put("cli-decorators", ext.static_command_decorators || 0);
   const choiceOpts = ext.choice_valued_options || [];
-  const enforcedCount = choiceOpts.filter(function(c) { return c.enforced; }).length;
-  put("cli-choices", choiceOpts.length
-    ? choiceOpts.length + " (" + enforcedCount + " enforced)" : "0");
+  const enforcedOpts = ext.enforced_choice_options || [];
+  put("cli-choices", enforcedOpts.length
+    ? enforcedOpts.length + " enforced" +
+      (choiceOpts.length ? " / " + choiceOpts.length + " help-only" : "")
+    : (choiceOpts.length ? choiceOpts.length + " (0 enforced)" : "0"));
   put("cli-egg", ext.checkout_shadow_egg_info_present
     ? (ext.checkout_shadow_egg_info_version || "present") : "none");
   put("cli-shellarg", root.completion_shell_argument ? "YES" : "NO");
@@ -5876,11 +5878,12 @@ function renderCliSurface(state) {
       " mix both; no --json / --format / --output option is declared.");
   }
   if (flags.dep054) {
-    warnings.push("HELP (DEP-054): " + undoc + " of " + totalParams +
-      " parameters undocumented (" + argMissing.length + " args, " + optMissing.length +
-      " options), " + (s.commands_with_examples || 0) + " command example(s); " +
-      (choiceOpts.length - enforcedCount) + " choice option(s) list alternatives in a " +
-      "help string while the annotation is a plain str.");
+    const rawEchoes = (ext.error_sites || {}).raw_stderr_echoes || 0;
+    warnings.push("HELP (DEP-054): " + choiceOpts.length +
+      " choice option(s) list alternatives in a help string, " +
+      enforcedOpts.length + " declared as an Enum/Literal; " +
+      rawEchoes + " stderr echo(s) bypass _fail; " +
+      (s.exit_code_literals || []).length + " exit code(s) declared by command bodies.");
   }
   if (flags.dep055) {
     warnings.push("EXTENSION (DEP-055): " + (ext.entry_point_groups || []).length +

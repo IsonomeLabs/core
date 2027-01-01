@@ -654,7 +654,7 @@ def test_cli_cache_lookup_missing(cli_runner: CliRunner, tmp_path: Path) -> None
             "missing", "reach", "v1",
         ],
     )
-    assert result.exit_code == 1
+    assert result.exit_code == 4  # EXIT_NOT_FOUND (DEP-054)
     assert "No matching cache entry found" in result.output
 
 

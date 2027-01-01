@@ -51,7 +51,9 @@ def test_signatures_come_from_the_params() -> None:
 
 def test_block_carries_the_exit_code_table_and_docs_link() -> None:
     block = render_block()
-    assert "Exit codes: `0` success, `1` command failed, `2` usage error." in block
+    assert "Exit codes: `0` success, `1` command failed, `2` usage error, `3` input " in block
+    assert "`5` already exists." in block
+    assert "`error: <message>`" in block
     assert "https://github.com/IsonomeLabs/core#cli" in block
 
 
