@@ -78,6 +78,27 @@ def _axis_map(snapshot: FleetMember) -> dict[TensionID, TensionAxis]:
     return {axis.id: axis for axis in snapshot.axes}
 
 
+def _agent_tick(agent: Any) -> int | None:
+    """The agent's tick counter as a legal ``tick`` label, else ``None``.
+
+    Accepts only a non-negative ``int`` (``bool`` rejected).  An agent that
+    exposes no ``tick_count`` — or a never-ticked one reading 0 — is still a
+    legal 0; a missing/foreign value is left as "unknown" rather than coerced.
+    """
+    tick = getattr(agent, "tick_count", None)
+    if isinstance(tick, bool) or not isinstance(tick, int) or tick < 0:
+        return None
+    return tick
+
+
+def _snapshot_tick(snapshot: FleetMember) -> int | None:
+    """The agent tick a member snapshot was taken at, or ``None`` if unknown."""
+    tick = getattr(snapshot, "tick", None)
+    if isinstance(tick, bool) or not isinstance(tick, int) or tick < 0:
+        return None
+    return tick
+
+
 @dataclass(frozen=True)
 class FleetTensionView:
     """Read-only aggregate over a set of tension snapshots.
@@ -106,6 +127,13 @@ class FleetTensionView:
             view never changes a derived selection — it reports the cut and
             the ties so a reader can see when "the slow half" is really a
             uniform or tie-inflated set.
+
+    Logical time (DEP-026): ``cut()`` labels which ticks the members were read
+    at (``min_tick`` / ``max_tick`` / ``skew`` / ``mixed`` / ``complete``) and
+    is reported under ``summary()["cut"]``.  The tick is the *agent* tick
+    counter, never the engine's event ordinal (DEP-025).  Nothing in the
+    aggregate arithmetic reads it — a reading with no tick is reported as an
+    incomplete cut, not silently treated as tick 0.
     """
 
     snapshots: tuple[FleetMember, ...] = ()
@@ -174,12 +202,18 @@ class FleetTensionView:
                 continue
             identity = getattr(agent, "identity", None)
             agent_id = getattr(identity, "id", None) if identity is not None else None
-            snapshots.append(
-                engine.snapshot(
-                    agent_id=str(agent_id) if agent_id is not None else None,
-                    trigger=trigger,
-                )
+            snap = engine.snapshot(
+                agent_id=str(agent_id) if agent_id is not None else None,
+                trigger=trigger,
             )
+            # DEP-026: label the capture with the agent's tick, not the
+            # engine's event ordinal.  The engine cannot do this itself
+            # (DEP-025), and a snapshot that already carries a tick keeps it.
+            if getattr(snap, "tick", None) is None:
+                tick = _agent_tick(agent)
+                if tick is not None and hasattr(snap, "model_copy"):
+                    snap = snap.model_copy(update={"tick": tick})
+            snapshots.append(snap)
         view = cls(
             snapshots=tuple(snapshots),
             coupling_w=coupling_w,
@@ -298,6 +332,61 @@ class FleetTensionView:
             "unidentified_snapshots": unidentified,
             "skipped_agents": skipped,
             "stale_dropped": self.stale_dropped,
+        }
+
+    # ── logical time (DEP-026) ──────────────────────────────────────
+
+    def cut(self) -> dict[str, Any]:
+        """Logical-time label of this reading: which ticks the members were read at.
+
+        There is no snapshot algorithm here and there does not need to be: a
+        shared-nothing fleet has no inter-agent channels, so any set of
+        per-agent reads is consistent for free.  What IS lost is simultaneity —
+        the members were read at different ticks — and it is lost silently
+        unless the cut is labelled.  This is that label:
+
+        - ``min_tick`` / ``max_tick`` — the span of member tick counters.
+        - ``skew`` — ``max_tick - min_tick`` (ticks, never seconds: a
+          timestamp here is read time, so a timestamp skew is ~µs whatever the
+          logical skew is).
+        - ``mixed`` — ``skew > 0``: the aggregate mixes ticks and must not be
+          acted on as if it were simultaneous.
+        - ``complete`` — every member carries a tick.  A member with no tick
+          (engine-built snapshot, legacy payload) cannot be placed in the cut,
+          so the cut is reported as incomplete rather than silently treating
+          the unknown as 0.
+        - ``members`` — per-label tick (``None`` when unknown).
+
+        Read-only: nothing in the aggregate arithmetic reads this.
+        """
+        labels = self.labels()
+        members: dict[str, int | None] = {
+            label: _snapshot_tick(snap) for label, snap in zip(labels, self.snapshots)
+        }
+        known = [t for t in members.values() if t is not None]
+        missing = [label for label, t in members.items() if t is None]
+        lo: int | None
+        hi: int | None
+        skew: int | None
+        if known:
+            lo, hi = min(known), max(known)
+            skew = hi - lo
+        else:
+            lo = hi = skew = None
+        mixed = bool(skew is not None and skew > 0)
+        return {
+            "unit": "agent_tick",
+            "min_tick": lo,
+            "max_tick": hi,
+            "skew": skew,
+            "mixed": mixed,
+            "complete": bool(members) and not missing,
+            "members": members,
+            "missing_tick": missing,
+            "note": (
+                "tick is the agent tick counter (NOT the engine event ordinal); "
+                "a mixed cut mixes ticks and must not be acted on as simultaneous"
+            ),
         }
 
     # ── axes / weights ──────────────────────────────────────────────
@@ -536,6 +625,7 @@ class FleetTensionView:
             "total_raw_weight": weights["total_raw_weight"],
             "weighted_deviation": self.weighted_deviation(),
             "reciprocal": self.reciprocal(),
+            "cut": self.cut(),
             "per_axis": per_axis,
             "stress": {
                 "mean_stress": mean_stress,

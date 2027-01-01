@@ -102,6 +102,7 @@ class DescriptorSnapshot:
     axes: tuple[TensionAxis, ...]
     agent_id: str | None
     trigger: str | None = "fleet_descriptor"
+    tick: int | None = None
 
 
 @dataclass(frozen=True)
@@ -299,7 +300,9 @@ class AgentDescriptor:
         Reconstructs each ``TensionAxis`` with ``position``, the recovered
         ``default_position`` and the carried pillar (``COGNITION`` when no
         pillar was published).  Pole names are not part of the contract and
-        come back as empty strings.
+        come back as empty strings.  ``tick`` is carried through so a
+        descriptor-built fleet view reports the same cut as one built from
+        agents (DEP-026).
         """
         pillars = self.pillars or {}
         axes = tuple(
@@ -317,6 +320,7 @@ class AgentDescriptor:
             timestamp=self.timestamp,
             axes=axes,
             agent_id=self.agent_id if self.agent_id else None,
+            tick=int(self.tick),
         )
 
     # ── bounded wire format ─────────────────────────────────────────

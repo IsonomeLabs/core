@@ -93,7 +93,7 @@ class IsonomeAgent:
         )
         self.state = AgentState(
             identity=self.identity,
-            tensions=self.engine.snapshot(agent_id=self.identity.id),
+            tensions=self.engine.snapshot(agent_id=self.identity.id, tick=0),
         )
 
         # Wire up pillars
@@ -245,6 +245,11 @@ class IsonomeAgent:
             self._feedback_applied += len(all_feedback)
         else:
             snapshot = self.engine.snapshot()
+
+        # DEP-026: the snapshot belongs to tick N.  The engine cannot stamp it
+        # (its own counter is the event ordinal, DEP-025); the agent is the
+        # only object that knows its tick count, so it labels the capture.
+        snapshot = snapshot.model_copy(update={"tick": self._tick_count})
 
         # Update agent state
         self.state.tensions = snapshot

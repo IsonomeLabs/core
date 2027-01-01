@@ -1364,12 +1364,19 @@ class EquilibriumEngine:
         return self._health_scorer.summary(self)
 
 
-    def snapshot(self, agent_id=None, trigger=None) -> TensionSnapshot:
-        """Capture the current tension state."""
+    def snapshot(self, agent_id=None, trigger=None, tick=None) -> TensionSnapshot:
+        """Capture the current tension state.
+
+        ``tick`` is the *agent* tick counter at capture time (DEP-026); the
+        engine's own ``_tick`` is the event ordinal and is deliberately not
+        used as a default here (DEP-025).  ``None`` leaves the snapshot's
+        ``tick`` unset rather than guessing.
+        """
         return TensionSnapshot(
             axes=frozenset(self._axes.values()),
             agent_id=agent_id,
             trigger=trigger,
+            tick=tick,
         )
 
     def _step_gain(self, axis: TensionAxis) -> float:

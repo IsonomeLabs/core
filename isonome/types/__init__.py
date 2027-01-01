@@ -150,6 +150,17 @@ class TensionSnapshot(BaseModel):
     trigger: str | None = Field(
         default=None, description="What caused this snapshot (task_complete, manual, etc.)"
     )
+    tick: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Agent tick counter (``agent.tick_count``) this snapshot was taken "
+            "at.  NOT the engine's event ordinal: ``EquilibriumEngine._tick`` "
+            "counts recorded events and only advances while a log is attached "
+            "(DEP-025).  ``None`` means the reader did not know the tick — a "
+            "legacy payload, or a snapshot built straight off an engine (DEP-026)."
+        ),
+    )
 
     def get(self, axis_id: TensionID) -> TensionAxis | None:
         for axis in self.axes:

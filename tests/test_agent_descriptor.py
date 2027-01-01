@@ -51,6 +51,7 @@ def make_snapshot(
     defaults: dict[str, float] | None = None,
     pillars: dict[str, Pillar] | None = None,
     timestamp: datetime | None = None,
+    tick: int | None = None,
 ) -> TensionSnapshot:
     defaults = defaults or {}
     pillars = pillars or {}
@@ -69,6 +70,7 @@ def make_snapshot(
         axes=axes,
         agent_id=agent_id,
         timestamp=timestamp or T0,
+        tick=tick,
     )
 
 
@@ -388,8 +390,15 @@ def test_from_descriptors_matches_from_agents_when_axes_hidden() -> None:
         timestamp=full[1].timestamp,
     )
     snapshots = [
-        agents[0].engine.snapshot(agent_id=str(agents[0].identity.id)),
-        make_snapshot(agents[1].identity.id, positions={AX: 0.2}, defaults={AX: 0.0}),
+        agents[0].engine.snapshot(
+            agent_id=str(agents[0].identity.id), tick=agents[0].tick_count
+        ),
+        make_snapshot(
+            agents[1].identity.id,
+            positions={AX: 0.2},
+            defaults={AX: 0.0},
+            tick=agents[1].tick_count,
+        ),
     ]
     snap_view = FleetTensionView(
         snapshots=tuple(snapshots), envelope=0.9, axis_weights={AX: 1.0}
