@@ -62,6 +62,10 @@ from isonome.equilibrium.safety_filter import (
     FilterResult as FilterResult,
     TensionSafetyFilter as TensionSafetyFilter,
 )
+from isonome.equilibrium.slow_mode import (
+    SlowModeSelection as SlowModeSelection,
+    slow_mode_weights as slow_mode_weights,
+)
 
 
 class PillarEquilibriumView:
@@ -1813,6 +1817,25 @@ class EquilibriumEngine:
     def velocity_tracker(self) -> TensionVelocityTracker | None:
         """The velocity tracker, or None if not enabled."""
         return self._velocity_tracker
+
+    @velocity_tracker.setter
+    def velocity_tracker(self, tracker: TensionVelocityTracker | None) -> None:
+        """Bind or unbind the velocity tracker, registering any missing axes.
+
+        Public equivalent of passing ``velocity_tracker=`` to the constructor
+        for an engine that already exists (iteration-047 — the fleet fixture
+        and the DEP-013 probe needed this and used to poke the private field
+        and register axes by hand).  Axes the tracker already tracks keep
+        their history: ``TensionVelocityTracker.register_axis`` resets the
+        axis window, so only untracked axes are registered here.
+        """
+        self._velocity_tracker = tracker
+        if tracker is None:
+            return
+        tracked = tracker.all_velocities()
+        for axis in self._axes.values():
+            if axis.id not in tracked:
+                tracker.register_axis(axis.id)
 
     @property
     def envelope_audit(self) -> EnvelopeAudit | None:

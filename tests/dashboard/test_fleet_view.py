@@ -375,8 +375,14 @@ def test_mean_hides_worst_is_a_bool_matching_the_gap_rule(two_agents):
 def test_framework_weighted_deviation_uses_slow_mode_weights(two_agents):
     state = extract_fleet_state(two_agents)
     fw = state["framework"]
-    assert fw["weights_source"] == "caller"
-    assert fw["plain_mean_equivalent"] is False
+    # iteration-047 (DEP-013): the framework derives the selection itself and
+    # the dashboard reads it — the weight source is no longer "caller".
+    assert fw["weights_source"] == "derived_slow_mode"
+    # Fresh trackers read reversal rate 0.0 on every axis, so every axis ties
+    # at the cut and the derived weights are uniform: honestly a plain mean,
+    # and now reported as one (the "caller" label used to hide this).
+    assert state["slow_mode"]["uniform_weights"] is True
+    assert fw["plain_mean_equivalent"] is True
     expected = sum(
         pa["slow_weight"] * abs(pa["fleet_deviation"])
         for pa in state["per_axis"].values()
@@ -388,6 +394,46 @@ def test_framework_weighted_deviation_uses_slow_mode_weights(two_agents):
             assert pa["slow_weight"] > 0.0
         else:
             assert pa["slow_weight"] == 0.0
+
+
+def test_dashboard_slow_weights_are_the_framework_selection(two_agents):
+    """One selection rule, one source: the panel mirrors slow_mode_weights."""
+    from isonome.equilibrium import slow_mode_weights
+
+    agent = two_agents[0]
+    vt = agent.engine._velocity_tracker
+    assert vt is not None
+    # One oscillating axis, one drifting axis, the rest untouched -> three
+    # distinct rates, so the selection is not a tie.
+    vt._position_history["explore_exploit"] = [0.0, 0.6, 0.0, 0.6, 0.0, 0.6, 0.0]
+    vt._position_history["shallow_deep"] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+
+    selection = slow_mode_weights(two_agents)
+    state = extract_fleet_state(two_agents)
+
+    assert state["selected_axes"] == list(selection.selected)
+    assert state["slow_mode"]["median_rate"] == pytest.approx(selection.median_rate)
+    assert state["slow_mode"]["n_selected"] == selection.n_selected
+    for axis_id, pa in state["per_axis"].items():
+        assert pa["selected"] is (axis_id in set(selection.selected))
+        assert pa["slow_weight"] == pytest.approx(selection.weights.get(axis_id, 0.0))
+        assert pa["mean_reversal_rate"] == pytest.approx(selection.rates[axis_id])
+    # The oscillating axis is fast (excluded); the untouched axes are slow.
+    assert state["per_axis"]["explore_exploit"]["selected"] is False
+    assert state["per_axis"]["explore_exploit"]["slow_weight"] == 0.0
+
+
+def test_slow_mode_block_reports_the_cut(two_agents):
+    state = extract_fleet_state(two_agents)
+    block = state["slow_mode"]
+    assert block["rule"] == "median_reversal_rate_split"
+    assert block["n_axes"] == 8
+    assert block["n_agents"] == 2
+    assert len(block["selected"]) == block["n_selected"]
+    assert sum(block["weights"].values()) == pytest.approx(1.0)
+    assert state["thresholds"]["median_reversal_rate"] == pytest.approx(
+        block["median_rate"]
+    )
 
 
 def test_medium_saturation_is_mean_abs_dev_over_envelope(two_agents):

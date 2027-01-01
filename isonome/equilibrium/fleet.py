@@ -46,6 +46,7 @@ from datetime import UTC, datetime
 from typing import Any, TypeAlias
 
 from isonome.equilibrium.descriptor import AgentDescriptor, DescriptorSnapshot
+from isonome.equilibrium.slow_mode import SlowModeSelection, slow_mode_weights
 from isonome.types import TensionAxis, TensionID, TensionSnapshot
 
 __all__ = [
@@ -96,6 +97,15 @@ class FleetTensionView:
         stale_dropped: number of snapshots already dropped by ``aged()``.
         skipped_agents: agents passed to ``from_agents()`` that exposed no
             engine and therefore contributed no snapshot.
+        weights_source: where ``axis_weights`` came from — ``None`` (inferred:
+            ``uniform_default`` when no map was given, ``caller`` otherwise),
+            ``"derived_slow_mode"`` when ``from_agents(derive_weights=True)``
+            computed it, or an explicit label.  Reported in ``summary()``.
+        slow_mode: the ``SlowModeSelection`` that produced ``axis_weights``
+            when the weights were derived (DEP-013); ``None`` otherwise.  The
+            view never changes a derived selection — it reports the cut and
+            the ties so a reader can see when "the slow half" is really a
+            uniform or tie-inflated set.
     """
 
     snapshots: tuple[FleetMember, ...] = ()
@@ -104,6 +114,8 @@ class FleetTensionView:
     axis_weights: Mapping[TensionID, float] | None = None
     stale_dropped: int = 0
     skipped_agents: int = 0
+    weights_source: str | None = None
+    slow_mode: SlowModeSelection | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.coupling_w) or self.coupling_w < 0.0:
@@ -127,6 +139,7 @@ class FleetTensionView:
         coupling_w: float = 0.0,
         envelope: float = 1.0,
         axis_weights: Mapping[TensionID, float] | None = None,
+        derive_weights: bool = False,
         trigger: str | None = "fleet_view",
     ) -> FleetTensionView:
         """Build a view by reading ``agent.engine.snapshot()`` off each agent.
@@ -135,7 +148,25 @@ class FleetTensionView:
         ``TensionSnapshot`` from the current axis states and touches no
         controller.  Agents that expose no ``engine`` are skipped rather than
         raising, and counted in ``reciprocal()["skipped_agents"]``.
+
+        With ``derive_weights=True`` (DEP-013) the slow-mode axis weights are
+        computed from the agents' own velocity trackers by
+        ``isonome.equilibrium.slow_mode.slow_mode_weights`` instead of being
+        supplied by the caller — the derivation the dashboard fleet panel
+        used to own.  ``axis_weights`` and ``derive_weights=True`` are
+        mutually exclusive (a caller decision and a derivation cannot both be
+        the weight source); the selection is kept on the view as
+        ``slow_mode`` and reported under ``weights_source ==
+        "derived_slow_mode"``.
         """
+        if derive_weights and axis_weights is not None:
+            raise ValueError(
+                "pass either axis_weights or derive_weights=True, not both"
+            )
+        selection: SlowModeSelection | None = None
+        if derive_weights:
+            selection = slow_mode_weights(agents)
+            axis_weights = selection.as_weights()
         snapshots: list[TensionSnapshot] = []
         for agent in agents:
             engine = getattr(agent, "engine", None)
@@ -155,6 +186,8 @@ class FleetTensionView:
             envelope=envelope,
             axis_weights=axis_weights,
             skipped_agents=len(agents) - len(snapshots),
+            weights_source="derived_slow_mode" if selection is not None else None,
+            slow_mode=selection,
         )
         return view
 
@@ -232,6 +265,8 @@ class FleetTensionView:
             axis_weights=self.axis_weights,
             stale_dropped=dropped,
             skipped_agents=self.skipped_agents,
+            weights_source=self.weights_source,
+            slow_mode=self.slow_mode,
         )
 
     # ── reciprocal (who answered) ───────────────────────────────────
@@ -282,7 +317,7 @@ class FleetTensionView:
             source = "uniform_default"
         else:
             raw = {a: float(self.axis_weights.get(a, 0.0)) for a in ids}
-            source = "caller"
+            source = self.weights_source or "caller"
         # Unknown axis ids in the caller's map are reported, not silently kept.
         unknown = sorted(
             a for a in (self.axis_weights or {}) if a not in set(ids)
@@ -465,7 +500,18 @@ class FleetTensionView:
         mean_stress = (sum(stresses.values()) / len(stresses)) if stresses else 0.0
 
         weights_source = (
-            "uniform_default" if self.axis_weights is None else "caller"
+            "uniform_default"
+            if self.axis_weights is None
+            else (self.weights_source or "caller")
+        )
+        # Numerically uniform == a plain mean over every axis, whatever the
+        # source.  A caller-supplied map is still reported as False (a caller
+        # map is a decision, not a default), which keeps `weights_source ==
+        # "caller"` meaning "the caller chose these weights".
+        table = weights["axes"]
+        eff = [table[a]["weight"] for a in axes]
+        uniform_effective = bool(eff) and (
+            len(selected) == len(axes) and (max(eff) - min(eff)) <= 1e-12
         )
         return {
             "mode": "observation_only",
@@ -481,7 +527,10 @@ class FleetTensionView:
             "selected_axes": selected,
             "weights_source": weights_source,
             "plain_mean_equivalent": (
-                weights_source == "uniform_default" and len(selected) == len(axes)
+                uniform_effective and weights_source != "caller"
+            ),
+            "slow_mode": (
+                self.slow_mode.summary() if self.slow_mode is not None else None
             ),
             "unknown_weight_axes": weights["unknown_weight_axes"],
             "total_raw_weight": weights["total_raw_weight"],

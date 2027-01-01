@@ -1474,32 +1474,31 @@ def extract_fleet_state(
             "mean_reversal_rate": mean_rate,
         }
 
-    sorted_rates = sorted(per_axis[a]["mean_reversal_rate"] for a in axis_ids)
-    median_rate = sorted_rates[len(sorted_rates) // 2] if sorted_rates else 0.0
-    selected = [a for a in axis_ids if per_axis[a]["mean_reversal_rate"] <= median_rate]
-    raw_w = {
-        a: (1.0 / (1.0 + per_axis[a]["mean_reversal_rate"])) if a in selected else 0.0
-        for a in axis_ids
-    }
-    total_w = sum(raw_w.values())
-    for a in axis_ids:
-        per_axis[a]["selected"] = a in selected
-        per_axis[a]["slow_weight"] = (raw_w[a] / total_w) if total_w > 0 else 0.0
-
     # ── framework surface: consume isonome.equilibrium.fleet.FleetTensionView ──
     # Since iteration-038 the framework owns the fleet aggregate (Ω medium
     # saturation, signed fleet_deviation, slow-mode weighted deviation,
-    # reciprocal identity health).  The dashboard no longer re-derives those
-    # numbers on its own: it builds the frozen view over the same agents with
-    # the slow-mode weights computed above and reports it next to its own
-    # per-agent table, plus an explicit agreement check so the two surfaces
-    # cannot silently drift.
-    framework_view = FleetTensionView.from_agents(
+    # reciprocal identity health).  Since iteration-047 it also owns the
+    # slow-mode *selection* (DEP-013): the median reversal-rate split and the
+    # 1/(1+rate) weights live in isonome.equilibrium.slow_mode and the view
+    # derives them itself (derive_weights=True).  The dashboard no longer
+    # re-implements the cut, so the two surfaces cannot disagree — the old
+    # upper-median cut here selected 5-7 of 8 axes on distinct rates and 8/8 on
+    # a clean 4/4 split (examples/slow_mode_probe.py control).
+    _view = FleetTensionView.from_agents(
         agents,
         coupling_w=FLEET_COUPLING_W,
         envelope=FLEET_ENVELOPE,
-        axis_weights={a: per_axis[a]["slow_weight"] for a in axis_ids},
-    ).summary()
+        derive_weights=True,
+    )
+    _selection = _view.slow_mode
+    selected = list(_selection.selected) if _selection is not None else []
+    median_rate = _selection.median_rate if _selection is not None else 0.0
+    for a in axis_ids:
+        per_axis[a]["selected"] = a in set(selected)
+        per_axis[a]["slow_weight"] = (
+            float(_selection.weights.get(a, 0.0)) if _selection is not None else 0.0
+        )
+    framework_view = _view.summary()
     fw_axes = framework_view["per_axis"]
     for a in axis_ids:
         fa = fw_axes.get(a, {})
@@ -1613,6 +1612,7 @@ def extract_fleet_state(
         "hidden_gap": hidden_gap,
         "mean_hides_worst": mean_hides_worst,
         "framework": framework,
+        "slow_mode": _selection.summary() if _selection is not None else None,
         "descriptors": descriptors_block,
         "stuck_agents": stuck,
         "n_stuck": len(stuck),
