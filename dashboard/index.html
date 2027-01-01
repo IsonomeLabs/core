@@ -1421,6 +1421,18 @@
     padding: 8px 0;
 }
 
+/* ── Event identity (DEP-025): ordinal ≠ tick ──────── */
+.evid { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px dashed var(--grid); }
+.evid-title { font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim); margin-bottom: 5px; }
+.evid-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px; }
+.evid-badge { font-size: 8px; letter-spacing: 0.05em; padding: 1px 5px; border: 1px solid var(--grid); color: var(--text-dim); white-space: nowrap; }
+.evid-badge.warn { border-color: var(--accent-amber); color: var(--accent-amber); }
+.evid-badge.bad { border-color: var(--accent-red); color: var(--accent-red); }
+.evid-cells { display: flex; flex-wrap: wrap; gap: 3px 14px; font-size: 9px; color: var(--text-dim); }
+.evid-cells b { color: var(--text-bright); font-weight: 600; }
+.evid-note { font-size: 9px; color: var(--text-dim); font-style: italic; margin-top: 5px; }
+.eventlog-feed-time { cursor: help; }
+
 
 /* ── Event Log Analysis ────────────────────────────── */
 .eventlog-analysis {
@@ -2680,6 +2692,7 @@
 <!-- Tension Event Log -->
   <div class="panel panel-wide">
   <div class="panel-title">TENSION EVENT LOG</div>
+      <div id="eventlog-identity"></div>
       <div id="eventlog-container">
           <div class="eventlog-no-data">No event log data</div>
       </div>
@@ -3716,7 +3729,7 @@ function renderEventLogAnalysis(state) {
                 var burst = el.feedback_bursts[bi];
                 var startTick = burst.start_tick != null ? burst.start_tick : '?';
                 var bLen = burst.length || 0;
-                html += '<span class="eventlog-burst-badge">T' + startTick + ' (' + bLen + ' events)</span>';
+                html += '<span class="eventlog-burst-badge" title="burst start ordinal \u2014 the event counter, not an agent tick (DEP-025)">E' + startTick + ' (' + bLen + ' events)</span>';
             }
             html += '</div>';
             html += '</div>';
@@ -3764,7 +3777,59 @@ function renderEventLogAnalysis(state) {
     container.innerHTML = html;
 }
 
+function renderEventIdentity(state) {
+    const host = document.getElementById("eventlog-identity");
+    if (!host) return;
+    const el = state && state.event_log;
+    const id = el && el.identity;
+    if (!id) {
+        host.innerHTML = "";
+        return;
+    }
+
+    const badges = [];
+    badges.push(["ORDINAL \u2260 TICK", id.tick_is_event_ordinal ? "warn" : ""]);
+    badges.push([id.has_event_id ? "HAS EVENT ID" : "NO EVENT ID", id.has_event_id ? "" : "warn"]);
+    badges.push([id.has_agent_id ? "HAS AGENT ID" : "NO AGENT ID", id.has_agent_id ? "" : "warn"]);
+    badges.push([id.tick_is_global ? "ORDINAL IS GLOBAL" : "ORDINAL PER-ENGINE", id.tick_is_global ? "bad" : "warn"]);
+    badges.push(["IDENTITY SELF-TEST " + (id.passed ? "PASS" : "FAIL"), id.passed ? "" : "bad"]);
+    if ((id.dropped_before || 0) > 0) {
+        badges.push(["FIFO DROPPED \u00d7" + id.dropped_before, "warn"]);
+    }
+
+    const ratio = (id.events_per_tick === null || id.events_per_tick === undefined)
+        ? "\u2014"
+        : id.events_per_tick.toFixed(2);
+    const cells = [
+        "event ordinal <b>" + (id.max_ordinal || 0) + "</b>",
+        "agent tick <b>" + (id.agent_tick || 0) + "</b>",
+        "ordinals per tick <b>\u00d7" + ratio + "</b>",
+        "event fields <b>" + (id.field_count || 0) + "</b>",
+        "kept <b>" + (id.kept || 0) + " / " + (id.max_events || 0) + "</b>",
+        "dropped before <b>" + (id.dropped_before || 0) + "</b>",
+        "log on by default <b>" + (id.agent_log_off_by_default ? "no" : "yes") + "</b>",
+    ];
+
+    const note = "Each row below reads E&lt;ordinal&gt;: the equilibrium engine's event counter, not the agent tick " +
+        "(DEP-025). The engine increments it once per recorded event and only while a log is attached, so on this " +
+        "agent " + (id.max_ordinal || 0) + " events sit under " + (id.agent_tick || 0) + " ticks \u2014 a join on " +
+        "descriptor.tick is off by \u00d7" + ratio + ". " +
+        (id.has_event_id ? "" : "Events carry no id and ") + (id.has_agent_id ? "" : "no agent id, ") +
+        "and the ordinal is per engine (two agents collide), so a merged log cannot be attributed or replayed. " +
+        "FIFO eviction keeps " + (id.kept || 0) + " of " + (id.total_events || 0) + " recorded.";
+
+    host.innerHTML = '<div class="evid">' +
+        '<div class="evid-title">EVENT IDENTITY \u00b7 DEP-025 (direction 4.1)</div>' +
+        '<div class="evid-badges">' +
+        badges.map(function(b) { return '<span class="evid-badge ' + b[1] + '">' + escapeHtml(String(b[0])) + '</span>'; }).join("") +
+        '</div>' +
+        '<div class="evid-cells">' + cells.map(function(c) { return '<span>' + c + '</span>'; }).join("") + '</div>' +
+        '<div class="evid-note">' + note + '</div>' +
+        '</div>';
+}
+
 function renderEventLog(state) {
+    renderEventIdentity(state);
     const container = document.getElementById("eventlog-container");
     const el = state && state.event_log;
 
@@ -3850,7 +3915,7 @@ function renderEventLog(state) {
             const delta = evt.delta != null ? (evt.delta >= 0 ? '+' : '') + evt.delta.toFixed(3) : '';
 
             html += '<div class="eventlog-feed-row">';
-            html += '<span class="eventlog-feed-time">T' + tick + '</span>';
+            html += '<span class="eventlog-feed-time" title="E' + tick + ' is the engine\'s event ordinal, not the agent tick (DEP-025)">E' + tick + '</span>';
             html += '<span class="eventlog-feed-type type-' + evtType + '">' + evtType.replace(/_/g, ' ') + '</span>';
             html += '<span class="eventlog-feed-axis">' + escapeHtml(axis) + '</span>';
             html += '<span class="eventlog-feed-delta">' + delta + '</span>';

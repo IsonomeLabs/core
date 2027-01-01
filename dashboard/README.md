@@ -241,6 +241,55 @@ self-test PASS (a `store(now=t0)` entry is born at t0; recall at t0+3 h stamps
 11800, not wall; a default recall still wall-stamps; a default `store()` is
 still born at wall; a backwards clock moves the anchor).
 
+#### Event identity: the log's `tick` is an event ordinal (DEP-025)
+
+Research direction 4.1 (`content/systems/distributed-systems-architecture.md`
+§4) measured what the tension event log is: `TensionEvent` has the 8 fields
+`axis_id, confidence, delta, event_type, position_after, position_before,
+source_pillar, tick` and **no event id and no agent id**; the ordinal is per
+engine (two agents both record 1…N, so a merged log cannot be attributed or
+replayed); FIFO eviction drops the oldest with no `dropped_before` offset; and
+`event.tick` is the engine's *event* counter — `EquilibriumEngine._tick`
+increments once per recorded event and only while a log is attached, so a
+fresh agent reads 0 and 10 agent ticks × 8 axes record 80. This dashboard is
+the only producer of a log in the tree (`LiveAgent` attaches
+`TensionEventLog()`), and the recent-events feed used to print each row as
+`T<n>`, which reads as the agent tick at a glance.
+
+The EVENT IDENTITY block above the feed makes the distinction explicit:
+
+- **Badges**: `ORDINAL ≠ TICK`, `NO EVENT ID`, `NO AGENT ID`,
+  `ORDINAL PER-ENGINE`, `IDENTITY SELF-TEST PASS` / `FAIL`, and `FIFO DROPPED
+  ×N` only when the live log has actually evicted.
+- **Cells**: `event ordinal` (`max` of the recorded ticks, == `engine._tick`),
+  `agent tick` (`agent.tick_count`), `ordinals per tick` (their ratio — 2.2 on
+  the live demo agent, whose tick applies 1–3 feedbacks), `event fields`,
+  `kept N / max`, `dropped before` (`total_events − kept` — the offset the log
+  itself does not report) and `log on by default` (no: a fresh `IsonomeAgent`
+  has `engine.event_log is None` and ordinal 0).
+- **Self-test** (behavioural, on throwaway agents, cached per process): a fresh
+  agent has no log and a zero ordinal; 8 feedbacks on 8 axes with *no* agent
+  tick leave the ordinal at 8 while `agent.tick_count` stays 0
+  (`ordinal_counts_events`); the event fields carry no id / agent id (the check
+  is field-driven, so adding one flips the cell); two engines collide on
+  ordinal 1 (`tick_is_global` false); a `max_events=5` log that records 8
+  events keeps 5 with `dropped_before == 3`.
+- **Feed rows read `E<n>`** (not `T<n>`) with a tooltip naming the engine's
+  event ordinal; burst badges read `E<start>`. The feedback timeline above
+  still buckets by the same ordinal — it is a density view, not a tick axis:
+  read it against `E`, never against the header's tick counter.
+
+State block: `state["event_log"]["identity"]` — `fields`, `field_count`,
+`has_event_id`, `has_agent_id`, `tick_is_event_ordinal`, `tick_is_global`,
+`agent_log_off_by_default`, `engine_ordinal`, `max_ordinal`, `agent_tick`,
+`ordinal_equals_agent_tick` (a measurement: true when one event per tick),
+`events_per_tick`, `total_events`, `kept`, `max_events`, `dropped_before`,
+`self_test`, `passed`. Measured on the live demo agent after 10 ticks: 8 fields,
+`max_ordinal` 22, `agent_tick` 10, `events_per_tick` 2.2, `dropped_before` 0,
+self-test PASS. Nothing is fixed in the framework yet — DEP-025 is open in
+`dependency-tracker.md`; when `event_id` / `agent_id` / `agent_tick` land, the
+badges flip by themselves.
+
 ### 🎯 Calibration
 Confidence calibration metrics: ECE, Bias, MCE, and total predictions.
 Task type homeostasis profile count.

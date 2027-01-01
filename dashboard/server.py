@@ -414,6 +414,180 @@ def _mneme_clock_state(mm: Any, *, now: float | None = None) -> dict[str, Any]:
     }
 
 
+# ── Event identity: the log's tick is an event ordinal (DEP-025) ───────
+#
+# Research direction 4.1 (``content/systems/distributed-systems-architecture.md``
+# §4) measured the event log's identity surface: ``TensionEvent`` has 8 fields
+# and no event id and no agent id, and ``event.tick`` is the engine's *event*
+# counter, not the agent tick.  ``EquilibriumEngine._tick`` increments once per
+# *recorded event* and only inside ``if self._event_log is not None`` branches,
+# so a fresh agent's counter is 0 and the same agent ticked 10 times with 8
+# axes records ordinals up to 80.  This dashboard is the only producer of an
+# event log in the tree (``LiveAgent`` attaches ``TensionEventLog()``), so the
+# recent-events feed is the one place where "T10" can be read as a tick when it
+# is the 10th event.
+#
+# The self-test measures the contract on throwaway engines (cached per
+# process); ``_event_identity_state`` adds this agent's live numbers so the
+# ordinals/agent-tick ratio is the reader's own, not a worked example.
+
+#: Field names that would carry an event identity if the log had one.
+EVENT_ID_FIELD_NAMES = ("event_id", "id", "seq", "sequence", "sequence_no")
+#: Field names that would carry the recording agent's identity.
+EVENT_AGENT_ID_FIELD_NAMES = ("agent_id", "agent", "agent_name")
+
+_EVENT_IDENTITY_SELF_TEST_CACHE: dict[str, Any] | None = None
+
+
+def _fresh_agent(name: str = "identity-probe") -> IsonomeAgent:
+    """A bare real agent — the fixture the self-test compares against."""
+    return IsonomeAgent(
+        name=name,
+        cognition=CognitionPillar(),
+        praxis=PraxisPillar(),
+        mneme=MnemePillar(),
+    )
+
+
+def _event_identity_self_test(refresh: bool = False) -> dict[str, Any]:
+    """Measure the event log's identity contract (DEP-025) on a throwaway agent.
+
+    Every cell asserts behaviour, not a signature:
+    * a fresh agent has no log and its ordinal is 0 (``agent_log_off_by_default``);
+    * 8 feedbacks on 8 axes with *no* agent tick leave the ordinal at 8 while
+      ``agent.tick_count`` stays 0 (``ordinal_counts_events``) — so ``event.tick``
+      is an event counter;
+    * the event fields carry no event id and no agent id;
+    * two engines each record and their ordinals collide (``tick_is_global`` is
+      False): the ordinal is per-engine, nothing to join on across agents;
+    * a bounded log evicts the oldest silently with no ``dropped_before``.
+    """
+    global _EVENT_IDENTITY_SELF_TEST_CACHE
+    if _EVENT_IDENTITY_SELF_TEST_CACHE is not None and not refresh:
+        return _EVENT_IDENTITY_SELF_TEST_CACHE
+
+    from isonome.types import Feedback, Pillar
+
+    res: dict[str, Any] = {}
+
+    # ── a fresh agent: no log, ordinal 0 ──────────────────────────────
+    fresh = _fresh_agent()
+    res["agent_log_off_by_default"] = bool(
+        fresh.engine.event_log is None and int(getattr(fresh.engine, "_tick", 0)) == 0
+    )
+
+    # ── ordinal counts events, not ticks ──────────────────────────────
+    live = _fresh_agent("identity-live")
+    live.engine._event_log = TensionEventLog(max_events=100_000)
+    axis_ids = sorted(live.engine._axes.keys())
+    for i, axis_id in enumerate(axis_ids):
+        live.engine.apply_feedback(
+            Feedback(
+                source=Pillar.COGNITION,
+                tension_axis_id=axis_id,
+                signal=0.1 if i % 2 == 0 else -0.1,
+                reason="event identity self-test",
+            )
+        )
+    events = live.engine.event_log.events()
+    res["axes"] = len(axis_ids)
+    res["ordinal_after_feedbacks"] = int(live.engine._tick)
+    res["agent_tick_after_feedbacks"] = int(live.tick_count)
+    res["ordinal_counts_events"] = bool(
+        live.engine._tick == len(axis_ids) and live.tick_count == 0 and len(events) == len(axis_ids)
+    )
+    res["event_fields"] = sorted(events[0].to_dict()) if events else []
+    res["has_event_id"] = any(f in res["event_fields"] for f in EVENT_ID_FIELD_NAMES)
+    res["has_agent_id"] = any(f in res["event_fields"] for f in EVENT_AGENT_ID_FIELD_NAMES)
+
+    # ── the ordinal is per engine: two logs collide ───────────────────
+    other = _fresh_agent("identity-other")
+    other.engine._event_log = TensionEventLog(max_events=100_000)
+    other.engine.apply_feedback(
+        Feedback(
+            source=Pillar.PRAXIS,
+            tension_axis_id=axis_ids[0],
+            signal=0.2,
+            reason="event identity self-test (second engine)",
+        )
+    )
+    mine = {e.tick for e in events}
+    theirs = {e.tick for e in other.engine.event_log.events()}
+    res["ordinal_collides_across_engines"] = bool(mine & theirs)
+    res["tick_is_global"] = not bool(mine & theirs)
+
+    # ── FIFO eviction is silent ───────────────────────────────────────
+    small = TensionEventLog(max_events=5)
+    template = events[0]
+    for i in range(8):
+        small.record(
+            event_type=template.event_type,
+            axis_id=template.axis_id,
+            source_pillar=template.source_pillar,
+            position_before=0.0,
+            position_after=0.0,
+            delta=0.0,
+            confidence=1.0,
+            tick=i + 1,
+        )
+    res["fifo_keeps"] = len(small.events())
+    res["fifo_total"] = small.total_events
+    res["fifo_dropped_before"] = max(0, small.total_events - len(small.events()))
+    res["fifo_drops_silently"] = bool(
+        res["fifo_keeps"] == 5 and res["fifo_total"] == 8 and res["fifo_dropped_before"] == 3
+    )
+
+    res["passed"] = bool(
+        res["agent_log_off_by_default"]
+        and res["ordinal_counts_events"]
+        and not res["has_event_id"]
+        and not res["has_agent_id"]
+        and res["ordinal_collides_across_engines"]
+        and res["fifo_drops_silently"]
+    )
+    _EVENT_IDENTITY_SELF_TEST_CACHE = res
+    return res
+
+
+def _event_identity_state(agent: Any, el: Any) -> dict[str, Any]:
+    """This agent's event-identity numbers + the cached contract self-test.
+
+    ``max_ordinal`` is the engine's event counter, ``agent_tick`` is
+    ``agent.tick_count`` — the two the feed must not conflate.  ``dropped_before``
+    is the FIFO offset the log does not report: ``total_events - len(events)``.
+    """
+    st = _event_identity_self_test()
+    events = el.events() if el is not None else []
+    live_fields = sorted(events[-1].to_dict()) if events else list(st.get("event_fields") or [])
+    ordinals = [int(e.tick) for e in events]
+    engine = getattr(agent, "engine", None)
+    engine_ordinal = int(getattr(engine, "_tick", 0) or 0)
+    max_ordinal = max(ordinals) if ordinals else 0
+    agent_tick = int(getattr(agent, "tick_count", 0) or 0)
+    total = int(getattr(el, "total_events", 0) or 0) if el is not None else 0
+    kept = len(events)
+    return {
+        "fields": live_fields,
+        "field_count": len(live_fields),
+        "has_event_id": any(f in live_fields for f in EVENT_ID_FIELD_NAMES),
+        "has_agent_id": any(f in live_fields for f in EVENT_AGENT_ID_FIELD_NAMES),
+        "tick_is_event_ordinal": True,
+        "tick_is_global": bool(st.get("tick_is_global", False)),
+        "agent_log_off_by_default": bool(st.get("agent_log_off_by_default", False)),
+        "engine_ordinal": engine_ordinal,
+        "max_ordinal": max_ordinal,
+        "agent_tick": agent_tick,
+        "ordinal_equals_agent_tick": bool(agent_tick and max_ordinal == agent_tick),
+        "events_per_tick": round(max_ordinal / agent_tick, 2) if agent_tick else None,
+        "total_events": total,
+        "kept": kept,
+        "max_events": int(getattr(el, "max_events", 0) or 0) if el is not None else 0,
+        "dropped_before": max(0, total - kept),
+        "self_test": st,
+        "passed": bool(st.get("passed", False)),
+    }
+
+
 # ── Safety envelope: boundedness by the clamp (direction 6, DEP-018) ──
 
 #: |position| at/above this counts as sitting on the clamp wall.
@@ -1190,6 +1364,10 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
             "dominant_feedback_source": dominant_feedback_source,
             "convergence_from_events": convergence_from_events,
             "cross_pillar_conflicts": cross_pillar_conflicts,
+            # DEP-025: what the recorded `tick` actually is (an event ordinal,
+            # not the agent tick), what identity the events lack, and the FIFO
+            # offset the log does not report.
+            "identity": _event_identity_state(agent, el),
         }
 
     # Health score (composite diagnostic)
