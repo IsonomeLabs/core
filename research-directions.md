@@ -32,14 +32,6 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-10. **Temporal credit assignment across ticks** — every feedback carries a
-    `signal` and a `confidence`, and is applied to an axis in the tick it
-    arrives; but an outcome (execution success, recall hit, GC effectiveness)
-    is observed ticks later. Does anything in the framework attribute an
-    outcome to the feedback that caused it more than one tick earlier? Measure
-    the lag between a signal and the observable it was supposed to move, and
-    whether the adaptive rules (damping, threshold, risk cutoff) read a
-    delayed or an immediate error.
 11. **Cross-pillar arbitration on a shared axis** — three pillars can push the
     same tension axis in the same tick (`signal`, `confidence`, `source`).
     What is the composition rule (sum, last-writer, confidence-weighted), is
@@ -176,6 +168,39 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   durable / derived / referenced classes + a read-only `ResumeReport`
   (`written`, `dropped`, `unbound`, `context_lost`); registers DEP-033..037.
   24 sources.
+
+### 10. Temporal Credit Assignment Across Ticks — 2027-01-01
+- **Findings**: research/credit-assignment-across-ticks.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: `_process_execution_outcomes()` reads `praxis.last_report` every
+  tick and never consumes it: one 5-action success is re-credited on every tick
+  until the next execution replaces the report. Measured — 3 `adjust_default`
+  writes, 2 calibrator records and 1 task-type observation per idle tick, a **21×
+  credit multiplier at 20 idle ticks**, and one success driving `verify_execute`'s
+  set point 0 → **+1.0 (the clip) in 55 idle ticks** (`autonomy_safety` +0.18,
+  `explore_exploit` +0.15 in 20). The two channels from one outcome arrive on
+  different ticks: the axis position moves 1 tick after the execution (Feedback is
+  drained at step 1 of the next tick), the set point moves in the execution tick
+  (step 5), and the snapshot returned by `tick()` is taken at step 2 — so it shows
+  the pre-outcome set point (`−0.400` vs engine `−0.391`). The calibrator's
+  "prediction" is the outcome reflected back:
+  `record(success_rate, True)` + `calibrate(success_rate, success_rate >= 0.8)`,
+  so an all-failing batch writes `(0.0, True)` **and** `(0.0, False)` to the same
+  calibrator in the same tick (bin 0.0: count 2, accuracy 0.5; ECE 0.47, bias
+  +0.29). `ExecutionReport` has no predicted-confidence field; the honest channel
+  (`CognitionPillar`'s `evaluate_result`) has **0 production emitters**; and the
+  calibration channel is gated on `total_predictions > 0`, so a cold agent's
+  calibrator receives **0 predictions forever** while its defaults drift. The
+  adaptive controllers are clocked by feedback events: damping boosted to 0.95
+  stays at 0.95 through 50 silent ticks and needs 22 stable feedback events to
+  return to base; a 0.01 cooldown multiplier stays at 0.01 through silence and
+  resets only after 6 feedback events on another axis (correcting DEP-031's
+  "6 silent ticks" to "6 events elsewhere"). The task-type profile turns one
+  outcome into 41 observations, converges at obs 3 (ratio 0.01139) and flips
+  back out of convergence at idle tick 13 (0.056949) as the drift outgrows the
+  0.05 test. Proposes a `report_id` consume-once marker, a plan-time
+  `predicted_confidence` on the report (wiring `evaluate_result`), and the agent
+  tick as the controllers' clock; registers DEP-041..043. 21 sources.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
