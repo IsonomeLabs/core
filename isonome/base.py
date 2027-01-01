@@ -115,12 +115,31 @@ class BasePillar(PillarProtocol, abc.ABC):
 	def initialize(self, agent_state: AgentState) -> None:
 		"""Called once when the agent boots."""
 		if self._initialized:
+			# A pillar rebuilt by restore() is already initialized but has no
+			# bound AgentState; bind it without re-running _on_initialize, which
+			# would rebuild the subsystems and discard what restore() recovered
+			# (DEP-035).
+			if self._state is None:
+				self._state = agent_state
 			logger.warning(f"{self.name}: already initialized")
 			return
 		self._state = agent_state
 		self._on_initialize(agent_state)
 		self._initialized = True
 		logger.info(f"{self.name}: initialized (pillar={self.pillar})")
+
+	def mark_restored(self) -> None:
+		"""Mark the pillar as ready after a restore() built its subsystems.
+
+		``restore()`` reconstructs attention, reasoning, orchestrator and
+		mneme directly from the payload.  Without this call the pillar still
+		reports ``initialized == False``, so the natural ``from_dict() ->
+		start()`` sequence re-runs ``_on_initialize`` and replaces the
+		recovered subsystems with fresh ones (DEP-035).  After this call,
+		``initialize()`` only binds the AgentState and returns.
+		"""
+		self._initialized = True
+		logger.info(f"{self.name}: restored (pillar={self.pillar})")
 
 	def receive_signal(self, signal: Signal) -> None:
 		"""Queue a signal for processing."""

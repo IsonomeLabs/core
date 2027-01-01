@@ -482,6 +482,17 @@ class PraxisPillar(BasePillar):
         from isonome import SERIALIZATION_SCHEMA_VERSION
 
         result = self.orchestrator.to_dict()
+        # DEP-036: the confidence calibrator is owned by Cognition and is not
+        # serialized with Praxis.  Record whether this pillar (or its
+        # delegation gate) held a reference to one so IsonomeAgent.from_dict
+        # can re-attach it — or leave an unwired pillar unwired — instead of
+        # guessing.
+        gate = getattr(self.orchestrator, "_delegation_gate", None)
+        calibrator_wired = (
+            self._confidence_calibrator is not None
+            or getattr(self.orchestrator, "_confidence_calibrator", None) is not None
+            or (gate is not None and getattr(gate, "_calibrator", None) is not None)
+        )
         # Layer pillar config on top of orchestrator state
         result["_pillar_config"] = {
             "name": self.name,
@@ -489,6 +500,7 @@ class PraxisPillar(BasePillar):
             "has_executor_fn": self._executor_fn is not None,
             "has_validator_fn": self._validator_fn is not None,
             "has_approve_fn": self._approve_fn is not None,
+            "has_calibrator_reference": calibrator_wired,
             "default_retry_policy": (
                 {
                     "max_retries": self._default_retry.max_retries,
@@ -557,6 +569,9 @@ class PraxisPillar(BasePillar):
 
         # Restore momentum modulations counter
         self._momentum_modulations = int(data.get("momentum_modulations", 0))
+        # DEP-035: restored subsystems are live — do not let a later
+        # initialize() rebuild them from scratch.
+        self.mark_restored()
 
     @property
     def last_report(self) -> ExecutionReport | None:

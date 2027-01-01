@@ -605,6 +605,9 @@ class CognitionPillar(BasePillar):
         result: dict[str, Any] = {
             "context_added": self._context_added,
             "tasks_reasoned": self._tasks_reasoned,
+            # Drives auto-GC scheduling; reported by stats() but was never
+            # written, so it reset to 0 on resume.
+            "ticks_without_gc": self._ticks_without_gc,
             "token_capacity": self._token_capacity,
             "compress_ratio": self._compress_ratio,
             "auto_gc": self._auto_gc,
@@ -685,6 +688,7 @@ class CognitionPillar(BasePillar):
         # Restore scalar state
         self._context_added = int(data.get("context_added", 0))
         self._tasks_reasoned = int(data.get("tasks_reasoned", 0))
+        self._ticks_without_gc = int(data.get("ticks_without_gc", 0))
         self._token_capacity = int(data.get("token_capacity", 128_000))
         self._compress_ratio = float(data.get("compress_ratio", 0.20))
         self._auto_gc = bool(data.get("auto_gc", True))
@@ -776,6 +780,9 @@ class CognitionPillar(BasePillar):
             f"reasoning={'yes' if self.reasoning else 'no'}, "
             f"metacognition_trials={self.metacognition.trials}"
         )
+        # DEP-035: the subsystems above were rebuilt from the payload, so a
+        # later initialize() must not re-run _on_initialize and discard them.
+        self.mark_restored()
 
     # ── Properties ──────────────────────────────────────────────────
 

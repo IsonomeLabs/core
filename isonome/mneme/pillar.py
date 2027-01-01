@@ -449,3 +449,6 @@ class MnemePillar(BasePillar):
 
         # Restore momentum modulations counter
         self._momentum_modulations = int(data.get("momentum_modulations", 0))
+        # DEP-035: restored subsystems are live — do not let a later
+        # initialize() rebuild them from scratch.
+        self.mark_restored()

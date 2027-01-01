@@ -472,6 +472,9 @@ class IsonomeAgent:
             "engine": self.engine.to_dict(),
             "task_type_homeostasis": self._task_type_homeostasis.to_dict(),
             "current_task_type": self._current_task_type,
+            # DEP-037: lifecycle is agent state, not derived — a restored
+            # agent must not report ``created`` when it was ``idle``.
+            "lifecycle": self.state.lifecycle.value,
             "tick_count": self._tick_count,
             "signals_sent": self._signals_sent,
             "feedback_applied": self._feedback_applied,
@@ -586,6 +589,24 @@ class IsonomeAgent:
         agent._signals_sent = int(data.get("signals_sent", 0))
         agent._feedback_applied = int(data.get("feedback_applied", 0))
 
+        # DEP-037: restore lifecycle. Payloads without the key (older writers)
+        # keep the constructor default, ``created``.
+        lifecycle_raw = data.get("lifecycle")
+        if lifecycle_raw is not None:
+            try:
+                restored_lifecycle = AgentLifecycle(str(lifecycle_raw))
+            except ValueError:
+                logger.warning(
+                    f"Unknown lifecycle {lifecycle_raw!r} in payload; "
+                    "restoring as idle"
+                )
+                restored_lifecycle = AgentLifecycle.IDLE
+            # A checkpoint of a stopped agent is being resumed, not stopped:
+            # TERMINATED has no meaning for a deserialised agent.
+            if restored_lifecycle is AgentLifecycle.TERMINATED:
+                restored_lifecycle = AgentLifecycle.IDLE
+            agent.state.lifecycle = restored_lifecycle
+
         # DEP-025: the restored engine may have been rebuilt from a payload
         # with no attribution; rebind this agent's id and its current tick.
         agent.engine.set_event_attribution(
@@ -640,6 +661,17 @@ class IsonomeAgent:
         if agent._cognition is not None and agent._mneme is not None:
             agent._cognition._engine = agent.engine
             agent._cognition._mneme_pillar = agent._mneme
+
+        # DEP-036: Praxis's safety gate and delegation gate use Cognition's
+        # confidence calibrator, which Cognition owns and cannot be serialized
+        # with Praxis.  Re-attach it when the payload records that Praxis was
+        # wired to one; an unwired pillar stays unwired (no invented calibrator).
+        if agent._cognition is not None and agent._praxis is not None:
+            reasoning = getattr(agent._cognition, "reasoning", None)
+            calibrator = getattr(reasoning, "calibrator", None)
+            praxis_config = (data.get("praxis") or {}).get("_pillar_config") or {}
+            if calibrator is not None and praxis_config.get("has_calibrator_reference"):
+                agent._praxis.set_confidence_calibrator(calibrator)
 
         # Bind all restored pillars to the restored engine so they
         # receive auto-sync equilibrium views on each process_queued()
