@@ -360,6 +360,8 @@ def scaffold_cell() -> dict[str, Any]:
                 last = [ln for ln in default_proc.stderr.strip().splitlines() if ln.strip()][-1:]
                 default_err = last[0] if last else "nonzero exit"
 
+            from isonome.core.config import SomaConfig
+
             return {
                 "init_exit_code": result.exit_code,
                 "files_created": len(files),
@@ -375,7 +377,8 @@ def scaffold_cell() -> dict[str, Any]:
                 "scaffold_test_summary": summary,
                 "zero_config_agent_constructs": default_proc.returncode == 0,
                 "zero_config_agent_error": default_err,
-                "default_config_urdf_path_repr": "'' (SomaConfig.urdf_path default) -> Path('') == '.'",
+                "default_config_urdf_path_repr": (
+                    f"{SomaConfig().urdf_path!r} (SomaConfig.urdf_path default)"),
             }
         finally:
             os.chdir(cwd)

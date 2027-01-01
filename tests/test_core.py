@@ -168,7 +168,8 @@ class TestCortexConfig:
 class TestSomaConfig:
     def test_defaults(self):
         c = SomaConfig()
-        assert c.urdf_path == ""
+        # DEP-045: no body declared until soma.urdf_path is set
+        assert c.urdf_path is None
         assert c.kernel_path is None
 
 

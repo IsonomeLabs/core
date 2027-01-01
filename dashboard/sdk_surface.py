@@ -22,8 +22,10 @@ Defect flags (True = defect present, matching the dashboard's other panels):
 
   DEP-044  an undeclared name at module scope, or a public module whose
            closure needs one.
-  DEP-045  ``SomaConfig.urdf_path = ""`` is ``Path("") == "."``, and the
-           ``init`` scaffold names ``urdf/robot.urdf`` without creating it.
+  DEP-045  RESOLVED (iteration-057): ``SomaConfig.urdf_path`` defaults to
+           ``None`` (no body declared) and the ``init`` scaffold writes
+           ``urdf/robot.urdf``; the flag fires again if the default reverts to
+           a string that is not a file or the scaffold stops writing the URDF.
   DEP-046  no entry-point group declared, ``layers_dir`` read by nothing but
            the config file that defines it.
   DEP-047  more than one version literal, no stability doc, no CI workflow.
@@ -280,7 +282,11 @@ def _subpackages(pkg: Path) -> list[str]:
 
 
 def _soma_urdf_default(pkg: Path) -> tuple[bool, str | None]:
-    """(`urdf_path` default is `""`, the literal or None)."""
+    """(default is the ``""`` directory trap, the literal string or None).
+
+    ``None`` is the post-DEP-045 default: no body declared until
+    ``soma.urdf_path`` is set.
+    """
     path = pkg / "core" / "config.py"
     if not path.exists():
         return False, None

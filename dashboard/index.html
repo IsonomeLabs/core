@@ -2482,8 +2482,8 @@
       <span title="isonome/py.typed marker">PY.TYPED: <strong id="sdk-pytyped">--</strong></span>
       <span title="[project.entry-points] groups — a config key no plugin can register against is not an extension point">ENTRY-POINT GROUPS: <strong id="sdk-epgroups">0</strong></span>
       <span title="files that mention layers_dir (the first is the config that declares it)">LAYERS_DIR READERS: <strong id="sdk-layers">--</strong></span>
-      <span title="SomaConfig.urdf_path default — Path('') is '.'">URDF DEFAULT: <strong id="sdk-urdf">--</strong></span>
-      <span title="files the init scaffold writes; DEP-045 is that its config names urdf/robot.urdf and it creates no urdf dir">SCAFFOLD FILES: <strong id="sdk-scaffold">0</strong></span>
+      <span title="SomaConfig.urdf_path default — None means no body declared; a '' default is Path('') == '.'">URDF DEFAULT: <strong id="sdk-urdf">--</strong></span>
+      <span title="files the init scaffold writes; DEP-045 (resolved) was that its config named urdf/robot.urdf and it created no urdf dir">SCAFFOLD FILES: <strong id="sdk-scaffold">0</strong></span>
     </div>
     <div class="fleet-table-wrap">
       <table class="fleet-table" id="sdk-table">
@@ -5561,8 +5561,9 @@ function renderSdkSurface(state) {
   put("sdk-epgroups", (ext.entry_point_groups || []).length);
   put("sdk-layers", (ext.layers_dir_readers || []).length + " (" +
     (ext.layers_dir_references || 0) + " refs)");
-  put("sdk-urdf", JSON.stringify(sc.soma_urdf_default === undefined ? "--" : sc.soma_urdf_default) +
-    (sc.urdf_default_is_directory ? " \u2192 '.'" : ""));
+  put("sdk-urdf", sc.soma_urdf_default === undefined ? "--" :
+    (sc.soma_urdf_default === null ? "unset (None)" :
+      JSON.stringify(sc.soma_urdf_default) + (sc.urdf_default_is_directory ? " \u2192 '.'" : "")));
   put("sdk-scaffold", sc.file_count || 0);
 
   const blocked = Object.keys(s.blocked || {});

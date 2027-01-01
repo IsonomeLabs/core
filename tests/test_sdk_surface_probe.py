@@ -66,9 +66,9 @@ class TestCellANamespace:
 
     def test_package_contains_far_more_than_it_exports(self, a):
         assert a["python_files"] == 107
-        assert a["public_classes"] == 233
+        assert a["public_classes"] == 234
         assert a["public_functions"] == 28
-        assert a["docstring_coverage"] == pytest.approx(0.8697, abs=1e-4)
+        assert a["docstring_coverage"] == pytest.approx(0.8702, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [
@@ -138,7 +138,8 @@ class TestCellCQuickstart:
     def test_documented_agent_call_fails_on_the_missing_urdf(self, c):
         assert c["appconfig_from_readme_constructs"] is True
         assert c["agent_from_readme_constructs"] is False
-        assert c["agent_from_readme_error"] == "FileNotFoundError"
+        # DEP-045: a named error whose message names soma.urdf_path
+        assert c["agent_from_readme_error"] == "MissingURDFError"
 
     def test_pypi_does_not_serve_the_package_yet(self, c):
         if c["pypi_published"] is None:
@@ -152,25 +153,27 @@ class TestCellCQuickstart:
 
 
 class TestCellDScaffold:
-    """`isonome init` writes a project whose own test fails."""
+    """`isonome init` writes a project that resolves (DEP-045 fixed)."""
 
-    def test_init_creates_eleven_files(self, d):
+    def test_init_creates_twelve_files(self, d):
         assert d["init_exit_code"] == 0
-        assert d["files_created"] == 11
+        assert d["files_created"] == 12
+        assert "urdf/robot.urdf" in d["file_list"]
 
-    def test_config_references_a_urdf_directory_the_scaffold_never_creates(self, d):
+    def test_config_references_a_urdf_the_scaffold_writes(self, d):
         assert d["config_urdf_path"] == "urdf/robot.urdf"
-        assert d["config_urdf_target_exists"] is False
-        assert "urdf" not in d["directories_created"]
+        assert d["config_urdf_target_exists"] is True
+        assert "urdf" in d["directories_created"]
 
-    def test_scaffold_test_fails_out_of_the_box(self, d):
+    def test_scaffold_test_passes_out_of_the_box(self, d):
         assert d["scaffold_test_uses_zero_config"] is True
-        assert d["scaffold_test_exit_code"] == 1
-        assert "failed" in d["scaffold_test_summary"]
+        assert d["scaffold_test_exit_code"] == 0
+        assert "passed" in d["scaffold_test_summary"]
 
-    def test_zero_config_agent_raises_isadirectoryerror(self, d):
-        assert d["zero_config_agent_constructs"] is False
-        assert d["zero_config_agent_error"].startswith("IsADirectoryError")
+    def test_zero_config_agent_constructs(self, d):
+        assert d["zero_config_agent_constructs"] is True
+        assert d["zero_config_agent_error"] is None
+        assert d["default_config_urdf_path_repr"] == "None (SomaConfig.urdf_path default)"
 
     def test_four_layer_templates_are_scaffolded(self, d):
         assert len(d["scaffold_layer_templates"]) == 4

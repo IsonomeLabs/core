@@ -10,14 +10,17 @@ scaffold writes, what can be extended, and how stable the version is.
            third-party imports of each public module plus everything it
            transitively reaches inside isonome — and it can fail again: a
            module-scope ``import torch`` on a public path drops the closure.
-  DEP-045  OPEN: SomaConfig.urdf_path defaults to "" (Path("") is ".") and the
-           init scaffold names urdf/robot.urdf without creating it.
+  DEP-045  RESOLVED (iteration-057): SomaConfig.urdf_path defaults to None
+           (no body declared; MissingURDFError names the key) and the init
+           scaffold writes urdf/robot.urdf.  The panel measures both: the
+           default literal and whether the scaffold's INIT_FILES carry a
+           urdf/ entry.
   DEP-046  OPEN: no entry-point group, layers_dir read by nothing but config.
   DEP-047  OPEN: version literals 0.2.0 / 0.1.0, no stability doc, no CI.
 
 The static numbers are pinned against the subprocess probe
 (``examples/sdk_surface_probe.py``): the same 13 modules, the same namespace
-counts (107 files, 233 classes, 28 functions, 0.8697 docstring coverage).
+counts (107 files, 234 classes, 28 functions, 0.8702 docstring coverage).
 """
 
 from __future__ import annotations
@@ -218,9 +221,9 @@ class TestOtherSurfaces:
     def test_namespace_counts_match_the_probe(self, sdk):
         ns = sdk["namespace"]
         assert ns["python_files"] == 107
-        assert ns["public_classes"] == 233
+        assert ns["public_classes"] == 234
         assert ns["public_functions"] == 28
-        assert ns["docstring_coverage"] == pytest.approx(0.8697, abs=1e-4)
+        assert ns["docstring_coverage"] == pytest.approx(0.8702, abs=1e-4)
         assert ns["top_level_exports"] == ["SERIALIZATION_SCHEMA_VERSION"]
         assert ns["top_level_has_all"] is False
 
@@ -230,14 +233,14 @@ class TestOtherSurfaces:
         assert all(v["present"] for v in ep["agent_entry_points"].values())
         assert ep["reachable_from_top_level"] == []
 
-    def test_scaffold_names_a_urdf_it_does_not_create(self, sdk):
+    def test_scaffold_writes_the_urdf_and_default_is_none(self, sdk):
         sc = sdk["scaffold"]
-        assert sc["soma_urdf_default"] == ""
-        assert sc["urdf_default_is_directory"] is True
+        assert sc["soma_urdf_default"] is None
+        assert sc["urdf_default_is_directory"] is False
         assert sc["urdf_mentioned_in_scaffold"] is True
-        assert sc["urdf_dir_created"] is False
-        assert sc["file_count"] == 10
-        assert sdk["flags"]["dep045"] is True
+        assert sc["urdf_dir_created"] is True
+        assert sc["file_count"] == 11
+        assert sdk["flags"]["dep045"] is False
 
     def test_layers_dir_is_declared_but_unread(self, sdk):
         ext = sdk["extension"]
@@ -367,19 +370,20 @@ class TestRender:
         assert "isonome.types" in out["tbody"]
         assert "IMPORT" in out["tbody"]
 
-    def test_dep044_cleared_and_three_open_chips(self, live_payload):
+    def test_dep044_and_dep045_cleared_two_open_chips(self, live_payload):
         out = _render(live_payload)
         assert "CLEAR \u00b7 DEP-044" in out["flags"]
-        assert "DEP-045" in out["flags"]
+        assert "CLEAR \u00b7 DEP-045" in out["flags"]
+        assert "CLEAR \u00b7 DEP-046" not in out["flags"]
         assert "DEP-046" in out["flags"]
         assert "DEP-047" in out["flags"]
-        assert out["flags"].count("credit-flag-clear") == 1
-        assert out["flags"].count("credit-flag-active") == 3
+        assert out["flags"].count("credit-flag-clear") == 2
+        assert out["flags"].count("credit-flag-active") == 2
 
-    def test_warnings_name_the_three_open_defects(self, live_payload):
+    def test_warnings_name_the_two_open_defects(self, live_payload):
         out = _render(live_payload)
         assert out["warningDisplay"] == "block"
-        assert "DEP-045" in out["warning"]
+        assert "DEP-045" not in out["warning"]
         assert "DEP-046" in out["warning"]
         assert "DEP-047" in out["warning"]
         assert "INSTALL CLOSURE" not in out["warning"]
@@ -392,7 +396,7 @@ class TestRender:
     def test_namespace_row(self, live_payload):
         out = _render(live_payload)
         assert out["files"] == "107"
-        assert out["classes"] == "233"
+        assert out["classes"] == "234"
         assert out["funcs"] == "28"
         assert out["doc"] == "87%"
         assert out["exports"] == "SERIALIZATION_SCHEMA_VERSION"
@@ -410,8 +414,8 @@ class TestRender:
         assert out["pytyped"] == "NO"
         assert out["epgroups"] == "0"
         assert out["layers"] == "1 (1 refs)"
-        assert out["urdf"] == "\"\" \u2192 '.'"
-        assert out["scaffold"] == "10"
+        assert out["urdf"] == "unset (None)"
+        assert out["scaffold"] == "11"
 
     def test_blocked_public_module_renders_the_defect(self, live_payload):
         payload = json.loads(json.dumps(live_payload))
