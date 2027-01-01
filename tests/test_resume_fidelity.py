@@ -5,11 +5,16 @@ resumed with identical state — no learning lost".  A JSON round-trip in fact
 keeps the *counters* and drops the *working state* they describe: the
 attention registry is emptied (utilization 0 while ``chunks_active`` in the
 payload says 9), the token-frequency model that surprisal is computed from is
-reset (an identical string scores 3.79 before and 3.0 after), the reasoning
+reset (an identical string scores 3.79 before and 3.0 after), and the reasoning
 ledger is zeroed although ``RecursiveReasoningEngine.to_dict`` exists and is
-never called, the lifecycle regresses to ``created``, and ``start()`` on the
-restored agent re-runs ``_on_initialize`` and wipes the attention calibration
-and calibrator that ``restore()`` had just recovered.
+never called.
+
+Fixed since the audit (DEP-035..037): ``restore()`` now marks a pillar
+initialized so ``start()`` does not re-run ``_on_initialize`` and wipe the
+recovered attention calibration/calibrator; the agent's lifecycle and the
+cognition GC clock round-trip; and the delegation gate's calibration mode is
+restored by re-attaching Cognition's calibrator when the payload records that
+Praxis was wired to one.
 
 Each test pins one measurement from ``examples/resume_probe.py``.
 """
@@ -31,8 +36,10 @@ from examples.resume_probe import (
 from isonome.agent import IsonomeAgent
 from isonome.cognition.pillar import CognitionPillar
 from isonome.cognition.reasoning import ConfidenceCalibrator, RecursiveReasoningEngine
+from isonome.mneme.pillar import MnemePillar
 from isonome.praxis.delegation import DelegationGate
 from isonome.praxis.orchestrator import ActionOrchestrator
+from isonome.praxis.pillar import PraxisPillar
 
 
 def _round_trip(agent: IsonomeAgent) -> tuple[dict, IsonomeAgent]:
@@ -235,56 +242,107 @@ class TestReasoningLedger:
         assert restored._stats.avg_plan_confidence == pytest.approx(engine._stats.avg_plan_confidence)
 
 
-# ── E: lifecycle regresses and start() wipes the restore ─────────
+# ── E: lifecycle round-trips and start() no longer wipes the restore ──
 
 
 class TestLifecycleAndStart:
-    def test_payload_has_no_lifecycle(self, lifecycle):
-        assert lifecycle["payload_has_lifecycle"] is False
+    def test_payload_carries_lifecycle(self, lifecycle):
+        assert lifecycle["payload_has_lifecycle"] is True
 
-    def test_lifecycle_regresses_to_created(self, lifecycle):
+    def test_lifecycle_round_trips(self, lifecycle):
         assert lifecycle["at_checkpoint"]["lifecycle"] == "idle"
-        assert lifecycle["after_restore"]["lifecycle"] == "created"
+        assert lifecycle["after_restore"]["lifecycle"] == "idle"
 
-    def test_restore_keeps_counters_but_leaves_pillar_uninitialized(self, lifecycle):
+    def test_restore_keeps_counters_and_marks_pillar_initialized(self, lifecycle):
         assert lifecycle["at_checkpoint"]["initialized"] is True
-        assert lifecycle["after_restore"]["initialized"] is False
+        assert lifecycle["after_restore"]["initialized"] is True
         assert lifecycle["after_restore"]["gc_cycles"] == 2
         assert lifecycle["after_restore"]["attention_ece"] == pytest.approx(0.42)
         assert lifecycle["after_restore"]["calibrator_predictions"] == 25
 
-    def test_start_on_restored_agent_wipes_attention_and_calibrator(self, lifecycle):
+    def test_start_on_restored_agent_preserves_attention_and_calibrator(self, lifecycle):
+        """DEP-035: the natural restore() -> start() sequence must not rebuild."""
         after = lifecycle["after_start_on_restored"]
-        assert after["gc_cycles"] == 0
-        assert after["attention_ece"] == 0.0
-        assert after["calibrator_predictions"] == 0
+        assert after["gc_cycles"] == 2
+        assert after["attention_ece"] == pytest.approx(0.42)
+        assert after["calibrator_predictions"] == 25
         assert after["initialized"] is True
 
-    def test_second_wipe_is_deterministic(self):
+    def test_start_after_restore_binds_state_without_rebuilding(self):
         agent = _agent()
         cal = agent._cognition.reasoning.calibrator
         for i in range(25):
             cal.record(0.7, i % 2 == 0)
-        agent._cognition.attention._calibration_ece = 0.42
         _, restored = _round_trip(agent)
-        assert restored._cognition.reasoning.calibrator.total_predictions == 25
+        cog = restored._cognition
+        assert cog.initialized is True
+        assert cog.state is None  # restore() has no AgentState to bind
         restored.start()
-        assert restored._cognition.reasoning.calibrator.total_predictions == 0
+        assert cog.state is restored.state  # start() binds it...
+        assert cog.reasoning.calibrator.total_predictions == 25  # ...without rebuilding
+
+    def test_restored_praxis_and_mneme_survive_start(self):
+        agent = IsonomeAgent(
+            name="t",
+            cognition=CognitionPillar(token_capacity=512),
+            praxis=PraxisPillar(),
+            mneme=MnemePillar(),
+        )
+        agent.start()
+        agent._mneme.mneme.store("equilibrium note about damping")
+        agent._cognition.reason("should the plan be kept")
+        _, restored = _round_trip(agent)
+        assert restored._praxis.initialized is True
+        assert restored._mneme.initialized is True
+        memories = restored._mneme.mneme.total_memories
+        actions = restored._praxis.orchestrator.total_actions
+        restored.start()
+        assert restored._mneme.mneme.total_memories == memories
+        assert restored._praxis.orchestrator.total_actions == actions
+
+    def test_terminated_lifecycle_restores_as_idle(self):
+        agent = _agent()
+        agent.stop()
+        payload = json.loads(json.dumps(agent.to_dict()))
+        assert payload["lifecycle"] == "terminated"
+        restored = IsonomeAgent.from_dict(payload)
+        # A deserialised agent is being resumed, not stopped.
+        assert restored.state.lifecycle.value == "idle"
+
+    def test_payload_without_lifecycle_restores_as_created(self):
+        agent = _agent()
+        payload = json.loads(json.dumps(agent.to_dict()))
+        payload.pop("lifecycle")
+        restored = IsonomeAgent.from_dict(payload)
+        assert restored.state.lifecycle.value == "created"
+
+    def test_ticks_without_gc_round_trips(self):
+        agent = IsonomeAgent(name="t", cognition=CognitionPillar(token_capacity=2048))
+        agent.start()
+        for i in range(3):
+            agent._cognition.add_context(
+                f"chunk {i} about equilibrium and damping",
+                mutual_info=0.2,
+                task_relevance=0.5,
+            )
+        agent.tick()
+        before = agent._cognition.stats["ticks_without_gc"]
+        assert before > 0
+        _, restored = _round_trip(agent)
+        assert restored._cognition.stats["ticks_without_gc"] == before
 
 
 # ── F: inventory + the delegation gate's calibrator ──────────────
 
 
 class TestInventory:
-    def test_eleven_of_seventy_seven_stat_keys_differ(self, inventory):
+    def test_nine_of_seventy_seven_stat_keys_differ(self, inventory):
         assert inventory["flat_stat_keys"] == 77
-        assert inventory["differing_keys"] == 11
+        assert inventory["differing_keys"] == 9
 
-    def test_differing_keys_are_the_three_wiped_groups(self, inventory):
+    def test_differing_keys_are_the_two_remaining_groups(self, inventory):
         keys = set(inventory["diff"])
         assert keys == {
-            "agent.lifecycle",
-            "cognition.ticks_without_gc",
             "cognition.attention.chunks_active",
             "cognition.attention.tokens_used",
             "cognition.attention.utilization",
@@ -296,15 +354,27 @@ class TestInventory:
             "cognition.reasoning.avg_confidence",
         }
 
-    def test_delegation_gate_mode_flips_to_uncalibrated(self, inventory):
+    def test_lifecycle_and_gc_clock_no_longer_differ(self, inventory):
+        assert "agent.lifecycle" not in inventory["diff"]
+        assert "cognition.ticks_without_gc" not in inventory["diff"]
+
+    def test_delegation_gate_mode_survives_agent_round_trip(self, inventory):
         gate = inventory["delegation_gate"]
         assert gate["payload_has_gate"] is True
+        assert gate["payload_has_calibrator_reference"] is True
         assert gate["live_mode"] == "OVERCONFIDENT"
-        assert gate["restored_mode"] == "UNCALIBRATED"
-        assert gate["restored_calibrator"] is False
+        assert gate["restored_mode"] == "OVERCONFIDENT"
+        assert gate["restored_calibrator"] is True
         assert gate["restored_ece_threshold"] == pytest.approx(0.15)
 
-    def test_gate_from_dict_accepts_a_calibrator_but_nobody_passes_one(self):
+    def test_unwired_agent_does_not_acquire_a_calibrator(self, inventory):
+        gate = inventory["delegation_gate"]
+        assert gate["unwired_payload_has_calibrator_reference"] is False
+        assert gate["unwired_restored_orchestrator_calibrator"] is False
+
+    def test_orchestrator_from_dict_still_accepts_a_calibrator(self):
+        """An ownerless orchestrator payload cannot know whose calibrator it
+        used: it comes back UNCALIBRATED until the owner re-attaches one."""
         cal = ConfidenceCalibrator()
         for i in range(60):
             cal.record(0.8, i % 5 == 0)
