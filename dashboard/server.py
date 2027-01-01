@@ -203,13 +203,14 @@ class SafetyEnvelopeProbe:
     """Dashboard-side observer of the clamp that bounds every tension axis.
 
     ``TensionAxis.adjust`` is ``p ← clip(p + (1-d)·s·c)``: a saturating
-    integrator with no restoring term, and the event log has no CLIPPED member
-    (``TensionEventType`` carries FEEDBACK_APPLIED, DEFAULT_ADJUSTED,
-    OSCILLATION_DETECTED, COOLDOWN_APPLIED, CONVERGENCE_SHIFTED, RESET). So
-    boundedness — the one safety property the open-loop map actually has
-    (research direction 6) — is invisible in the payload. This probe counts
-    bindings at the single feedback-step choke point (``_step_axis``, iter-043)
-    and samples wall occupancy once per tick.
+    integrator with no restoring term.  When this panel was written the event
+    log had no CLIPPED member, so boundedness — the one safety property the
+    open-loop map actually has (research direction 6) — was invisible in the
+    payload.  iter-044 (DEP-019) added ``TensionEventType.CLIPPED`` and the
+    read-only ``EnvelopeAudit``; this probe still counts bindings itself, at
+    the single feedback-step choke point (``_step_axis``, iter-043), and
+    samples wall occupancy once per tick, so its numbers are independent of
+    the framework telemetry and survive a log that is disabled or evicted.
 
     The counts are a *dashboard-side observation*, not framework telemetry. The
     configured base damping is snapshotted at construction, before any tick, so

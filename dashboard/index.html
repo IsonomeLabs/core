@@ -3051,7 +3051,7 @@ function renderSafetyEnvelope(state) {
     warn.style.display = "block";
     warn.textContent = "ON THE WALL: " + onWall.join(", ") +
       " at |position| >= 1 — the clamp is holding these axes, not the dynamics " +
-      "(no restoring term, no CLIPPED event in the log).";
+      "(no restoring term; the clamp is what bounds them).";
   } else {
     warn.style.display = "none";
   }
@@ -3100,7 +3100,8 @@ function renderSafetyEnvelope(state) {
     "TensionAxis.adjust is p <- clip(p + (1-d)*s*c): a saturating integrator with no " +
     "restoring term, so boundedness is a property of the clamp alone. Counts are a " +
     "dashboard-side observation at the _step_axis choke point (iter-043), not framework " +
-    "telemetry — the event log has no CLIPPED type. Direction-6 measurement at a " +
+    "telemetry — iter-044 added TensionEventType.CLIPPED so the log carries the same "
+    "count. Direction-6 measurement at a " +
     "+-0.5 coherent load on this 8-axis engine: 10.2% of steps bind and an axis sits on " +
     "+-1 on 54% of ticks; the live tick signal is +-0.15 gaussian, so zeros here mean " +
     "nothing has drifted to a pole yet, not that the clamp is inactive.";

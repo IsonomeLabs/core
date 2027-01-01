@@ -250,10 +250,11 @@ class TestClampBinding:
         row = next(r for r in block["axes"] if r["axis_id"] == axis_id)
         assert row["wall_occupancy"] == 1.0
 
-    def test_clipped_event_type_is_absent(self, block):
+    def test_clipped_event_type_is_present(self, block):
+        """iter-044 (DEP-019) added CLIPPED; the panel's runtime check flips."""
         names = {member.name for member in TensionEventType}
-        assert not any("CLIP" in name for name in names)
-        assert block["clipped_event_type"] is False
+        assert "CLIPPED" in names
+        assert block["clipped_event_type"] is True
 
 
 class TestDampingLatchGuard:
@@ -404,13 +405,13 @@ class TestSafetyHeadlessRender:
         assert out["ticks"] == "25"
         assert out["steps"] == str(block["steps"])
         assert out["bindings"] == str(block["bindings"])
-        assert out["clippedEvent"] == "ABSENT"
+        assert out["clippedEvent"] == "PRESENT"
         assert "CLEAN" in out["latch"]
         assert "OK" in out["tbody"]
         assert "Clip rate" in out["thead"]
         assert "Wall occupancy" in out["thead"]
         assert block["axes"][0]["axis_id"] in out["tbody"]
-        assert "no CLIPPED type" in out["note"]
+        assert "TensionEventType.CLIPPED" in out["note"]
         assert out["warningDisplay"] == "none"
 
     def test_latched_payload_warns(self, tmp_path, block):
