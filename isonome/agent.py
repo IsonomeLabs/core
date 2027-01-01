@@ -76,9 +76,21 @@ class IsonomeAgent:
         praxis: BasePillar | None = None,
         mneme: BasePillar | None = None,
         axes: Sequence[TensionAxis] | None = None,
+        enable_event_log: bool = False,
+        event_log_max_events: int = 1000,
     ):
         self.identity = AgentIdentity(name=name)
-        self.engine = EquilibriumEngine(axes=axes)
+        self.engine = EquilibriumEngine(
+            axes=axes,
+            enable_event_log=enable_event_log,
+            event_log_max_events=event_log_max_events,
+        )
+        # DEP-025: events recorded into the engine carry this agent's id and
+        # its tick count.  The tick half is refreshed at the top of tick().
+        self.engine.set_event_attribution(
+            agent_id=str(self.identity.id),
+            agent_tick=0,
+        )
         self.state = AgentState(
             identity=self.identity,
             tensions=self.engine.snapshot(agent_id=self.identity.id),
@@ -215,6 +227,11 @@ class IsonomeAgent:
         Returns the tension snapshot AFTER this tick's adjustments.
         """
         self._tick_count += 1
+        # DEP-025: every event recorded during this tick belongs to it.
+        self.engine.set_event_attribution(
+            agent_id=str(self.identity.id),
+            agent_tick=self._tick_count,
+        )
         self.state.lifecycle = AgentLifecycle.REASONING
 
         # 1. Collect feedback from all pillars
@@ -563,6 +580,13 @@ class IsonomeAgent:
         agent._tick_count = int(data.get("tick_count", 0))
         agent._signals_sent = int(data.get("signals_sent", 0))
         agent._feedback_applied = int(data.get("feedback_applied", 0))
+
+        # DEP-025: the restored engine may have been rebuilt from a payload
+        # with no attribution; rebind this agent's id and its current tick.
+        agent.engine.set_event_attribution(
+            agent_id=str(agent.identity.id),
+            agent_tick=agent._tick_count,
+        )
 
         # ── Restore pillars ──────────────────────────────────────────
         # Each pillar is reconstructed and restored from its serialized

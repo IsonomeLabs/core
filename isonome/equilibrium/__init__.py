@@ -1162,6 +1162,10 @@ class EquilibriumEngine:
             self._event_log = TensionEventLog(max_events=event_log_max_events)
         else:
             self._event_log = None
+        # DEP-025: events carry who recorded them.  The agent binds its id and
+        # its tick count here; a bare engine leaves both None.
+        self._event_agent_id: str | None = None
+        self._event_agent_tick: int | None = None
 
         # -- Feedback cooldown integration --
         if feedback_cooldown is not None:
@@ -1224,6 +1228,81 @@ class EquilibriumEngine:
     def event_log(self) -> TensionEventLog | None:
         """The tension event log, or None if not enabled."""
         return self._event_log
+
+    # ── Event identity (DEP-025) ─────────────────────────────────
+
+    def set_event_attribution(
+        self,
+        *,
+        agent_id: str | None = None,
+        agent_tick: int | None = None,
+    ) -> None:
+        """Bind who records into this engine's log, and at which agent tick.
+
+        Every event recorded after this call carries ``agent_id`` and
+        ``agent_tick`` on the event (``IsonomeAgent`` calls this in
+        ``__init__`` and at the top of each ``tick()``).  ``None`` means
+        "unknown" and is written as ``None`` — the engine never guesses an
+        identity, and a bare engine leaves both unset.
+
+        This is the *event's* attribution, not the engine's own identity: the
+        engine's event ordinal (``_tick``) is still per engine and still
+        collides across agents.
+        """
+        self._event_agent_id = agent_id
+        self._event_agent_tick = agent_tick
+
+    @property
+    def event_attribution(self) -> dict[str, Any]:
+        """The attribution stamped on the next recorded event."""
+        return {
+            "agent_id": self._event_agent_id,
+            "agent_tick": self._event_agent_tick,
+        }
+
+    @property
+    def event_ordinal(self) -> int:
+        """How many events this engine has recorded (``_tick``).
+
+        An *event* counter, not a step counter: it advances once per recorded
+        event and only while a log is attached.
+        """
+        return self._tick
+
+    def _record_event(
+        self,
+        *,
+        event_type: TensionEventType,
+        axis_id: TensionID,
+        source_pillar: Pillar,
+        position_before: float,
+        position_after: float,
+        delta: float,
+        confidence: float,
+    ) -> None:
+        """Advance the event ordinal and record one event (DEP-025).
+
+        The single place an event is written: it stamps the engine's ordinal
+        (``tick``), the bound attribution (``agent_id`` / ``agent_tick``) and
+        lets the log issue ``event_id``.  A no-op without a log, so it is
+        behaviour-identical to the guarded ``_tick += 1; record(...)`` blocks
+        it replaces.
+        """
+        if self._event_log is None:
+            return
+        self._tick += 1
+        self._event_log.record(
+            event_type=event_type,
+            axis_id=axis_id,
+            source_pillar=source_pillar,
+            position_before=position_before,
+            position_after=position_after,
+            delta=delta,
+            confidence=confidence,
+            tick=self._tick,
+            agent_id=self._event_agent_id,
+            agent_tick=self._event_agent_tick,
+        )
 
     @property
     def feedback_cooldown(self) -> FeedbackCooldownManager | None:
@@ -1379,8 +1458,7 @@ class EquilibriumEngine:
                 if axis is None:
                     continue
                 room = max(0.0, 1.0 - self._step_gain(axis))
-                self._tick += 1
-                self._event_log.record(
+                self._record_event(
                     event_type=TensionEventType.FILTERED,
                     axis_id=fb.tension_axis_id,
                     source_pillar=fb.source,
@@ -1389,7 +1467,6 @@ class EquilibriumEngine:
                     + fb.signal * fb.confidence * scale * room,
                     delta=scale,
                     confidence=fb.confidence,
-                    tick=self._tick,
                 )
         return list(result.feedbacks), result
 
@@ -1439,8 +1516,7 @@ class EquilibriumEngine:
             effective_delta *= cooldown_mult
             # Record cooldown event in the tension event log if cooldown was applied
             if self._event_log is not None and cooldown_mult < 1.0:
-                self._tick += 1
-                self._event_log.record(
+                self._record_event(
                     event_type=TensionEventType.COOLDOWN_APPLIED,
                     axis_id=feedback.tension_axis_id,
                     source_pillar=feedback.source,
@@ -1448,7 +1524,6 @@ class EquilibriumEngine:
                     position_after=axis.position,  # Cooldown doesn't change position
                     delta=cooldown_mult,
                     confidence=feedback.confidence,
-                    tick=self._tick,
                 )
 
         # Apply the adjustment at the effective damping (internal to
@@ -1461,8 +1536,7 @@ class EquilibriumEngine:
         if self._event_log is not None:
             candidate, binds = self._prospective_target(axis, effective_delta)
             if binds:
-                self._tick += 1
-                self._event_log.record(
+                self._record_event(
                     event_type=TensionEventType.CLIPPED,
                     axis_id=feedback.tension_axis_id,
                     source_pillar=feedback.source,
@@ -1470,7 +1544,6 @@ class EquilibriumEngine:
                     position_after=new_axis.position,
                     delta=new_axis.position - candidate,
                     confidence=feedback.confidence,
-                    tick=self._tick,
                 )
 
         # Track history for oscillation detection
@@ -1530,8 +1603,7 @@ class EquilibriumEngine:
 
         # Record event in the tension event log
         if self._event_log is not None:
-            self._tick += 1
-            self._event_log.record(
+            self._record_event(
                 event_type=TensionEventType.FEEDBACK_APPLIED,
                 axis_id=feedback.tension_axis_id,
                 source_pillar=feedback.source,
@@ -1539,7 +1611,6 @@ class EquilibriumEngine:
                 position_after=new_axis.position,
                 delta=effective_delta,
                 confidence=feedback.confidence,
-                tick=self._tick,
             )
 
         return new_axis
@@ -1581,8 +1652,7 @@ class EquilibriumEngine:
                 effective_delta *= cooldown_mult
                 # Record cooldown event if cooldown was applied
                 if self._event_log is not None and cooldown_mult < 1.0:
-                    self._tick += 1
-                    self._event_log.record(
+                    self._record_event(
                         event_type=TensionEventType.COOLDOWN_APPLIED,
                         axis_id=fb.tension_axis_id,
                         source_pillar=fb.source,
@@ -1590,7 +1660,6 @@ class EquilibriumEngine:
                         position_after=axis.position,
                         delta=cooldown_mult,
                         confidence=fb.confidence,
-                        tick=self._tick,
                     )
             # Step at the effective damping; the stored axis keeps its configured one
             if self._adaptive_damping is not None:
@@ -1670,8 +1739,7 @@ class EquilibriumEngine:
                 if new_axis is None:
                     continue
                 if clip is not None:
-                    self._tick += 1
-                    self._event_log.record(
+                    self._record_event(
                         event_type=TensionEventType.CLIPPED,
                         axis_id=clip["axis_id"],
                         source_pillar=fb.source,
@@ -1679,7 +1747,6 @@ class EquilibriumEngine:
                         position_after=clip["position_after"],
                         delta=clip["removed"],
                         confidence=fb.confidence,
-                        tick=self._tick,
                     )
                 old_axis = self._axes.get(fb.tension_axis_id)
                 # We need position_before from before the update.
@@ -1691,8 +1758,7 @@ class EquilibriumEngine:
                     fb.tension_axis_id, new_axis.damping
                 )
                 pos_before = pos_after - effective_delta * (1 - used_damping)
-                self._tick += 1
-                self._event_log.record(
+                self._record_event(
                     event_type=TensionEventType.FEEDBACK_APPLIED,
                     axis_id=fb.tension_axis_id,
                     source_pillar=fb.source,
@@ -1700,7 +1766,6 @@ class EquilibriumEngine:
                     position_after=pos_after,
                     delta=effective_delta,
                     confidence=fb.confidence,
-                    tick=self._tick,
                 )
 
         return self.snapshot()
@@ -1726,8 +1791,7 @@ class EquilibriumEngine:
 
         # Record event in the tension event log
         if self._event_log is not None:
-            self._tick += 1
-            self._event_log.record(
+            self._record_event(
                 event_type=TensionEventType.DEFAULT_ADJUSTED,
                 axis_id=axis_id,
                 source_pillar=axis.pillar,
@@ -1735,7 +1799,6 @@ class EquilibriumEngine:
                 position_after=new_default,
                 delta=shift,
                 confidence=1.0,
-                tick=self._tick,
             )
 
         return new_axis
@@ -1780,8 +1843,7 @@ class EquilibriumEngine:
 
         # Record reset event in the tension event log
         if self._event_log is not None:
-            self._tick += 1
-            self._event_log.record(
+            self._record_event(
                 event_type=TensionEventType.RESET,
                 axis_id="",
                 source_pillar=Pillar.COGNITION,  # Engine-wide event
@@ -1789,7 +1851,6 @@ class EquilibriumEngine:
                 position_after=0.0,
                 delta=0.0,
                 confidence=0.0,
-                tick=self._tick,
             )
 
     def tension_distance(self) -> float:
@@ -2015,8 +2076,7 @@ class EquilibriumEngine:
             # Record oscillation detection event in the tension event log
             if self._event_log is not None:
                 axis = self._axes.get(axis_id)
-                self._tick += 1
-                self._event_log.record(
+                self._record_event(
                     event_type=TensionEventType.OSCILLATION_DETECTED,
                     axis_id=axis_id,
                     source_pillar=axis.pillar if axis else Pillar.COGNITION,
@@ -2024,7 +2084,6 @@ class EquilibriumEngine:
                     position_after=history[-1] if history else 0.0,
                     delta=stddev,
                     confidence=0.0,
-                    tick=self._tick,
                 )
             # Don't raise — just increment the counter. The caller
             # can decide whether to escalate.
@@ -2073,6 +2132,14 @@ class EquilibriumEngine:
             "event_log_state": (
                 self._event_log.to_dict() if self._event_log is not None else None
             ),
+            # DEP-025: the event ordinal and the attribution stamped on the
+            # next event.  Without the ordinal a restored agent reused
+            # ordinals 1..N against events already in the restored log.
+            "event_ordinal": self._tick,
+            "event_attribution": {
+                "agent_id": self._event_agent_id,
+                "agent_tick": self._event_agent_tick,
+            },
             "feedback_cooldown_state": (
                 self._feedback_cooldown.to_dict() if self._feedback_cooldown is not None else None
             ),
@@ -2196,6 +2263,18 @@ class EquilibriumEngine:
         if el_state is not None:
             from isonome.equilibrium.event_log import TensionEventLog
             engine._event_log = TensionEventLog.from_dict(el_state)
+
+        # DEP-025: restore the event ordinal and the event attribution.
+        # A pre-DEP-025 payload has neither: the ordinal stays 0 and the
+        # attribution stays unset (unknown), never guessed.
+        engine._tick = int(data.get("event_ordinal", 0))
+        attribution = data.get("event_attribution")
+        if isinstance(attribution, dict):
+            agent_tick = attribution.get("agent_tick")
+            engine._event_agent_id = attribution.get("agent_id")
+            engine._event_agent_tick = (
+                int(agent_tick) if agent_tick is not None else None
+            )
 
         # Restore feedback cooldown if present
         fc_state = data.get("feedback_cooldown_state")

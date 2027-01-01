@@ -17,6 +17,20 @@ Integration:
   adjustment, oscillation detection, and reset.
 - The PillarEquilibriumView provides scoped access to recent events for
   the requesting pillar's own axes.
+
+Event identity (DEP-025):
+- ``event_id`` is issued by the log itself: 0, 1, 2, … per log, one per
+  recorded event, never reused (a FIFO eviction drops the event, not its id).
+  It is local to the log — two logs both start at 0.
+- ``agent_id`` / ``agent_tick`` are the recording agent's identity and its
+  ``IsonomeAgent.tick_count`` at record time, stamped by the engine from the
+  attribution the agent binds (``EquilibriumEngine.set_event_attribution``).
+  Both are ``None`` for a bare engine that no agent has bound.
+- ``tick`` stays what it always was: the engine's *event ordinal*
+  (``EquilibriumEngine._tick``), incremented once per recorded event.  It is
+  NOT the agent tick — 10 agent ticks × 8 axes record ordinals 1…80.
+- ``dropped_before`` is how many events FIFO eviction has discarded from the
+  front, so ``events()[0].event_id == dropped_before``.
 """
 
 from __future__ import annotations
@@ -61,17 +75,27 @@ class TensionEvent:
                applied to the step (1.0 would be untouched; 0.0 = rejected or
                zeroed; otherwise the signal was scaled by this factor).
         confidence: The confidence associated with the event.
-        tick: The engine tick when this event occurred.
+        tick: The engine's **event ordinal** when this event was recorded —
+            ``EquilibriumEngine._tick``, which advances once per recorded
+            event.  Not the agent tick (DEP-025).
+        event_id: Identity of this event inside its log (0, 1, 2, …).
+            ``None`` only for events deserialized from a pre-DEP-025 payload.
+        agent_id: The recording agent's id, or ``None`` when no agent bound
+            the engine that recorded it.
+        agent_tick: ``IsonomeAgent.tick_count`` at record time, or ``None``.
     """
 
     __slots__ = (
-        "event_type",
+        "agent_id",
+        "agent_tick",
         "axis_id",
-        "source_pillar",
-        "position_before",
-        "position_after",
-        "delta",
         "confidence",
+        "delta",
+        "event_id",
+        "event_type",
+        "position_after",
+        "position_before",
+        "source_pillar",
         "tick",
     )
 
@@ -85,6 +109,10 @@ class TensionEvent:
         delta: float,
         confidence: float,
         tick: int,
+        *,
+        event_id: int | None = None,
+        agent_id: str | None = None,
+        agent_tick: int | None = None,
     ):
         self.event_type = event_type
         self.axis_id = axis_id
@@ -94,6 +122,9 @@ class TensionEvent:
         self.delta = delta
         self.confidence = confidence
         self.tick = tick
+        self.event_id = event_id
+        self.agent_id = agent_id
+        self.agent_tick = agent_tick
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize event to a dict."""
@@ -106,11 +137,20 @@ class TensionEvent:
             "delta": self.delta,
             "confidence": self.confidence,
             "tick": self.tick,
+            "event_id": self.event_id,
+            "agent_id": self.agent_id,
+            "agent_tick": self.agent_tick,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TensionEvent:
-        """Deserialize event from a dict."""
+        """Deserialize event from a dict.
+
+        Pre-DEP-025 payloads carry no ``event_id`` / ``agent_id`` /
+        ``agent_tick``; those restore as ``None`` (unknown), never guessed.
+        """
+        event_id = data.get("event_id")
+        agent_tick = data.get("agent_tick")
         return cls(
             event_type=TensionEventType(data["event_type"]),
             axis_id=data["axis_id"],
@@ -120,6 +160,9 @@ class TensionEvent:
             delta=data["delta"],
             confidence=data["confidence"],
             tick=data["tick"],
+            event_id=int(event_id) if event_id is not None else None,
+            agent_id=data.get("agent_id"),
+            agent_tick=int(agent_tick) if agent_tick is not None else None,
         )
 
     def __repr__(self) -> str:
@@ -127,7 +170,9 @@ class TensionEvent:
             f"TensionEvent({self.event_type.name}, "
             f"axis={self.axis_id!r}, "
             f"pillar={self.source_pillar.value}, "
-            f"tick={self.tick})"
+            f"tick={self.tick}, "
+            f"event_id={self.event_id}, "
+            f"agent_tick={self.agent_tick})"
         )
 
 
@@ -148,10 +193,12 @@ class TensionEventLog:
     """
 
     __slots__ = (
+        "_dropped_before",
         "_events",
         "_max_events",
-        "_total_events",
+        "_next_event_id",
         "_positions_at_tick",
+        "_total_events",
     )
 
     def __init__(self, *, max_events: int = 1000):
@@ -173,6 +220,11 @@ class TensionEventLog:
         self._total_events: int = 0
         # Track per-axis, per-tick positions for stress timeline
         self._positions_at_tick: dict[int, dict[TensionID, float]] = {}
+        # DEP-025: event identity.  Ids are issued by the log, one per
+        # recorded event, never reused; ``_dropped_before`` counts the events
+        # FIFO eviction has discarded from the front.
+        self._next_event_id: int = 0
+        self._dropped_before: int = 0
 
     # ── Recording ────────────────────────────────────────────────
 
@@ -186,6 +238,10 @@ class TensionEventLog:
         delta: float,
         confidence: float,
         tick: int,
+        *,
+        event_id: int | None = None,
+        agent_id: str | None = None,
+        agent_tick: int | None = None,
     ) -> None:
         """Record a new event in the log.
 
@@ -197,8 +253,22 @@ class TensionEventLog:
             position_after: Axis position after the event.
             delta: The change applied.
             confidence: The confidence associated with the event.
-            tick: The engine tick when this event occurred.
+            tick: The engine's event ordinal when this event was recorded.
+            event_id: Preserve a known id (re-ingest / merge).  Default
+                ``None`` lets the log issue the next one (0, 1, 2, …).
+                A *merged* log keeps each source event's id, so ids are then
+                unique per ``agent_id``, not per log.
+            agent_id: The recording agent's id, if any.
+            agent_tick: The recording agent's ``tick_count`` at this moment.
         """
+        if len(self._events) == self._max_events:
+            # FIFO: the deque will drop its oldest on append.  Ids are never
+            # reused, so ``dropped_before`` is the id of the new front.
+            self._dropped_before += 1
+        if event_id is None:
+            event_id = self._next_event_id
+        self._next_event_id = max(self._next_event_id, int(event_id) + 1)
+
         event = TensionEvent(
             event_type=event_type,
             axis_id=axis_id,
@@ -208,6 +278,9 @@ class TensionEventLog:
             delta=delta,
             confidence=confidence,
             tick=tick,
+            event_id=int(event_id),
+            agent_id=agent_id,
+            agent_tick=agent_tick,
         )
         self._events.append(event)
         self._total_events += 1
@@ -238,6 +311,20 @@ class TensionEventLog:
         """Total events ever recorded (including evicted ones)."""
         return self._total_events
 
+    @property
+    def dropped_before(self) -> int:
+        """How many events FIFO eviction has discarded from the front.
+
+        0 while nothing has been evicted.  When non-zero the oldest kept
+        event's ``event_id`` equals this number (ids are never reused).
+        """
+        return self._dropped_before
+
+    @property
+    def next_event_id(self) -> int:
+        """The id the next ``record()`` will issue (unless one is passed)."""
+        return self._next_event_id
+
     # ── Querying ─────────────────────────────────────────────────
 
     def query(
@@ -247,6 +334,7 @@ class TensionEventLog:
         source_pillar: Pillar | None = None,
         event_type: TensionEventType | None = None,
         tick_range: tuple[int | None, int | None] | None = None,
+        agent_id: str | None = None,
     ) -> list[TensionEvent]:
         """Query events with optional filters.
 
@@ -258,6 +346,9 @@ class TensionEventLog:
             event_type: Filter by event type.
             tick_range: Filter by tick range (inclusive).
                 (start, end) where either can be None for open-ended.
+            agent_id: Filter by the recording agent's id (DEP-025).  Useful
+                on a merged log, where ordinals collide across agents but
+                ``agent_id`` does not.
 
         Returns:
             List of matching events in chronological order.
@@ -273,6 +364,8 @@ class TensionEventLog:
             if source_pillar is not None and event.source_pillar != source_pillar:
                 continue
             if event_type is not None and event.event_type != event_type:
+                continue
+            if agent_id is not None and event.agent_id != agent_id:
                 continue
             if tick_start is not None and event.tick < tick_start:
                 continue
@@ -811,10 +904,17 @@ class TensionEventLog:
     # ── Lifecycle ────────────────────────────────────────────────
 
     def reset(self) -> None:
-        """Clear all events and tracking state."""
+        """Clear all events and tracking state.
+
+        A reset is a new epoch: the event-id counter restarts at 0 and
+        ``dropped_before`` returns to 0.  Ids are monotone within an epoch,
+        not across a reset.
+        """
         self._events.clear()
         self._total_events = 0
         self._positions_at_tick.clear()
+        self._next_event_id = 0
+        self._dropped_before = 0
 
     # ── Serialization ────────────────────────────────────────────
 
@@ -823,6 +923,8 @@ class TensionEventLog:
         return {
             "max_events": self._max_events,
             "total_events": self._total_events,
+            "next_event_id": self._next_event_id,
+            "dropped_before": self._dropped_before,
             "events": [e.to_dict() for e in self._events],
             "positions_at_tick": {
                 str(k): v for k, v in self._positions_at_tick.items()
@@ -831,7 +933,13 @@ class TensionEventLog:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TensionEventLog:
-        """Deserialize event log state from a dict produced by to_dict()."""
+        """Deserialize event log state from a dict produced by to_dict().
+
+        Pre-DEP-025 payloads have no ``next_event_id`` / ``dropped_before`` and
+        their events have no ``event_id``: the restored events read ``None``
+        for the id and the counters resume from the highest id present (0 when
+        there is none).
+        """
         log = cls(max_events=data.get("max_events", 1000))
         log._total_events = int(data.get("total_events", 0))
         for e_data in data.get("events", []):
@@ -839,6 +947,10 @@ class TensionEventLog:
         # Restore positions_at_tick
         for tick_str, positions in data.get("positions_at_tick", {}).items():
             log._positions_at_tick[int(tick_str)] = dict(positions)
+        ids = [e.event_id for e in log._events if e.event_id is not None]
+        highest = max(ids) + 1 if ids else 0
+        log._next_event_id = int(data.get("next_event_id", highest))
+        log._dropped_before = int(data.get("dropped_before", 0))
         return log
 
     def __repr__(self) -> str:
@@ -846,5 +958,6 @@ class TensionEventLog:
             f"TensionEventLog("
             f"events={len(self._events)}, "
             f"max={self._max_events}, "
-            f"total={self._total_events})"
+            f"total={self._total_events}, "
+            f"dropped_before={self._dropped_before})"
         )
