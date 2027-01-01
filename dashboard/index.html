@@ -3791,7 +3791,9 @@ function renderEventIdentity(state) {
     badges.push(["ORDINAL \u2260 TICK", id.tick_is_event_ordinal ? "warn" : ""]);
     badges.push([id.has_event_id ? "HAS EVENT ID" : "NO EVENT ID", id.has_event_id ? "" : "warn"]);
     badges.push([id.has_agent_id ? "HAS AGENT ID" : "NO AGENT ID", id.has_agent_id ? "" : "warn"]);
+    badges.push([id.has_agent_tick ? "HAS AGENT TICK" : "NO AGENT TICK", id.has_agent_tick ? "" : "warn"]);
     badges.push([id.tick_is_global ? "ORDINAL IS GLOBAL" : "ORDINAL PER-ENGINE", id.tick_is_global ? "bad" : "warn"]);
+    badges.push(["EVENT ID PER-LOG", "warn"]);
     badges.push(["IDENTITY SELF-TEST " + (id.passed ? "PASS" : "FAIL"), id.passed ? "" : "bad"]);
     if ((id.dropped_before || 0) > 0) {
         badges.push(["FIFO DROPPED \u00d7" + id.dropped_before, "warn"]);
@@ -3805,6 +3807,7 @@ function renderEventIdentity(state) {
         "agent tick <b>" + (id.agent_tick || 0) + "</b>",
         "ordinals per tick <b>\u00d7" + ratio + "</b>",
         "event fields <b>" + (id.field_count || 0) + "</b>",
+        "last event id <b>" + (id.last_event_id === null || id.last_event_id === undefined ? "\u2014" : id.last_event_id) + "</b>",
         "kept <b>" + (id.kept || 0) + " / " + (id.max_events || 0) + "</b>",
         "dropped before <b>" + (id.dropped_before || 0) + "</b>",
         "log on by default <b>" + (id.agent_log_off_by_default ? "no" : "yes") + "</b>",
@@ -3814,8 +3817,21 @@ function renderEventIdentity(state) {
         "(DEP-025). The engine increments it once per recorded event and only while a log is attached, so on this " +
         "agent " + (id.max_ordinal || 0) + " events sit under " + (id.agent_tick || 0) + " ticks \u2014 a join on " +
         "descriptor.tick is off by \u00d7" + ratio + ". " +
-        (id.has_event_id ? "" : "Events carry no id and ") + (id.has_agent_id ? "" : "no agent id, ") +
-        "and the ordinal is per engine (two agents collide), so a merged log cannot be attributed or replayed. " +
+        (id.has_event_id
+            ? "Events now carry their own event_id (issued by the log, 0, 1, 2\u2026, never reused)"
+            : "Events carry no id") + ", " +
+        (id.has_agent_id
+            ? "the recording agent's agent_id"
+            : "no agent id") + " and " +
+        (id.has_agent_tick
+            ? "agent_tick (the agent's tick count at record time, the last event reads " +
+              (id.last_event_agent_tick === null || id.last_event_agent_tick === undefined ? "\u2014" : id.last_event_agent_tick) + ")"
+            : "no agent tick") +
+        ". The ordinal is still per engine (two agents collide) and event_id is per log, " +
+        "so a merged log is attributed by agent_id, not by ordinal. " +
+        (id.dropped_before_reported_by_log
+            ? "The log reports dropped_before (" + (id.dropped_before || 0) + " evicted); "
+            : "The log does not report dropped_before; ") +
         "FIFO eviction keeps " + (id.kept || 0) + " of " + (id.total_events || 0) + " recorded.";
 
     host.innerHTML = '<div class="evid">' +

@@ -258,37 +258,48 @@ the only producer of a log in the tree (`LiveAgent` attaches
 
 The EVENT IDENTITY block above the feed makes the distinction explicit:
 
-- **Badges**: `ORDINAL ≠ TICK`, `NO EVENT ID`, `NO AGENT ID`,
-  `ORDINAL PER-ENGINE`, `IDENTITY SELF-TEST PASS` / `FAIL`, and `FIFO DROPPED
-  ×N` only when the live log has actually evicted.
+- **Badges**: `ORDINAL ≠ TICK`, `HAS EVENT ID` / `NO EVENT ID`,
+  `HAS AGENT ID` / `NO AGENT ID`, `HAS AGENT TICK` / `NO AGENT TICK`,
+  `ORDINAL PER-ENGINE`, `EVENT ID PER-LOG`, `IDENTITY SELF-TEST PASS` /
+  `FAIL`, and `FIFO DROPPED ×N` only when the live log has actually evicted.
 - **Cells**: `event ordinal` (`max` of the recorded ticks, == `engine._tick`),
   `agent tick` (`agent.tick_count`), `ordinals per tick` (their ratio — 2.2 on
-  the live demo agent, whose tick applies 1–3 feedbacks), `event fields`,
-  `kept N / max`, `dropped before` (`total_events − kept` — the offset the log
-  itself does not report) and `log on by default` (no: a fresh `IsonomeAgent`
-  has `engine.event_log is None` and ordinal 0).
+  the live demo agent, whose tick applies 1–3 feedbacks), `event fields`
+  (11 since DEP-025), `last event id`, `kept N / max`, `dropped before` (read
+  from the log's `dropped_before` since DEP-025; falls back to
+  `total_events − kept` for a pre-DEP-025 log) and `log on by default` (no: a
+  fresh `IsonomeAgent` has `engine.event_log is None` and ordinal 0 — the log
+  is opt-in via `enable_event_log=True`).
 - **Self-test** (behavioural, on throwaway agents, cached per process): a fresh
   agent has no log and a zero ordinal; 8 feedbacks on 8 axes with *no* agent
   tick leave the ordinal at 8 while `agent.tick_count` stays 0
-  (`ordinal_counts_events`); the event fields carry no id / agent id (the check
-  is field-driven, so adding one flips the cell); two engines collide on
-  ordinal 1 (`tick_is_global` false); a `max_events=5` log that records 8
-  events keeps 5 with `dropped_before == 3`.
+  (`ordinal_counts_events`); the event fields carry `event_id` (monotone
+  0…7), `agent_id` (this agent) and `agent_tick` (0 — no tick yet) — the check
+  is field-driven, so removing a field flips the cell; two logs still both
+  start at 0 (`ids_collide_across_logs`) and their `agent_id`s differ
+  (`attribution_separates_agents`); a `max_events=5` log that records 8 events
+  keeps 5, reports `dropped_before == 3`, and its oldest kept id is 3.
 - **Feed rows read `E<n>`** (not `T<n>`) with a tooltip naming the engine's
   event ordinal; burst badges read `E<start>`. The feedback timeline above
   still buckets by the same ordinal — it is a density view, not a tick axis:
   read it against `E`, never against the header's tick counter.
 
 State block: `state["event_log"]["identity"]` — `fields`, `field_count`,
-`has_event_id`, `has_agent_id`, `tick_is_event_ordinal`, `tick_is_global`,
-`agent_log_off_by_default`, `engine_ordinal`, `max_ordinal`, `agent_tick`,
-`ordinal_equals_agent_tick` (a measurement: true when one event per tick),
-`events_per_tick`, `total_events`, `kept`, `max_events`, `dropped_before`,
-`self_test`, `passed`. Measured on the live demo agent after 10 ticks: 8 fields,
-`max_ordinal` 22, `agent_tick` 10, `events_per_tick` 2.2, `dropped_before` 0,
-self-test PASS. Nothing is fixed in the framework yet — DEP-025 is open in
-`dependency-tracker.md`; when `event_id` / `agent_id` / `agent_tick` land, the
-badges flip by themselves.
+`has_event_id`, `has_agent_id`, `has_agent_tick`, `tick_is_event_ordinal`,
+`tick_is_global`, `agent_log_off_by_default`, `engine_ordinal`, `max_ordinal`,
+`agent_tick`, `ordinal_equals_agent_tick` (a measurement: true when one event
+per tick), `events_per_tick`, `total_events`, `kept`, `max_events`,
+`dropped_before`, `dropped_before_reported_by_log`, `first_event_id`,
+`last_event_id`, `last_event_has_agent`, `last_event_agent_tick`, `self_test`,
+`passed`. Measured on the live demo agent after 10 ticks: 11 fields,
+`max_ordinal` 21–22 (1–3 feedbacks randomly applied per tick), `agent_tick`
+10, `events_per_tick` 2.1–2.2, `dropped_before` 0, `first_event_id` 0,
+`last_event_id` == `max_ordinal` − 1, `last_event_agent_tick` 10, self-test
+PASS. **DEP-025 is
+resolved** (iteration-051): `event_id` / `agent_id` / `agent_tick` and
+`dropped_before` are in the framework, and the badges flipped by themselves.
+The ordinal is still per engine and `event_id` is per log, so a merged log is
+attributed by `agent_id`, not by ordinal.
 
 ### 🎯 Calibration
 Confidence calibration metrics: ECE, Bias, MCE, and total predictions.

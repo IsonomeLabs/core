@@ -414,53 +414,62 @@ def _mneme_clock_state(mm: Any, *, now: float | None = None) -> dict[str, Any]:
     }
 
 
-# ── Event identity: the log's tick is an event ordinal (DEP-025) ───────
+# ── Event identity: an event carries an id and its recorder (DEP-025) ──
 #
 # Research direction 4.1 (``content/systems/distributed-systems-architecture.md``
-# §4) measured the event log's identity surface: ``TensionEvent`` has 8 fields
-# and no event id and no agent id, and ``event.tick`` is the engine's *event*
+# §4) measured the event log's identity surface: ``TensionEvent`` had 8 fields,
+# no event id and no agent id, and ``event.tick`` is the engine's *event*
 # counter, not the agent tick.  ``EquilibriumEngine._tick`` increments once per
-# *recorded event* and only inside ``if self._event_log is not None`` branches,
-# so a fresh agent's counter is 0 and the same agent ticked 10 times with 8
-# axes records ordinals up to 80.  This dashboard is the only producer of an
-# event log in the tree (``LiveAgent`` attaches ``TensionEventLog()``), so the
-# recent-events feed is the one place where "T10" can be read as a tick when it
-# is the 10th event.
+# *recorded event* and only inside ``if self._event_log is not None``, so a
+# fresh agent's counter is 0 and the same agent ticked 10 times with 8 axes
+# records ordinals up to 80.  The dashboard's recent-events feed labelled each
+# row ``T<n>``, which reads as the agent tick.
 #
-# The self-test measures the contract on throwaway engines (cached per
-# process); ``_event_identity_state`` adds this agent's live numbers so the
+# DEP-025 closed the identity gap: the log issues ``event_id`` (0, 1, 2, …,
+# never reused), the engine stamps ``agent_id`` / ``agent_tick`` from the
+# attribution the agent binds, and ``dropped_before`` reports FIFO eviction.
+# ``tick`` is still the event ordinal — the feed reads ``E<n>`` for it.
+#
+# The self-test measures the *contract* on throwaway agents (behaviour, not
+# signatures); ``_event_identity_state`` adds this agent's live numbers so the
 # ordinals/agent-tick ratio is the reader's own, not a worked example.
 
-#: Field names that would carry an event identity if the log had one.
+#: Field names that carry an event identity.
 EVENT_ID_FIELD_NAMES = ("event_id", "id", "seq", "sequence", "sequence_no")
-#: Field names that would carry the recording agent's identity.
+#: Field names that carry the recording agent's identity.
 EVENT_AGENT_ID_FIELD_NAMES = ("agent_id", "agent", "agent_name")
+#: Field names that carry the agent tick at record time.
+EVENT_AGENT_TICK_FIELD_NAMES = ("agent_tick", "tick_count", "agent_tick_count")
 
 _EVENT_IDENTITY_SELF_TEST_CACHE: dict[str, Any] | None = None
 
 
-def _fresh_agent(name: str = "identity-probe") -> IsonomeAgent:
+def _fresh_agent(name: str = "identity-probe", *, enable_event_log: bool = False) -> IsonomeAgent:
     """A bare real agent — the fixture the self-test compares against."""
     return IsonomeAgent(
         name=name,
         cognition=CognitionPillar(),
         praxis=PraxisPillar(),
         mneme=MnemePillar(),
+        enable_event_log=enable_event_log,
     )
 
 
 def _event_identity_self_test(refresh: bool = False) -> dict[str, Any]:
-    """Measure the event log's identity contract (DEP-025) on a throwaway agent.
+    """Measure the event log's identity contract (DEP-025) on throwaway agents.
 
     Every cell asserts behaviour, not a signature:
-    * a fresh agent has no log and its ordinal is 0 (``agent_log_off_by_default``);
+    * a fresh agent has no log and its ordinal is 0 (``agent_log_off_by_default``)
+      — the log is opt-in (``enable_event_log=True``), not free;
     * 8 feedbacks on 8 axes with *no* agent tick leave the ordinal at 8 while
       ``agent.tick_count`` stays 0 (``ordinal_counts_events``) — so ``event.tick``
       is an event counter;
-    * the event fields carry no event id and no agent id;
-    * two engines each record and their ordinals collide (``tick_is_global`` is
-      False): the ordinal is per-engine, nothing to join on across agents;
-    * a bounded log evicts the oldest silently with no ``dropped_before``.
+    * the event carries ``event_id`` (0…7, monotone), ``agent_id`` (this agent)
+      and ``agent_tick`` (0 — no tick yet), so the two are separate fields;
+    * two logs still both start at 0: ``event_id`` and the ordinal are local,
+      and ``agent_id`` is what tells a merged log's rows apart;
+    * a bounded log now reports ``dropped_before`` and the oldest kept id
+      equals it.
     """
     global _EVENT_IDENTITY_SELF_TEST_CACHE
     if _EVENT_IDENTITY_SELF_TEST_CACHE is not None and not refresh:
@@ -476,9 +485,8 @@ def _event_identity_self_test(refresh: bool = False) -> dict[str, Any]:
         fresh.engine.event_log is None and int(getattr(fresh.engine, "_tick", 0)) == 0
     )
 
-    # ── ordinal counts events, not ticks ──────────────────────────────
-    live = _fresh_agent("identity-live")
-    live.engine._event_log = TensionEventLog(max_events=100_000)
+    # ── ordinal counts events, not ticks; the event carries its recorder ──
+    live = _fresh_agent("identity-live", enable_event_log=True)
     axis_ids = sorted(live.engine._axes.keys())
     for i, axis_id in enumerate(axis_ids):
         live.engine.apply_feedback(
@@ -499,10 +507,21 @@ def _event_identity_self_test(refresh: bool = False) -> dict[str, Any]:
     res["event_fields"] = sorted(events[0].to_dict()) if events else []
     res["has_event_id"] = any(f in res["event_fields"] for f in EVENT_ID_FIELD_NAMES)
     res["has_agent_id"] = any(f in res["event_fields"] for f in EVENT_AGENT_ID_FIELD_NAMES)
+    res["has_agent_tick"] = any(
+        f in res["event_fields"] for f in EVENT_AGENT_TICK_FIELD_NAMES
+    )
+    res["event_ids_monotone"] = [e.event_id for e in events] == list(range(len(events)))
+    res["agent_id_stamped"] = bool(events) and all(
+        e.agent_id == str(live.identity.id) for e in events
+    )
+    res["agent_ticks_stamped"] = bool(events) and all(e.agent_tick == 0 for e in events)
+    res["agent_tick_is_separate"] = bool(
+        res["ordinal_after_feedbacks"] == len(events) > 0 and res["agent_ticks_stamped"]
+    )
 
-    # ── the ordinal is per engine: two logs collide ───────────────────
-    other = _fresh_agent("identity-other")
-    other.engine._event_log = TensionEventLog(max_events=100_000)
+    # ── the ordinal and the id are per log: two agents collide, and the
+    #    agent id is what tells them apart ──────────────────────────────
+    other = _fresh_agent("identity-other", enable_event_log=True)
     other.engine.apply_feedback(
         Feedback(
             source=Pillar.PRAXIS,
@@ -511,12 +530,23 @@ def _event_identity_self_test(refresh: bool = False) -> dict[str, Any]:
             reason="event identity self-test (second engine)",
         )
     )
+    other_events = other.engine.event_log.events()
     mine = {e.tick for e in events}
-    theirs = {e.tick for e in other.engine.event_log.events()}
+    theirs = {e.tick for e in other_events}
     res["ordinal_collides_across_engines"] = bool(mine & theirs)
     res["tick_is_global"] = not bool(mine & theirs)
+    res["ids_collide_across_logs"] = bool(
+        {e.event_id for e in events} & {e.event_id for e in other_events}
+    )
+    res["agent_ids_distinct"] = bool(
+        {e.agent_id for e in events} and {e.agent_id for e in other_events}
+        and {e.agent_id for e in events} != {e.agent_id for e in other_events}
+    )
+    res["attribution_separates_agents"] = bool(
+        res["ids_collide_across_logs"] and res["agent_ids_distinct"]
+    )
 
-    # ── FIFO eviction is silent ───────────────────────────────────────
+    # ── FIFO eviction reports what it dropped ─────────────────────────
     small = TensionEventLog(max_events=5)
     template = events[0]
     for i in range(8):
@@ -532,18 +562,27 @@ def _event_identity_self_test(refresh: bool = False) -> dict[str, Any]:
         )
     res["fifo_keeps"] = len(small.events())
     res["fifo_total"] = small.total_events
-    res["fifo_dropped_before"] = max(0, small.total_events - len(small.events()))
-    res["fifo_drops_silently"] = bool(
-        res["fifo_keeps"] == 5 and res["fifo_total"] == 8 and res["fifo_dropped_before"] == 3
+    res["fifo_dropped_before"] = int(small.dropped_before)
+    res["fifo_first_event_id"] = int(small.events()[0].event_id) if small.events() else None
+    res["fifo_reports_dropped_before"] = bool(
+        res["fifo_keeps"] == 5
+        and res["fifo_total"] == 8
+        and res["fifo_dropped_before"] == 3
+        and res["fifo_first_event_id"] == 3
     )
 
     res["passed"] = bool(
         res["agent_log_off_by_default"]
         and res["ordinal_counts_events"]
-        and not res["has_event_id"]
-        and not res["has_agent_id"]
+        and res["has_event_id"]
+        and res["has_agent_id"]
+        and res["has_agent_tick"]
+        and res["event_ids_monotone"]
+        and res["agent_id_stamped"]
+        and res["agent_tick_is_separate"]
         and res["ordinal_collides_across_engines"]
-        and res["fifo_drops_silently"]
+        and res["attribution_separates_agents"]
+        and res["fifo_reports_dropped_before"]
     )
     _EVENT_IDENTITY_SELF_TEST_CACHE = res
     return res
@@ -554,7 +593,8 @@ def _event_identity_state(agent: Any, el: Any) -> dict[str, Any]:
 
     ``max_ordinal`` is the engine's event counter, ``agent_tick`` is
     ``agent.tick_count`` — the two the feed must not conflate.  ``dropped_before``
-    is the FIFO offset the log does not report: ``total_events - len(events)``.
+    is read from the log when it reports one (DEP-025) and falls back to
+    ``total_events - len(events)`` for a log that predates the property.
     """
     st = _event_identity_self_test()
     events = el.events() if el is not None else []
@@ -566,11 +606,17 @@ def _event_identity_state(agent: Any, el: Any) -> dict[str, Any]:
     agent_tick = int(getattr(agent, "tick_count", 0) or 0)
     total = int(getattr(el, "total_events", 0) or 0) if el is not None else 0
     kept = len(events)
+    reported = getattr(el, "dropped_before", None) if el is not None else None
+    dropped_before = (
+        int(reported) if isinstance(reported, int) else max(0, total - kept)
+    )
+    last = events[-1] if events else None
     return {
         "fields": live_fields,
         "field_count": len(live_fields),
         "has_event_id": any(f in live_fields for f in EVENT_ID_FIELD_NAMES),
         "has_agent_id": any(f in live_fields for f in EVENT_AGENT_ID_FIELD_NAMES),
+        "has_agent_tick": any(f in live_fields for f in EVENT_AGENT_TICK_FIELD_NAMES),
         "tick_is_event_ordinal": True,
         "tick_is_global": bool(st.get("tick_is_global", False)),
         "agent_log_off_by_default": bool(st.get("agent_log_off_by_default", False)),
@@ -582,10 +628,16 @@ def _event_identity_state(agent: Any, el: Any) -> dict[str, Any]:
         "total_events": total,
         "kept": kept,
         "max_events": int(getattr(el, "max_events", 0) or 0) if el is not None else 0,
-        "dropped_before": max(0, total - kept),
+        "dropped_before": dropped_before,
+        "dropped_before_reported_by_log": isinstance(reported, int),
+        "first_event_id": int(events[0].event_id) if events and events[0].event_id is not None else None,
+        "last_event_id": int(last.event_id) if last is not None and last.event_id is not None else None,
+        "last_event_agent_tick": int(last.agent_tick) if last is not None and last.agent_tick is not None else None,
+        "last_event_has_agent": bool(last is not None and last.agent_id),
         "self_test": st,
         "passed": bool(st.get("passed", False)),
     }
+
 
 
 # ── Safety envelope: boundedness by the clamp (direction 6, DEP-018) ──
@@ -1551,6 +1603,15 @@ class LiveAgent:
         """Execute one agent tick: apply feedback, process pillars."""
         with self._lock:
             from isonome.types import Feedback, Pillar
+            # DEP-025: this driver advances the agent's tick counter itself, so
+            # it must also bind the event attribution before any feedback lands
+            # — same order as IsonomeAgent.tick() (increment, bind, record).
+            self.agent._tick_count += 1
+            self.tick_count += 1
+            self.agent.engine.set_event_attribution(
+                agent_id=str(self.agent.identity.id),
+                agent_tick=self.agent._tick_count,
+            )
             axes = list(self.agent.engine._axes.keys())
             for bias_axis, bias_signal in self.bias_axes.items():
                 axis_obj = self.agent.engine._axes.get(bias_axis)
@@ -1580,8 +1641,6 @@ class LiveAgent:
                 )
                 self.agent.engine.apply_feedback(fb)
 
-            self.agent._tick_count += 1
-            self.tick_count += 1
             if self.tick_count % 10 == 0:
                 self.agent._sync_metacognitive_profile()
 

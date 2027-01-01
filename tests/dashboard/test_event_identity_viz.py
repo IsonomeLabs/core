@@ -36,6 +36,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from dashboard.server import (
     EVENT_AGENT_ID_FIELD_NAMES,
+    EVENT_AGENT_TICK_FIELD_NAMES,
     EVENT_ID_FIELD_NAMES,
     LiveAgent,
     _event_identity_self_test,
@@ -48,8 +49,22 @@ from isonome.types import Feedback, Pillar
 
 _DASHBOARD_HTML = _PROJECT_ROOT / "dashboard" / "index.html"
 
-#: The 8 fields direction 4.1 measured, sorted.
+#: The 8 fields direction 4.1 measured, plus the 3 DEP-025 identity fields.
 MEASURED_FIELDS = [
+    "agent_id",
+    "agent_tick",
+    "axis_id",
+    "confidence",
+    "delta",
+    "event_id",
+    "event_type",
+    "position_after",
+    "position_before",
+    "source_pillar",
+    "tick",
+]
+#: The fields direction 4.1 measured, before DEP-025.
+LEGACY_FIELDS = [
     "axis_id",
     "confidence",
     "delta",
@@ -167,55 +182,79 @@ class TestEventIdentitySelfTest:
         assert res["ordinal_counts_events"] is True
         assert res["ordinal_after_feedbacks"] == 8
         assert res["agent_tick_after_feedbacks"] == 0
-        # identity fields are absent — the 8 measured fields, no more
+        # DEP-025: the event carries an id and its recorder — 11 fields
         assert res["event_fields"] == MEASURED_FIELDS
-        assert res["has_event_id"] is False
-        assert res["has_agent_id"] is False
-        # the ordinal is per engine: two agents collide
+        assert res["has_event_id"] is True
+        assert res["has_agent_id"] is True
+        assert res["has_agent_tick"] is True
+        assert res["event_ids_monotone"] is True
+        assert res["agent_id_stamped"] is True
+        assert res["agent_tick_is_separate"] is True
+        # still per engine: two agents' ordinals collide, agent_id separates
         assert res["ordinal_collides_across_engines"] is True
         assert res["tick_is_global"] is False
-        # FIFO evicts silently: 8 recorded, 5 kept, 3 gone
+        assert res["attribution_separates_agents"] is True
+        # FIFO eviction reports what it dropped: 8 recorded, 5 kept, 3 gone
         assert res["fifo_keeps"] == 5
         assert res["fifo_total"] == 8
         assert res["fifo_dropped_before"] == 3
-        assert res["fifo_drops_silently"] is True
+        assert res["fifo_first_event_id"] == 3
+        assert res["fifo_reports_dropped_before"] is True
 
-    def test_event_id_field_is_detected(self, clean_self_test_cache, monkeypatch):
-        """The self-test reads the fields, not a hard-coded False."""
+    def test_missing_event_id_fails_the_self_test(self, clean_self_test_cache, monkeypatch):
+        """The self-test reads the fields, not a hard-coded True."""
         original = TensionEvent.to_dict
 
-        def with_id(self):
+        def without_id(self):
             data = original(self)
-            data["event_id"] = data.get("tick")
+            data.pop("event_id", None)
             return data
 
-        monkeypatch.setattr(TensionEvent, "to_dict", with_id)
+        monkeypatch.setattr(TensionEvent, "to_dict", without_id)
         try:
             res = _event_identity_self_test(refresh=True)
         finally:
             monkeypatch.undo()
             _event_identity_self_test(refresh=True)
-        assert res["has_event_id"] is True
+        assert res["has_event_id"] is False
         assert res["passed"] is False
 
-    def test_agent_id_field_is_detected(self, clean_self_test_cache, monkeypatch):
+    def test_missing_agent_id_fails_the_self_test(self, clean_self_test_cache, monkeypatch):
         original = TensionEvent.to_dict
 
-        def with_agent(self):
+        def without_agent(self):
             data = original(self)
-            data["agent_id"] = "agent-0"
+            data.pop("agent_id", None)
             return data
 
-        monkeypatch.setattr(TensionEvent, "to_dict", with_agent)
+        monkeypatch.setattr(TensionEvent, "to_dict", without_agent)
         try:
             res = _event_identity_self_test(refresh=True)
         finally:
             monkeypatch.undo()
             _event_identity_self_test(refresh=True)
-        assert res["has_agent_id"] is True
+        assert res["has_agent_id"] is False
         assert res["passed"] is False
         assert "agent_id" in EVENT_AGENT_ID_FIELD_NAMES
         assert "event_id" in EVENT_ID_FIELD_NAMES
+
+    def test_missing_agent_tick_fails_the_self_test(self, clean_self_test_cache, monkeypatch):
+        original = TensionEvent.to_dict
+
+        def without_agent_tick(self):
+            data = original(self)
+            data.pop("agent_tick", None)
+            return data
+
+        monkeypatch.setattr(TensionEvent, "to_dict", without_agent_tick)
+        try:
+            res = _event_identity_self_test(refresh=True)
+        finally:
+            monkeypatch.undo()
+            _event_identity_self_test(refresh=True)
+        assert res["has_agent_tick"] is False
+        assert res["passed"] is False
+        assert "agent_tick" in EVENT_AGENT_TICK_FIELD_NAMES
 
     def test_cache_is_reused(self, clean_self_test_cache):
         first = _event_identity_self_test(refresh=True)
@@ -228,7 +267,6 @@ class TestEventIdentitySelfTest:
 
 class TestEventIdentityState:
     def test_live_agent_ordinal_exceeds_agent_tick(self, clean_self_test_cache):
-        agent = _logged_agent()
         live = LiveAgent("identity-live")
         for _ in range(10):
             live.tick()
@@ -242,10 +280,17 @@ class TestEventIdentityState:
         assert ident["ordinal_equals_agent_tick"] is False
         assert ident["events_per_tick"] == round(ident["max_ordinal"] / agent_tick, 2)
         assert ident["tick_is_event_ordinal"] is True
-        assert ident["has_event_id"] is False
-        assert ident["has_agent_id"] is False
-        assert ident["field_count"] == 8
+        # DEP-025: the event now carries an id and its recorder
+        assert ident["has_event_id"] is True
+        assert ident["has_agent_id"] is True
+        assert ident["has_agent_tick"] is True
+        assert ident["field_count"] == 11
         assert ident["fields"] == MEASURED_FIELDS
+        assert ident["first_event_id"] == 0
+        assert ident["last_event_id"] == ident["total_events"] - 1
+        assert ident["last_event_has_agent"] is True
+        assert ident["last_event_agent_tick"] == agent_tick
+        assert ident["dropped_before_reported_by_log"] is True
         assert ident["agent_log_off_by_default"] is True
         assert ident["passed"] is True
         assert agent_tick == 0 or ident["dropped_before"] == 0
@@ -258,7 +303,7 @@ class TestEventIdentityState:
         assert ident["ordinal_equals_agent_tick"] is False
 
     def test_fifo_offset_is_reported(self, clean_self_test_cache):
-        """The log does not report dropped_before; the panel reports it."""
+        """DEP-025: the log reports dropped_before, and the front id equals it."""
         agent = _logged_agent(max_events=5)
         axes = sorted(agent.engine._axes.keys())
         for i in range(8):
@@ -275,6 +320,8 @@ class TestEventIdentityState:
         assert ident["total_events"] == 8
         assert ident["max_events"] == 5
         assert ident["dropped_before"] == 3
+        assert ident["dropped_before_reported_by_log"] is True
+        assert ident["first_event_id"] == 3
         assert ident["max_ordinal"] == 8
 
     def test_ordinal_matches_agent_tick_when_one_event_per_tick(
@@ -367,18 +414,29 @@ class TestEventIdentityHeadlessRender:
         assert "EVENT IDENTITY" in ident
         assert "DEP-025" in ident
         assert "ORDINAL \u2260 TICK" in ident
-        assert "NO EVENT ID" in ident
-        assert "NO AGENT ID" in ident
+        assert "HAS EVENT ID" in ident
+        assert "NO EVENT ID" not in ident
+        assert "HAS AGENT ID" in ident
+        assert "NO AGENT ID" not in ident
+        assert "HAS AGENT TICK" in ident
+        assert "NO AGENT TICK" not in ident
+        assert "EVENT ID PER-LOG" in ident
         assert "ORDINAL PER-ENGINE" in ident
         assert "IDENTITY SELF-TEST PASS" in ident
         assert "IDENTITY SELF-TEST FAIL" not in ident
         assert "event ordinal <b>" in ident
         assert "agent tick <b>" in ident
         assert "ordinals per tick <b>\u00d7" in ident
-        assert "event fields <b>8</b>" in ident
+        assert "event fields <b>11</b>" in ident
+        assert "last event id <b>" in ident
         assert "dropped before <b>0</b>" in ident
         assert "FIFO DROPPED" not in ident
         assert "join on descriptor.tick is off by" in ident
+        # the note now states the contract that holds, not the gap
+        assert "Events now carry their own event_id" in ident
+        assert "attributed by agent_id, not by ordinal" in ident
+        assert "no agent id" not in ident
+        assert "Events carry no id" not in ident
         # the feed rows read E<n>, with the tooltip saying what it is
         assert "eventlog-feed-time" in out["log"]
         assert "the engine's event ordinal, not the agent tick" in out["log"]
