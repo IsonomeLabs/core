@@ -65,10 +65,10 @@ class TestCellANamespace:
         assert a["top_level_has_all"] is False
 
     def test_package_contains_far_more_than_it_exports(self, a):
-        assert a["python_files"] == 106
-        assert a["public_classes"] == 232
-        assert a["public_functions"] == 26
-        assert a["docstring_coverage"] == pytest.approx(0.8682, abs=1e-4)
+        assert a["python_files"] == 107
+        assert a["public_classes"] == 233
+        assert a["public_functions"] == 28
+        assert a["docstring_coverage"] == pytest.approx(0.8697, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [
@@ -88,35 +88,29 @@ class TestCellANamespace:
 class TestCellBInstallClosure:
     """The declared dependency set cannot import the agent."""
 
-    def test_declared_dependencies_are_three(self, b):
-        assert b["declared_dependency_names"] == ["pydantic", "rich", "typer"]
+    def test_declared_dependencies_are_four(self, b):
+        assert b["declared_dependency_names"] == ["numpy", "pydantic", "rich", "typer"]
         assert list(b["extras"]) == ["pi0", "vla", "sim", "dev"]
 
-    def test_three_of_thirteen_public_modules_import(self, b):
+    def test_all_thirteen_public_modules_import(self, b):
         assert len(b["public_modules"]) == 13
-        assert b["importable_with_declared_deps_count"] == 3
-        assert b["importable_with_declared_deps_only"] == [
-            "isonome", "isonome.core.config", "isonome.cli",
-        ]
-        assert b["failed_with_declared_deps_count"] == 10
+        assert b["importable_with_declared_deps_count"] == 13
+        assert b["importable_with_declared_deps_only"] == b["public_modules"]
+        assert b["failed_with_declared_deps_count"] == 0
 
     def test_numpy_is_the_first_wall(self, b):
         assert "isonome.types" in b["fails_when_only_numpy_blocked"]
         assert len(b["fails_when_only_numpy_blocked"]) == 6
         assert "isonome/types/__init__.py" in b["first_import_line_needing_numpy"]
 
-    def test_torch_is_required_by_the_runtime_not_only_the_vla_extra(self, b):
-        assert "isonome.safety" in b["fails_when_only_torch_blocked"]
-        assert "isonome.core.app" in b["fails_when_only_torch_blocked"]
-        assert "isonome.core.agent" in b["fails_when_only_torch_blocked"]
-        assert len(b["fails_when_only_torch_blocked"]) == 6
+    def test_torch_is_no_longer_required_at_import(self, b):
+        # torch stays an optional (vla) extra; every public module imports
+        # without it.  Construction-time failures name the extra (DEP-044).
+        assert b["fails_when_only_torch_blocked"] == []
 
-    def test_declaring_numpy_alone_leaves_six_modules_needing_torch(self, b):
-        assert b["importable_if_numpy_declared_count"] == 7
-        assert b["still_failing_after_numpy_declared"] == [
-            "isonome.bridge", "isonome.cognition", "isonome.core.agent",
-            "isonome.core.app", "isonome.praxis", "isonome.safety",
-        ]
+    def test_declaring_numpy_closes_the_import_closure(self, b):
+        assert b["importable_if_numpy_declared_count"] == 13
+        assert b["still_failing_after_numpy_declared"] == []
 
     def test_version_skew_between_pyproject_and_package(self, b):
         assert b["pyproject_version"] == "0.2.0"
@@ -257,9 +251,9 @@ class TestCellHWheel:
         assert w["examples_shipped"] == 0
         assert w["tests_shipped"] == 0
         assert w["dashboard_shipped"] == 0
-        assert w["file_count"] == 110
+        assert w["file_count"] == 111
         assert any("isonome = isonome.cli:app" in ln for ln in w["entry_points"])
         assert w["has_py_typed"] is False
         joined = "\n".join(w["requires_dist"])
-        assert "numpy" not in joined
+        assert "numpy>=1.24" in joined
         assert "torch; extra == 'vla'" in joined
