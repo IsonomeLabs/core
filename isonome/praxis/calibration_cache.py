@@ -29,11 +29,13 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Optional
-
-import torch
+from typing import TYPE_CHECKING, Any, Optional
 
 from isonome.utils.logging import get_layer_logger
+from isonome.utils.optional_deps import torch as _torch
+
+if TYPE_CHECKING:  # annotation-only; torch is an optional (vla) dependency
+    import torch
 
 
 @dataclass(frozen=True)
@@ -237,6 +239,7 @@ class CalibrationCache:
             Cache namespace to search.
         """
         namespace = namespace or self.default_namespace
+        torch = _torch()
         query = torch.as_tensor(topology_vector, dtype=torch.float32).flatten()
         matches: list[tuple[float, CertifiedPolicyPackage]] = []
         ns_dir = self.root / namespace
@@ -301,7 +304,7 @@ class CalibrationCache:
 
     @staticmethod
     def _tensor_to_list(tensor: torch.Tensor) -> list[float]:
-        return torch.as_tensor(tensor).flatten().tolist()
+        return _torch().as_tensor(tensor).flatten().tolist()
 
     @staticmethod
     def _rm_tree(path: Path) -> None:

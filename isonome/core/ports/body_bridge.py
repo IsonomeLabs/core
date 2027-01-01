@@ -20,9 +20,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import List
-
-import torch
+from typing import TYPE_CHECKING, List
 
 from isonome.core.state import (
     CorrectedMotorCommand,
@@ -31,6 +29,10 @@ from isonome.core.state import (
     RawSensorState,
 )
 from isonome.utils.logging import get_layer_logger
+from isonome.utils.optional_deps import torch as _torch
+
+if TYPE_CHECKING:  # annotation-only; torch is an optional (vla) dependency
+    import torch
 
 
 class BridgePortError(RuntimeError):
@@ -195,6 +197,7 @@ class BodyBridge(ABC):
         not already know how to map canonical 14-DOF intent to the
         robot's joint count.  It truncates or pads with zeros.
         """
+        torch = _torch()
         if canonical.numel() == 0:
             return torch.zeros(robot_dof)
 
@@ -212,6 +215,7 @@ class BodyBridge(ABC):
         """Normalize camera frames to a list of torch tensors."""
         if frames is None:
             return []
+        torch = _torch()
         if isinstance(frames, torch.Tensor):
             if frames.ndim == 3:
                 return [frames]

@@ -8,10 +8,21 @@ from __future__ import annotations
 import time
 import warnings
 from enum import Enum
-from typing import Any, List, Literal
+from typing import TYPE_CHECKING, Any, List, Literal
 
-import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from isonome.utils.optional_deps import torch as _torch
+
+if TYPE_CHECKING:  # annotation-only; torch is an optional (vla) dependency
+    import torch
+
+    TensorLike = torch.Tensor
+else:
+    # pydantic resolves field annotations at class creation, so the name must
+    # exist at runtime without importing torch (DEP-044).  The `mode="before"`
+    # validators below coerce to a real tensor when one is needed.
+    TensorLike = Any
 
 
 # ---------------------------------------------------------------------------
@@ -26,21 +37,21 @@ class RawSensorState(BaseModel):
     Never feed post-kernel corrected states into the perception pipeline.
     """
     
-    proprioception: torch.Tensor
-    camera_frames: List[torch.Tensor] = Field(default_factory=list)
+    proprioception: TensorLike
+    camera_frames: List[TensorLike] = Field(default_factory=list)
     timestamp: float = Field(default_factory=time.time)
     
     @field_validator("proprioception", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     @field_validator("camera_frames", mode="before")
     @classmethod
-    def _validate_tensor_list(cls, v: Any) -> List[torch.Tensor]:
+    def _validate_tensor_list(cls, v: Any) -> List[TensorLike]:
         if v is None:
             return []
-        return [torch.as_tensor(item) for item in v]
+        return [_torch().as_tensor(item) for item in v]
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -58,13 +69,13 @@ class CanonicalActionChunk(BaseModel):
     14-DOF end-effector intent).
     """
     
-    actions: torch.Tensor  # shape: [chunk_size, canonical_dim]
+    actions: TensorLike  # shape: [chunk_size, canonical_dim]
     is_frozen_policy_output: Literal[True] = True
     
     @field_validator("actions", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -76,13 +87,13 @@ class CorrectedMotorCommand(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     """Robot-specific motor commands after kernel correction."""
     
-    commands: torch.Tensor
+    commands: TensorLike
     robot_hash: str = ""
     
     @field_validator("commands", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -110,14 +121,14 @@ class ExecutionResult(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     """What actually happened after motor execution."""
     
-    final_proprioception: torch.Tensor
+    final_proprioception: TensorLike
     success: bool = True
     error_metric: float = 0.0
     
     @field_validator("final_proprioception", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -138,13 +149,13 @@ class JointLimits(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     """Per-joint safety limits."""
     
-    lower: torch.Tensor
-    upper: torch.Tensor
+    lower: TensorLike
+    upper: TensorLike
     
     @field_validator("lower", "upper", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -157,12 +168,12 @@ class MotorCommandChunk(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     """A chunk of motor commands at policy frequency."""
     
-    commands: torch.Tensor  # shape: [chunk_size, robot_dof]
+    commands: TensorLike  # shape: [chunk_size, robot_dof]
     
     @field_validator("commands", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -174,12 +185,12 @@ class MotorCommand(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     """Single-step motor command at control frequency."""
     
-    command: torch.Tensor
+    command: TensorLike
     
     @field_validator("command", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -204,14 +215,14 @@ class SafeMotorCommand(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     """Motor command after safety enforcement."""
     
-    command: torch.Tensor
+    command: TensorLike
     was_clamped: bool = False
     emergency_stop: bool = False
     
     @field_validator("command", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -242,7 +253,7 @@ class PartialAction(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     agent_id: str
-    commands: torch.Tensor  # shape: [..., agent_dof]
+    commands: TensorLike  # shape: [..., agent_dof]
     dof_slice: slice = slice(0, 0)  # maps into full robot command vector
     priority: int = 0  # higher = more important (for PRIORITY strategy)
     weight: float = 1.0  # blend weight (for WEIGHTED_AVERAGE strategy)
@@ -251,7 +262,7 @@ class PartialAction(BaseModel):
     @field_validator("commands", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
 
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -266,7 +277,7 @@ class FullAction(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    commands: torch.Tensor  # shape: [..., total_dof]
+    commands: TensorLike  # shape: [..., total_dof]
     source_map: dict[str, slice] = Field(default_factory=dict)
     merged_from: list[str] = Field(default_factory=list)
     strategy: MergeStrategy = MergeStrategy.PRIORITY
@@ -274,7 +285,7 @@ class FullAction(BaseModel):
     @field_validator("commands", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        return torch.as_tensor(v)
+        return _torch().as_tensor(v)
 
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
@@ -401,13 +412,13 @@ class TopologyVectorState(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    features: torch.Tensor  # shape: [32]
+    features: TensorLike  # shape: [32]
     topology_hash: str = ""
 
     @field_validator("features", mode="before")
     @classmethod
     def _validate_tensor(cls, v: Any) -> torch.Tensor:
-        t = torch.as_tensor(v)
+        t = _torch().as_tensor(v)
         if t.shape != (32,):
             raise ValueError(f"TopologyVectorState.features must have shape (32,), got {t.shape}")
         return t

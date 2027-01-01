@@ -28,9 +28,12 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
-import torch
+from isonome.utils.optional_deps import torch as _torch
+
+if TYPE_CHECKING:  # annotation-only; torch is an optional (vla) dependency
+    import torch
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +104,7 @@ class TopologyVector:
     def _compute_hash(features: torch.Tensor) -> str:
         """SHA-256 hex digest of the quantized feature vector."""
         # Quantize to 4 decimal places for stable hashing
+        torch = _torch()
         quantized = torch.round(features * 10000).to(torch.int32)
         data = quantized.numpy().tobytes()
         return hashlib.sha256(data).hexdigest()
@@ -391,6 +395,7 @@ class MorphologyAnalyzer:
 
     def _build_topology_vector(self) -> TopologyVector:
         bm = self.base_morphology
+        torch = _torch()
         features = torch.zeros(TopologyVector.DIM)
 
         # Dims 0-2: Base type one-hot

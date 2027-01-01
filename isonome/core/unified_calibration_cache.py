@@ -41,11 +41,13 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-
-import torch
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from isonome.utils.logging import get_layer_logger
+from isonome.utils.optional_deps import torch as _torch
+
+if TYPE_CHECKING:  # annotation-only; torch is an optional (vla) dependency
+    import torch
 
 
 # ---------------------------------------------------------------------------
@@ -561,6 +563,7 @@ class UnifiedCalibrationCache:
             If True, only return certified entries.
         """
         namespace = namespace or self.default_namespace
+        torch = _torch()
         query = torch.as_tensor(topology_vector, dtype=torch.float32).flatten()
         matches: list[tuple[float, UnifiedCacheEntry]] = []
 
@@ -775,8 +778,8 @@ class UnifiedCalibrationCache:
             ik = self._ik(namespace, key.composite_hash())
             tv_list = payload.get("meta", {}).get("topology_vector")
             if tv_list is not None:
-                self._topology_vectors[ik] = torch.tensor(
-                    tv_list, dtype=torch.float32
+                self._topology_vectors[ik] = _torch().tensor(
+                    tv_list, dtype=_torch().float32
                 )
             return entry
         except (json.JSONDecodeError, KeyError):
@@ -799,7 +802,7 @@ class UnifiedCalibrationCache:
 
     @staticmethod
     def _tensor_to_list(tensor: torch.Tensor) -> list[float]:
-        return torch.as_tensor(tensor).flatten().tolist()
+        return _torch().as_tensor(tensor).flatten().tolist()
 
     @staticmethod
     def _rm_tree(path: Path) -> None:

@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from isonome.bridge.factory import build_body_bridge
 from isonome.core.config import AppConfig
@@ -25,12 +25,34 @@ from isonome.core.state import (
     ExecutionResult,
     RawSensorState,
 )
-from isonome.core.layers.soma import SomaLayer
-from isonome.core.layers.jepa import JEPALayer
-from isonome.core.layers.cortex import CortexLayer
-from isonome.core.layers.reflex import ReflexLayer
-from isonome.core.layers.plasticity import PlasticityLayer
 from isonome.utils.logging import get_layer_logger
+from isonome.utils.optional_deps import torch as _torch
+
+if TYPE_CHECKING:  # the layer stack is torch-backed; annotations only here
+    from isonome.core.layers.cortex import CortexLayer
+    from isonome.core.layers.jepa import JEPALayer
+    from isonome.core.layers.plasticity import PlasticityLayer
+    from isonome.core.layers.reflex import ReflexLayer
+    from isonome.core.layers.soma import SomaLayer
+
+
+def _import_layers():
+    """Import the torch-backed layer stack on first construction.
+
+    The four-layer kernel is implemented in torch, which is an optional
+    (``vla``) dependency.  Importing it at module scope would make
+    ``import isonome.core.agent`` fail on the declared install; instead the
+    error is raised when an Agent is constructed and it names the extra
+    (DEP-044).
+    """
+    _torch()  # raises MissingOptionalDependency naming the extra if absent
+    from isonome.core.layers.cortex import CortexLayer
+    from isonome.core.layers.jepa import JEPALayer
+    from isonome.core.layers.plasticity import PlasticityLayer
+    from isonome.core.layers.reflex import ReflexLayer
+    from isonome.core.layers.soma import SomaLayer
+
+    return SomaLayer, JEPALayer, CortexLayer, ReflexLayer, PlasticityLayer
 
 
 class Agent:
@@ -43,6 +65,10 @@ class Agent:
         self._config = config
         self._logger = get_layer_logger(f"agent.{config.agent_name}")
         self._mode = AgentMode.BOOT
+
+        SomaLayer, JEPALayer, CortexLayer, ReflexLayer, PlasticityLayer = (
+            _import_layers()
+        )
 
         # Body bridge — the integration point between core and sim/hardware
         self._body_bridge = build_body_bridge(config)
