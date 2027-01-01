@@ -20,7 +20,8 @@ Read-only.  Six cells:
                  decay path points in silence.
   C delegation — the mode a weak metacognitive dimension produces, the
                  decision it forces, the number of trials until the weak
-                 dimension clears, and how far the ECE threshold walks.
+                 dimension clears, and which knob the accuracy feedback moves
+                 (after DEP-030: the risk cutoff, not the ECE boundary).
   D rehearsal  — where the interval clamp binds across (significance,
                  rehearsal count), and how far the effective half-life
                  outruns the 24 h ceiling.
@@ -267,19 +268,25 @@ def delegation_cell(bad_trials: int = 200, good_trial_cap: int = 500) -> dict:
             recovery = t
             break
 
-    # ECE threshold walk: perfect delegation accuracy, no calibrator feedback
+    # Decision-knob walk: perfect delegation accuracy, no calibrator feedback.
+    # DEP-030 / iter-053: the walk moves overconfident_risk_threshold to its
+    # ceiling (CRITICAL = 4.0); ece_threshold never moves.
     cal2 = ConfidenceCalibrator()
     for _ in range(60):
         cal2.record(0.9, True)
     gate2 = DelegationGate(calibrator=cal2)
-    start = gate2.ece_threshold
-    steps_to_floor = None
+    ece_start = gate2.ece_threshold
+    risk_start = gate2.overconfident_risk_threshold
+    steps_to_ceiling = None
     for i in range(1, 300):
         gate2.record_outcome(
             DelegationOutcomeFactory.success(i, gate2)
         )
-        if gate2.ece_threshold <= 0.0500001 and steps_to_floor is None:
-            steps_to_floor = i
+        if (
+            gate2.overconfident_risk_threshold >= 4.0 - 1e-9
+            and steps_to_ceiling is None
+        ):
+            steps_to_ceiling = i
             break
 
     return {
@@ -292,18 +299,28 @@ def delegation_cell(bad_trials: int = 200, good_trial_cap: int = 500) -> dict:
         "effective_risk_threshold": risk_threshold,
         "weak_dimension_evidence_window": 200,
         "trials_to_clear_weak_dimension": recovery,
-        "ece_threshold_start": round(start, 4),
+        "ece_threshold_start": round(ece_start, 4),
         "ece_threshold_after_walk": round(gate2.ece_threshold, 4),
-        "outcomes_to_ece_floor": steps_to_floor,
-        "adapt_inversion": delegation_adapt_inversion(),
+        "risk_threshold_start": round(risk_start, 4),
+        "risk_threshold_after_walk": round(gate2.overconfident_risk_threshold, 4),
+        "outcomes_to_risk_ceiling": steps_to_ceiling,
+        "adapt_direction": delegation_adapt_direction(),
     }
 
 
 class DelegationOutcomeFactory:
-    """minimal DelegationOutcome builder (successful outcome, no feedback)."""
+    """minimal DelegationOutcome builder (no calibrator feedback)."""
 
     @staticmethod
     def success(i: int, gate: DelegationGate):
+        return DelegationOutcomeFactory.make(i, gate, actual_success=True)
+
+    @staticmethod
+    def failure(i: int, gate: DelegationGate):
+        return DelegationOutcomeFactory.make(i, gate, actual_success=False)
+
+    @staticmethod
+    def make(i: int, gate: DelegationGate, *, actual_success: bool):
         from isonome.praxis.delegation import DelegationOutcome
 
         return DelegationOutcome(
@@ -311,21 +328,29 @@ class DelegationOutcomeFactory:
             action_description="ok",
             action_risk=2,
             predicted_confidence=0.8,
-            actual_success=True,
+            actual_success=actual_success,
             delegated_mode=gate.compute_mode(),
             ece_at_delegation=gate.ece_threshold,
             feedback_to_calibrator=False,
         )
 
 
-def delegation_adapt_inversion() -> dict:
-    """Does ``_adapt_threshold`` move the delegation policy the way it says?
+def delegation_adapt_direction() -> dict:
+    """Which way does ``_adapt_threshold`` move the gate?
 
-    Its docstring: accuracy > 0.8 -> "tighten threshold -> fewer delegations".
-    The threshold is the MODERATE / OVERCONFIDENT boundary, and the two sides
-    have opposite decision rules, so lowering it can move an agent *into* the
-    delegating side.  Measure it on a calibrator whose ECE sits on the
-    boundary (perfectly overconfident 0.9-confidence stream, 80% correct).
+    After DEP-030 (iter-053) the adapted knob is
+    ``overconfident_risk_threshold`` — the decision knob, compared as
+    ``risk_value >= threshold`` — and not ``ece_threshold`` (the MODERATE /
+    OVERCONFIDENT regime boundary).  Three cells:
+
+      (a) boundary: a calibrator whose ECE sits exactly on the threshold
+          (0.15).  The old rule flipped MODERATE -> OVERCONFIDENT -> DELEGATE
+          on 3 successful outcomes.  Now the mode should never move.
+      (b) high accuracy: an OVERCONFIDENT gate (ece_threshold 0.10) after 3
+          successes — a risk-2 action should stop being delegated (the risk
+          cutoff rose), i.e. the direction the docstring claims.
+      (c) low accuracy: the same gate after failed delegation — the cutoff
+          falls, so eventually a LOW-risk action is delegated too.
     """
     cal = ConfidenceCalibrator()
     for _ in range(40):
@@ -333,29 +358,90 @@ def delegation_adapt_inversion() -> dict:
     for _ in range(10):
         cal.record(0.9, False)
 
+    # (a) the regime boundary does not move
     gate = DelegationGate(calibrator=cal)
     before = {
         "ece": round(cal.compute_ece(), 4),
         "ece_threshold": round(gate.ece_threshold, 4),
+        "risk_threshold": round(gate.overconfident_risk_threshold, 4),
         "mode": gate.compute_mode().name,
         "decision": gate.check(_Action(99), risk_value=2).name,
     }
     flip = None
+    probed = 0
     for i in range(1, 50):
         gate.record_outcome(DelegationOutcomeFactory.success(i, gate))
+        probed = i
         if gate.compute_mode().name != before["mode"] and flip is None:
             flip = i
             break
     after = {
         "ece_threshold": round(gate.ece_threshold, 4),
+        "risk_threshold": round(gate.overconfident_risk_threshold, 4),
         "mode": gate.compute_mode().name,
         "decision": gate.check(_Action(100), risk_value=2).name,
     }
+
+    # (b) high accuracy on an overconfident gate
+    high = DelegationGate(calibrator=cal, ece_threshold=0.10)
+    high_before = {
+        "mode": high.compute_mode().name,
+        "risk_threshold": round(high.overconfident_risk_threshold, 4),
+        "decision_on_risk_2": high.check(_Action(1), risk_value=2).name,
+        "decision_on_risk_3": high.check(_Action(2), risk_value=3).name,
+    }
+    high_flip = None
+    for i in range(1, 20):
+        high.record_outcome(DelegationOutcomeFactory.success(i, high))
+        if (
+            high.check(_Action(10 + i), risk_value=2).name == "EXECUTE"
+            and high_flip is None
+        ):
+            high_flip = i
+            break
+    high_after = {
+        "mode": high.compute_mode().name,
+        "risk_threshold": round(high.overconfident_risk_threshold, 4),
+        "decision_on_risk_2": high.check(_Action(3), risk_value=2).name,
+        "decision_on_risk_3": high.check(_Action(4), risk_value=3).name,
+    }
+
+    # (c) low accuracy on an overconfident gate
+    low = DelegationGate(calibrator=cal, ece_threshold=0.10)
+    low_before = {
+        "risk_threshold": round(low.overconfident_risk_threshold, 4),
+        "decision_on_risk_1": low.check(_Action(5), risk_value=1).name,
+    }
+    low_flip = None
+    for i in range(1, 60):
+        low.record_outcome(DelegationOutcomeFactory.failure(i, low))
+        if (
+            low.check(_Action(20 + i), risk_value=1).name == "DELEGATE"
+            and low_flip is None
+        ):
+            low_flip = i
+            break
+    low_after = {
+        "risk_threshold": round(low.overconfident_risk_threshold, 4),
+        "decision_on_risk_1": low.check(_Action(6), risk_value=1).name,
+    }
+
     return {
         "before": before,
         "outcomes_to_flip": flip,
+        "probed_outcomes": probed,
         "after": after,
         "adapt_rule_guard_outcomes": 3,
+        "high_accuracy": {
+            "before": high_before,
+            "after": high_after,
+            "outcomes_to_narrow": high_flip,
+        },
+        "low_accuracy": {
+            "before": low_before,
+            "after": low_after,
+            "outcomes_to_delegate_low": low_flip,
+        },
     }
 
 

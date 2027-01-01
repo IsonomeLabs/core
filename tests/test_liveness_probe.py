@@ -137,30 +137,70 @@ def test_weak_dimension_clears_68_trials_after_the_stream_improves(
     assert delegation["trials_to_clear_weak_dimension"] == 68
 
 
-def test_ece_threshold_walks_to_the_floor_in_57_outcomes(delegation: dict) -> None:
+def test_outcomes_walk_the_risk_threshold_never_the_ece_boundary(
+    delegation: dict,
+) -> None:
+    """DEP-030 fix (iter-053): 300 successful outcomes drive the decision knob
+    to its CRITICAL ceiling; the ECE regime boundary does not move."""
     assert delegation["ece_threshold_start"] == pytest.approx(0.15)
-    assert delegation["ece_threshold_after_walk"] == pytest.approx(0.05)
-    assert delegation["outcomes_to_ece_floor"] == 57
+    assert delegation["ece_threshold_after_walk"] == pytest.approx(0.15)
+    assert delegation["risk_threshold_start"] == pytest.approx(2.0)
+    assert delegation["risk_threshold_after_walk"] == pytest.approx(4.0)
+    assert delegation["outcomes_to_risk_ceiling"] == 38
 
 
-def test_successful_outcomes_flip_the_gate_toward_delegating(delegation: dict) -> None:
-    """_adapt_threshold's stated intent is "high accuracy -> fewer delegations";
-    lowering the ECE threshold moves a borderline MODERATE agent into
-    OVERCONFIDENT, which delegates.  Measured: 3 successful outcomes."""
-    inv = delegation["adapt_inversion"]
+def test_successful_outcomes_no_longer_flip_the_gate_toward_delegating(
+    delegation: dict,
+) -> None:
+    """The DEP-030 inversion is gone: 49 successful outcomes leave a
+    borderline MODERATE gate in MODERATE/EXECUTE with the ECE boundary at
+    0.15.  Previously 3 successes flipped it to OVERCONFIDENT/DELEGATE."""
+    inv = delegation["adapt_direction"]
     assert inv["before"] == {
         "ece": 0.15,
         "ece_threshold": 0.15,
+        "risk_threshold": 2.0,
         "mode": "MODERATE",
         "decision": "EXECUTE",
     }
-    assert inv["outcomes_to_flip"] == 3
+    assert inv["outcomes_to_flip"] is None
+    assert inv["probed_outcomes"] == 49
     assert inv["after"] == {
-        "ece_threshold": 0.147,
-        "mode": "OVERCONFIDENT",
-        "decision": "DELEGATE",
+        "ece_threshold": 0.15,
+        "risk_threshold": 4.0,
+        "mode": "MODERATE",
+        "decision": "EXECUTE",
     }
     assert inv["adapt_rule_guard_outcomes"] == 3
+
+
+def test_high_accuracy_narrows_an_overconfident_gate(delegation: dict) -> None:
+    """Direction matches the docstring: high accuracy -> fewer delegations.
+    On an OVERCONFIDENT gate, 3 successes raise the risk cutoff to 2.04 and a
+    risk-2 action flips DELEGATE -> EXECUTE while HIGH-risk still delegates."""
+    hi = delegation["adapt_direction"]["high_accuracy"]
+    assert hi["before"] == {
+        "mode": "OVERCONFIDENT",
+        "risk_threshold": 2.0,
+        "decision_on_risk_2": "DELEGATE",
+        "decision_on_risk_3": "DELEGATE",
+    }
+    assert hi["outcomes_to_narrow"] == 3
+    assert hi["after"] == {
+        "mode": "OVERCONFIDENT",
+        "risk_threshold": 2.04,
+        "decision_on_risk_2": "EXECUTE",
+        "decision_on_risk_3": "DELEGATE",
+    }
+
+
+def test_low_accuracy_widens_the_overconfident_gate(delegation: dict) -> None:
+    """Failed delegation lowers the cutoff to the LOW floor (1.0), at which
+    point a LOW-risk action is delegated too (37 outcomes)."""
+    lo = delegation["adapt_direction"]["low_accuracy"]
+    assert lo["before"] == {"risk_threshold": 2.0, "decision_on_risk_1": "EXECUTE"}
+    assert lo["outcomes_to_delegate_low"] == 37
+    assert lo["after"] == {"risk_threshold": 1.0, "decision_on_risk_1": "DELEGATE"}
 
 
 # ── D: rehearsal scheduler — the ceiling absorbs the spacing law ──────────
