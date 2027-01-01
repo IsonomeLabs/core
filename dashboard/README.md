@@ -14,6 +14,11 @@ python -m dashboard.server --port 8420 --fleet-size 0
 # Attach a default band safety filter to the live agent so the BAND FILTER
 # section shows live counters (off by default, as in the framework)
 python -m dashboard.server --port 8420 --fleet-size 0 --attach-safety-filter
+
+# Attach a FeedbackCooldownManager so the ARBITRATION panel's ghost cooldown
+# hit on a dropped offer (DEP-050) is observable (off by default: a cooldown
+# manager changes the axis dynamics of every other panel)
+python -m dashboard.server --port 8420 --fleet-size 0 --attach-cooldown
 ```
 
 The server always wraps a real `IsonomeAgent` and drives it with synthetic
@@ -517,6 +522,63 @@ State block: `state["sdk_surface"]` — `available`, `root`, `measured_by`
 `console_scripts`, `python_requires`, `flags` (`dep044`, `dep045`, `dep046`,
 `dep047`). Cached in `_SDK_SURFACE_CACHE` per project root (the analysis is
 static; `_sdk_surface_state(refresh=True)` re-reads).
+
+### 🧮 Arbitration · Shared-Axis Collision (direction 11 / DEP-048..051)
+
+What `EquilibriumEngine.apply_feedback_batch()` composes when two pillars push
+the same tension axis in one batch — measured live on the agent's engine by
+`dashboard.server.ArbitrationProbe`, which wraps `apply_feedback_batch` and
+groups the offers by axis in batch order. Research counterpart:
+`research/cross-pillar-arbitration.md`, probe `examples/arbitration_probe.py`
+cells A–F.
+
+- **Rule row**: `RULE` (`last_writer_wins`, from probe cells A/B: the engine
+  matches `last_writer` on 3 scripted pairs and the 3-feedback menu, never
+  `sum`), `BATCH ORDER` (the agent's `_pillar_map` key order — `cognition →
+  praxis → mneme`, a literal, not caller order), `FEEDBACK SITES` (10 literal
+  `Feedback(tension_axis_id=...)` calls in the package, AST), `CROSS-PILLAR
+  SITES` (1: `isonome/cognition/pillar.py:929` pushes Mneme's
+  `consolidate_prune`), `AXES WITH >1 WRITER` (3 axes, `consolidate_prune` from
+  two packages), `EVENT TYPES` (8) and `SUPERSEDED TYPE` (ABSENT — nothing in
+  `TensionEventType` names an offered-but-not-applied feedback).
+- **Live row**: `BATCHES`, `OFFERED`, `STEPS` (distinct axes that actually
+  stepped; phase 2 iterates the `updates` keys), `DROPPED` (offers overwritten
+  before phase 2), `COLLISION BATCHES`, `PHANTOM EVENTS` (FEEDBACK_APPLIED
+  events emitted for offers that did not step), `DROPPED · COOLDOWN HITS`
+  (dropped offers whose `(pillar, axis)` cooldown `hit_count` moved during the
+  batch — only observable with `--attach-cooldown`), `CONFIDENCE INVERSIONS`
+  (collisions where an overwritten offer had higher confidence than the winner).
+- **Flags**: `DEP-048` (a shared-axis offer was silently overwritten),
+  `DEP-049` (a phantom FEEDBACK_APPLIED / reconstructed `position_before`),
+  `DEP-050` (a dropped offer spent cooldown), `DEP-051` (the shipped conflict
+  detector reports the dropped push as part of a conflict). Badge states:
+  `LAST WRITER WINS` (no drop observed yet) / `DROP SEEN` / `NO DATA` /
+  `UNAVAILABLE`.
+- **LAST BATCH** line: the offers of the last batch with `APPLIED` /
+  `SUPERSEDED` per offer and the actual axis change per axis.
+- **Table**: one row per axis — owner, AST writers (`package@file:line`),
+  collisions, dropped, last winner, position. A multi-writer axis renders red.
+- **Live demo fixture**: the dashboard's `LiveAgent` driver sends one
+  cross-pillar collision on `consolidate_prune` every 5th tick — cognition
+  −0.10 (conf 0.70) then mneme +0.30 (conf 0.70), the cell-D pair — through
+  `apply_feedback_batch`, so the panel shows a real drop, a phantom event, and
+  a conflict report (intensity 0.14 on a bare engine; it drifts upward on the
+  live agent because the detector pools the whole log — DEP-051).
+- **Cooldown is opt-in**: attaching a `FeedbackCooldownManager` by default
+  changes the axis dynamics of every other panel (a repeated push is damped
+  and no longer reaches the band edge), so it is wired only with
+  `python -m dashboard.server --attach-cooldown`. Without it `DEP-050` reads
+  clear and the warning says so.
+- **Honest scope**: the probe is a dashboard-side observation, not framework
+  telemetry — the framework has no expression for "offered but not applied"
+  (DEP-049), so the drop can only be counted from outside. `state["arbitration"]`
+  is the full payload: `observed_counts` (`batches`, `offered`, `steps`,
+  `dropped`, `collision_batches`, `collision_axes`, `dropped_by_axis`,
+  `winner_by_axis`, `phantom_events`, `cooldown_hits_dropped`,
+  `confidence_inversions`, `last_batch`), `sites`, `writers`,
+  `axes_multi_site`, `axes_multi_writer`, `cross_pillar_sites`, `event_types`,
+  `has_superseded_event_type`, `batch_order`, `conflict_reports`, `rows`,
+  `cooldown_manager`, `flags`.
 
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
