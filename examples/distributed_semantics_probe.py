@@ -23,6 +23,13 @@ fields now present.  The second is the exit question of DEP-025: a pillar that
 emits one feedback per axis *inside* ``agent.tick()`` — 10 agent ticks × 8
 axes — reports ``agent_tick`` 10 while the event ordinal reads 80.
 
+Cell A carries DEP-026: after iteration-051 the aggregate names the ticks it
+mixes (``FleetTensionView.cut()``, ``TensionSnapshot.tick``), so the cell now
+reports the cut of an uneven fleet (12/10/4 → skew 8, mixed True), the cut of
+an even one (skew 0, mixed False), the descriptor path agreeing with the agent
+path, and a bare ``engine.snapshot()`` (no tick) reported as an incomplete cut
+rather than silently counted as tick 0.
+
 Usage:
     python examples/distributed_semantics_probe.py
     python examples/distributed_semantics_probe.py --json
@@ -129,7 +136,13 @@ def walk(agent: IsonomeAgent, ticks: int, seed: int = 0) -> None:
 
 
 def cell_cut(plan: tuple[int, ...] = (12, 10, 4)) -> dict:
-    """Build a fleet view from agents that have ticked different amounts."""
+    """The logical-time surface of a fleet reading (DEP-026).
+
+    Three agents ticked 12 / 10 / 4: the question is whether the aggregate can
+    say *which ticks* it mixes.  Before DEP-026 it could not name a tick at
+    all — the only timestamp on a member was read time (µs skew) while the
+    logical skew was 8 ticks.
+    """
     agents = [make_agent(f"c{i}") for i in range(len(plan))]
     for i, (agent, n) in enumerate(zip(agents, plan)):
         walk(agent, n, seed=i)
@@ -146,6 +159,22 @@ def cell_cut(plan: tuple[int, ...] = (12, 10, 4)) -> dict:
         if s is not None
     ]
     descriptor_ticks = [AgentDescriptor.from_agent(a).tick for a in agents]
+    descriptors = [AgentDescriptor.from_agent(a) for a in agents]
+
+    cut = view.cut()
+    desc_cut = FleetTensionView.from_descriptors(descriptors).cut()
+    tick_skew = max(plan) - min(plan)
+
+    # An evenly ticked fleet: the same reading is simultaneous.
+    even_agents = [make_agent(f"e{i}") for i in range(len(plan))]
+    for i, agent in enumerate(even_agents):
+        walk(agent, 6, seed=i)
+    even_cut = FleetTensionView.from_agents(even_agents).cut()
+
+    # A snapshot built straight off an engine carries no tick (the engine
+    # cannot know the agent tick: its own counter is the event ordinal).
+    bare = agents[0].engine.snapshot(agent_id=str(agents[0].identity.id))
+    bare_cut = FleetTensionView(snapshots=(bare,), envelope=1.0).cut()
 
     return {
         "snapshot_fields": snapshot_fields,
@@ -154,12 +183,34 @@ def cell_cut(plan: tuple[int, ...] = (12, 10, 4)) -> dict:
         "view_summary_tick_keys": summary_has_tick,
         "view_tick_attrs": view_attrs,
         "member_tick_counts": [a.tick_count for a in agents],
+        "member_snapshot_ticks": [getattr(s, "tick", None) for s in view.snapshots],
         "engine_ticks": [a.engine._tick for a in agents],
-        "tick_skew": max(plan) - min(plan),
+        "tick_skew": tick_skew,
         "member_timestamp_skew_s": (max(stamps) - min(stamps)) if stamps else None,
         "descriptor_ticks": descriptor_ticks,
         "descriptor_carries_tick": all(isinstance(t, int) for t in descriptor_ticks),
         "cut_can_name_a_tick": bool(summary_has_tick or view_attrs),
+        "cut": cut,
+        "cut_skew_matches_tick_skew": cut["skew"] == tick_skew,
+        "summary_cut_present": summary.get("cut") == cut,
+        "descriptor_cut_agrees": desc_cut == cut,
+        "even_cut": {
+            "min_tick": even_cut["min_tick"],
+            "max_tick": even_cut["max_tick"],
+            "skew": even_cut["skew"],
+            "mixed": even_cut["mixed"],
+            "complete": even_cut["complete"],
+        },
+        "bare_snapshot_tick": getattr(bare, "tick", None),
+        "bare_cut": {
+            "min_tick": bare_cut["min_tick"],
+            "max_tick": bare_cut["max_tick"],
+            "skew": bare_cut["skew"],
+            "mixed": bare_cut["mixed"],
+            "complete": bare_cut["complete"],
+            "missing_tick": bare_cut["missing_tick"],
+            "members": bare_cut["members"],
+        },
     }
 
 
@@ -480,13 +531,28 @@ def main() -> None:
     )
     print("A cut")
     print(f"  snapshot fields            {c['snapshot_fields']}")
-    print(f"  snapshot has tick          {c['snapshot_has_tick']}")
-    print(f"  view can name a tick       {c['cut_can_name_a_tick']}")
+    print(f"  snapshot has tick          {c['snapshot_has_tick']}  (member ticks {c['member_snapshot_ticks']})")
+    print(f"  view can name a tick       {c['cut_can_name_a_tick']}  keys {c['view_summary_tick_keys']}")
     print(
         f"  member tick counts         {c['member_tick_counts']}  engine ticks {c['engine_ticks']}"
     )
     print(f"  timestamp skew (s)         {c['member_timestamp_skew_s']}")
     print(f"  descriptor ticks           {c['descriptor_ticks']}")
+    cc = c["cut"]
+    print(
+        f"  cut                        min {cc['min_tick']} max {cc['max_tick']} "
+        f"skew {cc['skew']} mixed {cc['mixed']} complete {cc['complete']}"
+    )
+    print(f"  cut members                {cc['members']}")
+    print(f"  descriptor cut agrees      {c['descriptor_cut_agrees']}")
+    ec, bc = c["even_cut"], c["bare_cut"]
+    print(
+        f"  even fleet cut             skew {ec['skew']} mixed {ec['mixed']} complete {ec['complete']}"
+    )
+    print(
+        f"  bare engine snapshot       tick {c['bare_snapshot_tick']}  skew {bc['skew']} "
+        f"mixed {bc['mixed']} complete {bc['complete']} missing {bc['missing_tick']}"
+    )
     print("B event log")
     print(f"  fields                     {e['event_fields']}")
     print(f"  has event id / agent id    {e['has_event_id']} / {e['has_agent_id']} / agent_tick {e['has_agent_tick']}")

@@ -39,18 +39,53 @@ def ident() -> dict:
     return cell_idempotency()
 
 
-# ── A: cut ────────────────────────────────────────────────────────────────
+# ── A: cut (DEP-026) ──────────────────────────────────────────────────────
 
 
-def test_snapshot_carries_no_tick(cut: dict) -> None:
-    assert cut["snapshot_fields"] == ["agent_id", "axes", "timestamp", "trigger"]
-    assert cut["snapshot_has_tick"] is False
+def test_snapshot_carries_a_tick(cut: dict) -> None:
+    """DEP-026: the snapshot can be labelled with the agent tick."""
+    assert cut["snapshot_fields"] == ["agent_id", "axes", "tick", "timestamp", "trigger"]
+    assert cut["snapshot_has_tick"] is True
+    assert cut["member_snapshot_ticks"] == [12, 10, 4]
 
 
-def test_fleet_view_cannot_name_a_tick(cut: dict) -> None:
-    assert cut["view_summary_tick_keys"] == []
-    assert cut["view_tick_attrs"] == []
-    assert cut["cut_can_name_a_tick"] is False
+def test_fleet_view_names_the_ticks_it_mixes(cut: dict) -> None:
+    assert cut["cut_can_name_a_tick"] is True
+    assert {"min_tick", "max_tick", "missing_tick"} <= set(cut["view_summary_tick_keys"])
+
+
+def test_cut_reports_skew_min_max_and_mixed(cut: dict) -> None:
+    """The exit question: 12/10/4 → min 4, max 12, skew 8, mixed True."""
+    c = cut["cut"]
+    assert (c["min_tick"], c["max_tick"], c["skew"]) == (4, 12, 8)
+    assert c["mixed"] is True
+    assert c["complete"] is True
+    assert c["unit"] == "agent_tick"
+    assert sorted(c["members"].values()) == [4, 10, 12]
+    assert cut["cut_skew_matches_tick_skew"] is True
+
+
+def test_cut_is_on_the_summary_and_agrees_with_the_descriptor_path(cut: dict) -> None:
+    assert cut["summary_cut_present"] is True
+    assert cut["descriptor_cut_agrees"] is True
+
+
+def test_evenly_ticked_fleet_is_not_mixed(cut: dict) -> None:
+    ec = cut["even_cut"]
+    assert (ec["min_tick"], ec["max_tick"], ec["skew"]) == (6, 6, 0)
+    assert ec["mixed"] is False
+    assert ec["complete"] is True
+
+
+def test_bare_engine_snapshot_has_no_tick_and_is_an_incomplete_cut(cut: dict) -> None:
+    """An engine cannot know the agent tick: its own counter is the ordinal."""
+    assert cut["bare_snapshot_tick"] is None
+    bc = cut["bare_cut"]
+    assert bc["skew"] is None
+    assert bc["mixed"] is False
+    assert bc["complete"] is False
+    assert len(bc["missing_tick"]) == 1
+    assert list(bc["members"].values()) == [None]
 
 
 def test_members_of_a_view_are_at_different_ticks(cut: dict) -> None:
