@@ -200,27 +200,29 @@ The prediction mirrors `MemoryEntry.forget()`: with `θ = FORGET_THRESHOLD`
 
 Iteration-049 gave `recall` / `rehearse` / `rehearse_by_tags` /
 `rehearse_due_candidates` an injected clock (`consolidate(now=…)` already had
-one), closing DEP-023. `store()` still has no clock (DEP-024) and
-`access()` / `rehearse()` stamp `t` unconditionally — no anchor clamp — so the
-caller's contract is a monotone clock. The CLOCK CONTRACT block under the
-retention badges reports the two things that decide whether the lag/TTL rows
-mean anything:
+one), closing DEP-023; iteration-050 added `store(now=…)`, closing DEP-024, so
+the whole study — birth → consolidation → retrieval → rehearsal — can live on
+one driven clock. `access()` / `rehearse()` stamp `t` unconditionally — no
+anchor clamp — so the caller's contract is still a monotone clock. The CLOCK
+CONTRACT block under the retention badges reports the two things that decide
+whether the lag/TTL rows mean anything:
 
 - **Chips** (`mutators`, a runtime `inspect.signature` read): which mutators
   accept a clock — `consolidate`, `recall`, `rehearse`, `rehearse_by_tags`,
-  `rehearse_due_candidates` (`current_time`) render green ✓; `store()` has no
-  clock and renders amber `store() wall`. The badge `CLOCK THREADED 5/5`
-  derives from this.
+  `rehearse_due_candidates` (`current_time`) and `store` all render green ✓.
+  The badge `CLOCK THREADED 6/6` derives from this (`STORE TAKES A CLOCK`).
 - **Self-test** (behavioural, on a throwaway store, cached per process): store
-  one entry, back-date it onto an injected clock `t0 = 1000.0` with
-  `dataclasses.replace` (the probe's `_rewind` idiom), then drive each mutator
-  and assert the stamped value — "accepts a clock" is not "honours a clock"
-  (`rehearse_due_candidates` took `current_time` and dropped it before
-  iter-049). Cells: recall honoured (returned and stored), rehearsal,
-  `rehearse_by_tags`, `rehearse_due_candidates`, `store born wall` (DEP-024),
-  `default path wall` (the iter-049 keyword did not change the default), and a
-  backwards clock moving the anchor (no clamp). Badges `CLOCK SELF-TEST PASS` /
-  `FAIL` and `NO ANCHOR CLAMP · MONOTONE CLOCK`.
+  one entry on an injected clock `t0 = 1000.0` with `store(now=t0)` (no
+  back-dating since iter-050), then drive each mutator and assert the stamped
+  value — "accepts a clock" is not "honours a clock" (`rehearse_due_candidates`
+  took `current_time` and dropped it before iter-049). Cells: store honoured
+  (`created_at`/`last_accessed`/`last_rehearsed` == t0, `last_decayed` unset),
+  recall honoured (returned and stored), rehearsal, `rehearse_by_tags`,
+  `rehearse_due_candidates`, `store born wall` (the default path — no `now` —
+  still stamps the wall), `default path wall` (the iter-049 keyword did not
+  change the default), and a backwards clock moving the anchor (no clamp).
+  Badges `CLOCK SELF-TEST PASS` / `FAIL` and `NO ANCHOR CLAMP · MONOTONE
+  CLOCK`.
 - **Anchor scan** over this agent's live entries: `epoch` = `wall` (all stamps
   ≥ 1e9), `injected` (all < 1e8 — the probe t0 scale) or `mixed`; `anchor span`;
   `future anchors` (anchor > now + 1 s — `_mneme_retention` clamps lag to
@@ -234,9 +236,10 @@ State block: `state["mneme"]["retention"]["clock"]` — `mutators`, `threaded` /
 `anchor_max` / `anchor_span_s`, `future_anchors` (top 5: id, tier, ahead_s),
 `future_anchor_count`, `anchor_before_created`, `anchor_clamp_present`,
 `self_test`, `self_test_passed`. Measured on the live demo agent: 7 entries
-scanned, epoch `wall`, 0 future anchors, 0 before created, 5/5 mutators clocked,
-self-test PASS (recall at t0+3 h stamps 11800, not wall; a default recall still
-wall-stamps; `store()` born at wall; a backwards clock moves the anchor).
+scanned, epoch `wall`, 0 future anchors, 0 before created, 6/6 mutators clocked,
+self-test PASS (a `store(now=t0)` entry is born at t0; recall at t0+3 h stamps
+11800, not wall; a default recall still wall-stamps; a default `store()` is
+still born at wall; a backwards clock moves the anchor).
 
 ### 🎯 Calibration
 Confidence calibration metrics: ECE, Bias, MCE, and total predictions.

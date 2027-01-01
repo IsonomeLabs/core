@@ -196,7 +196,7 @@ def _mneme_retention(
     }
 
 
-# ── Mneme clock contract (DEP-023 resolved / DEP-024 open) ────────
+# ── Mneme clock contract (DEP-023 + DEP-024 resolved) ─────────────
 #
 # Iteration-049 threaded an injected clock through every Mneme mutator
 # (recall / rehearse / rehearse_by_tags / rehearse_due_candidates, on top of
@@ -226,9 +226,9 @@ def _clock_self_test(refresh: bool = False) -> dict[str, Any]:
     """Run the DEP-023 / DEP-024 clock contract on a throwaway Mneme store.
 
     Read-only w.r.t. the live agent: a fresh ``HierarchicalMneme`` is created,
-    one entry stored, back-dated onto an injected clock ``t0 = 1000.0`` with
-    ``dataclasses.replace`` (the same private rewind the probe uses) and then
-    driven through each mutator.  Every cell asserts the stamped value itself
+    one entry stored on an injected clock ``t0 = 1000.0`` with
+    ``store(now=t0)`` (DEP-024 — no private back-dating) and then driven
+    through each mutator.  Every cell asserts the stamped value itself
     rather than trusting the signature — ``rehearse_due_candidates`` accepted
     ``current_time`` and dropped it before iter-049, so "accepts a clock" and
     "honours a clock" are different claims.
@@ -237,30 +237,31 @@ def _clock_self_test(refresh: bool = False) -> dict[str, Any]:
     if _CLOCK_SELF_TEST_CACHE is not None and not refresh:
         return _CLOCK_SELF_TEST_CACHE
 
-    from dataclasses import replace
-
     from isonome.mneme.hierarchical import HierarchicalMneme
 
     t0 = 1000.0
     hour = 3600.0
     res: dict[str, Any] = {"t0": t0}
 
+    # DEP-024: store() honours an injected clock — the entry is born at t0.
     mm = HierarchicalMneme()
-    wall_before = time.time()
-    entry = mm.store("clock contract probe", significance=0.5, tags=("clockprobe",))
-    wall_after = time.time()
-    # DEP-024: a fresh entry is born on the wall clock (store() takes no clock),
-    # so the probe back-dates it onto the injected timeline.
-    res["store_born_wall"] = bool(
-        entry.created_at >= wall_before - 1.0
-        and entry.created_at <= wall_after + STORE_BORN_WALL_TOLERANCE
+    entry = mm.store(
+        "clock contract probe", significance=0.5, tags=("clockprobe",), now=t0
     )
-    mm._working[entry.id] = replace(
-        entry,
-        created_at=t0,
-        last_accessed=t0,
-        last_rehearsed=t0,
-        last_decayed=t0,
+    res["store_honoured"] = bool(
+        entry.created_at == t0
+        and entry.last_accessed == t0
+        and entry.last_rehearsed == t0
+        and entry.last_decayed is None
+    )
+
+    # The default path (no clock) must still birth entries on the wall.
+    wall_before = time.time()
+    wall_entry = HierarchicalMneme().store("clock contract default probe", significance=0.5)
+    wall_after = time.time()
+    res["store_born_wall"] = bool(
+        wall_entry.created_at >= wall_before - 1.0
+        and wall_entry.created_at <= wall_after + STORE_BORN_WALL_TOLERANCE
     )
 
     at = t0 + 3 * hour
@@ -300,7 +301,8 @@ def _clock_self_test(refresh: bool = False) -> dict[str, Any]:
     )
 
     res["passed"] = bool(
-        res["store_born_wall"]
+        res["store_honoured"]
+        and res["store_born_wall"]
         and res["recall_honoured"]
         and res["recall_stored_honoured"]
         and res["default_stamps_wall"]
@@ -341,7 +343,14 @@ def _mneme_clock_state(mm: Any, *, now: float | None = None) -> dict[str, Any]:
         ),
         "store": _accepts(getattr(mm, "store", None), "now"),
     }
-    clocked = ("consolidate", "recall", "rehearse", "rehearse_by_tags", "rehearse_due_candidates")
+    clocked = (
+        "consolidate",
+        "recall",
+        "rehearse",
+        "rehearse_by_tags",
+        "rehearse_due_candidates",
+        "store",
+    )
     threaded = [name for name in clocked if mutators.get(name)]
 
     anchors: list[float] = []
@@ -917,7 +926,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         mneme_stats["retention"] = _mneme_retention(
             mm, engine_bound=(pillar_engine is not None)
         )
-        # Clock contract + anchor integrity (DEP-023 resolved / DEP-024 open):
+        # Clock contract + anchor integrity (DEP-023 + DEP-024 resolved):
         # whether each mutator honours an injected clock and whether this
         # store's anchors are even on the wall epoch the forecast assumes.
         mneme_stats["retention"]["clock"] = _mneme_clock_state(mm)

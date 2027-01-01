@@ -2,9 +2,10 @@
 
 Iteration-049 (DEP-023) threaded an injected clock through every Mneme mutator
 (``consolidate``, ``recall``, ``rehearse``, ``rehearse_by_tags``,
-``rehearse_due_candidates``).  ``store()`` still has no clock (DEP-024) and
-``access()`` / ``rehearse()`` stamp ``t`` unconditionally — there is no anchor
-clamp, so a driven clock must be monotone.
+``rehearse_due_candidates``); iteration-050 (DEP-024) added ``store(now=)`` so
+the encoding path is clockable too and the self-test no longer back-dates
+entries.  ``access()`` / ``rehearse()`` still stamp ``t`` unconditionally —
+there is no anchor clamp, so a driven clock must be monotone.
 
 The retention rows above the block forecast lag and TTL against the wall
 clock, which is only meaningful if (a) the mutators actually honour the clock
@@ -175,7 +176,9 @@ class TestClockSelfTest:
         assert res["rehearse_honoured"] is True
         assert res["rehearse_by_tags_honoured"] is True
         assert res["rehearse_due_honoured"] is True
-        # DEP-024: store() has no clock, so a fresh entry is born on the wall.
+        # DEP-024 resolved: store(now=t0) births the entry on the injected
+        # clock; the default (no now) still births it on the wall.
+        assert res["store_honoured"] is True
         assert res["store_born_wall"] is True
         # The iter-049 fix is a keyword; the default still stamps the wall.
         assert res["default_stamps_wall"] is True
@@ -209,7 +212,7 @@ class TestClockSelfTest:
 
 
 class TestClockStateExtractor:
-    def test_live_agent_reports_all_five_clocked_mutators(self, clean_self_test_cache):
+    def test_live_agent_reports_all_six_clocked_mutators(self, clean_self_test_cache):
         agent = LiveAgent()
         for _ in range(4):
             agent.tick()
@@ -222,10 +225,10 @@ class TestClockStateExtractor:
             "rehearse": True,
             "rehearse_by_tags": True,
             "rehearse_due_candidates": True,
-            "store": False,
+            "store": True,
         }
-        assert clock["threaded_count"] == clock["threaded_total"] == 5
-        assert clock["store_wall_bound"] is True
+        assert clock["threaded_count"] == clock["threaded_total"] == 6
+        assert clock["store_wall_bound"] is False
         assert clock["self_test_passed"] is True
         assert clock["epoch"] == "wall"
         assert clock["future_anchor_count"] == 0
@@ -345,7 +348,7 @@ class TestClockMarkup:
         assert "renderRetentionClock(ret);" in html
         assert ".ret-clock" in html
         assert ".ret-chip" in html
-        assert "DEP-023 resolved / DEP-024 open" in html
+        assert "DEP-023 + DEP-024 resolved" in html
 
 
 def _node_available() -> bool:
@@ -380,15 +383,17 @@ class TestClockHeadlessRender:
         clock = out["clock"]
 
         assert "CLOCK CONTRACT" in clock
-        assert "CLOCK THREADED 5/5" in clock
-        assert "STORE WALL-BOUND (DEP-024)" in clock
+        assert "CLOCK THREADED 6/6" in clock
+        assert "STORE TAKES A CLOCK" in clock
+        assert "STORE WALL-BOUND (DEP-024)" not in clock
         assert "ANCHOR EPOCH WALL" in clock
         assert "CLOCK SELF-TEST PASS" in clock
         assert "NO ANCHOR CLAMP" in clock
         assert "ret-chip ok" in clock
         assert "store()" in clock and "wall" in clock
         assert "entries scanned" in clock
-        assert "5/5 honoured" in clock
+        assert "6/6 honoured" in clock
+        assert "store(now=) <b>honoured</b>" in clock
         assert "FUTURE ANCHOR" not in clock
         assert "MIXED EPOCHS" not in clock
         assert "INJECTED EPOCH" not in clock

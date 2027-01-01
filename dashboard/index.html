@@ -4156,7 +4156,7 @@ function renderRetentionClock(ret) {
 
   const badges = [];
   const tc = c.threaded_count || 0;
-  const tt = c.threaded_total || 5;
+  const tt = c.threaded_total || 6;
   badges.push(["CLOCK THREADED " + tc + "/" + tt, tc >= tt ? "" : "ret-bad"]);
   if (c.store_wall_bound) badges.push(["STORE WALL-BOUND (DEP-024)", "ret-warn"]);
   else badges.push(["STORE TAKES A CLOCK", ""]);
@@ -4196,27 +4196,29 @@ function renderRetentionClock(ret) {
     ]);
   }
 
-  const selfOk = ["recall_honoured", "recall_stored_honoured", "rehearse_honoured",
-    "rehearse_by_tags_honoured", "rehearse_due_honoured"].filter((k) => st[k]).length;
+  const selfOk = ["store_honoured", "recall_honoured", "recall_stored_honoured",
+    "rehearse_honoured", "rehearse_by_tags_honoured", "rehearse_due_honoured"]
+    .filter((k) => st[k]).length;
   const cells = [
     `entries scanned <b>${c.entries_scanned === undefined ? "--" : c.entries_scanned}</b>`,
     `anchor span <b>${fmtRetDuration(c.anchor_span_s || 0)}</b>`,
     `future anchors <b>${c.future_anchor_count || 0}</b>`,
     `anchor &lt; created <b>${c.anchor_before_created || 0}</b>`,
-    `self-test <b>${selfOk}/5 honoured</b>`,
+    `self-test <b>${selfOk}/6 honoured</b>`,
+    `store(now=) <b>${st.store_honoured ? "honoured" : "dropped"}</b>`,
     `store born <b>${st.store_born_wall ? "wall" : "NOT wall"}</b>`,
     `default path <b>${st.default_stamps_wall ? "wall" : "NOT wall"}</b>`,
   ];
 
   el.innerHTML = `<div class="ret-clock">
-    <div class="ret-clock-title">CLOCK CONTRACT \u00b7 DEP-023 resolved / DEP-024 open</div>
+    <div class="ret-clock-title">CLOCK CONTRACT \u00b7 DEP-023 + DEP-024 resolved</div>
     <div class="ret-badges">${badges
       .map(([text, cls]) => `<span class="ret-badge ${cls}">${escapeHtml(String(text))}</span>`)
       .join("")}</div>
     <div class="ret-chips">${chips}</div>
     <div class="ret-cells">${cells.map((s) => `<span>${s}</span>`).join("")}</div>
     ${warns.map(([t, cls]) => `<div class="ret-warnline ${cls}">${escapeHtml(String(t))}</div>`).join("")}
-    <div class="ret-clock-note">Clock chips are a runtime signature read and the self-test runs on a throwaway store (cached per process); the anchor scan reads this agent's live entries. recall/rehearse/consolidate honour an injected clock (iter-049), store() still stamps wall time and there is no anchor clamp, so an injected clock must be monotone. The lag/TTL rows above assume wall-time anchors.</div>
+    <div class="ret-clock-note">Clock chips are a runtime signature read and the self-test runs on a throwaway store (cached per process); the anchor scan reads this agent's live entries. recall/rehearse/consolidate/store all honour an injected clock (iter-049, iter-050); the default still stamps wall time and there is no anchor clamp, so an injected clock must be monotone. The lag/TTL rows above assume wall-time anchors.</div>
   </div>`;
 }
 
