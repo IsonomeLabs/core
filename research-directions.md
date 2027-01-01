@@ -32,14 +32,7 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-8. **Liveness Monitors for Adaptive Components**
-   - Every adaptive component (calibrator, damping, delegation gate, rehearsal
-     scheduler) can degrade responsiveness in the name of a safety statistic.
-     What is the monitor for "still acting" as opposed to "still safe"?
-     Simplex / runtime assurance separates the two; the safety literature is
-     thin on liveness for cognitive loops.
-   - Literature: runtime assurance, Simplex, strong/weak fairness, deadlock
-     detection in reactive systems, guardian/pattern-based liveness monitors.
+(none — directions 1–8 are researched; add new directions here)
 
 ## Completed Research (continued)
 
@@ -95,6 +88,44 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   predicts, which makes a λ experiment on the wall clock uninterpretable).
   25 sources; proposes read-only `competition_report` (cue size, HHI, top1
   margin) before any λ, and a default-off λ gated on score share.
+
+### 8. Liveness Monitors for Adaptive Components — 2027-01-01
+- **Findings**: research/liveness-monitors-adaptive-components.md
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: Liveness has no finite bad prefix (Bauer–Leucker–Schallhart), so
+  "still acting" cannot be monitored as written; the only monitorable form is
+  **bounded** liveness — *authority returns within D ticks of the last trigger* —
+  which is what every runtime-assurance mechanism actually is (minimum
+  intervention period, recovery-time certificate, reverse switch). The monitor
+  must not read the component's own statistic: measured (cell A) after a 200-tick
+  coherent oscillation burst the damping controller has spent **47% of the worst
+  axis's gain** (base d=0.30 → effective 0.63, authority 0.5286) while its own
+  trigger — windowed oscillation severity, fires only above 1.0 — reads **0.7051
+  on all eight axes**, because the boost is what lowered the severity; restoring
+  on "the cause cleared" chatters, the controller's own latch instead holds 22
+  ticks from the last trigger and authority returns in 9 quiet ticks. Attention
+  threshold (B): **one** GC observation is the whole evidence (0.85 → 0.79/0.89/
+  0.98, reachable band [0.79, 0.98]); `tick()` — the only release path — has **0
+  call sites**, and if wired silence drives 0.89 → 0.7977 in 50 ticks, i.e. it
+  reads absence of evidence as ineffectiveness (DEP-032). Delegation (C): weak
+  `epistemic_vigilance` (3.4/100, critical) drops the risk threshold 2 → 1 so
+  **LOW-risk actions are delegated**, clearing only as the 200-trial window rolls
+  (**68 trials**); and `_adapt_threshold`'s sign is inverted — 3 *successful*
+  outcomes walk ECE 0.15 → 0.147 and flip MODERATE/EXECUTE → OVERCONFIDENT/
+  **DELEGATE** (to the 0.05 floor in 57 outcomes) — DEP-030, the highest-value
+  item here. Rehearsal (D): **13 of 25** grid points sit on the 24 h ceiling (it
+  binds at rehearsal count 7/8/10), effective half-life at rc=20 is 138.6× the
+  ceiling. Cooldown (E): a 1-per-tick source pins the multiplier at **0.01 from
+  hit 7** (43 of 50 hits at the floor, mean authority 0.0483) because suppressed
+  hits re-stamp the window; the only exit is 6 ticks of silence (DEP-031).
+  Inventory (F): over `dir()` of all five components — no name matching
+  authority/liveness/pinned/deadline/since/age/overhang/throttle/recover, and
+  `reset_threshold()` has 0 call sites, `reset()` only from engine reset: four of
+  five have a fallback that no liveness decision ever invokes, and all five are
+  off by default. Proposes read-only `AuthorityLedger` + `LivenessMonitor`
+  (one deadline per component, LIVE/SPENT/OVERDUE, exogenous clock, no shared
+  state; DEP-029) and leaves the monitor additive because the two defects matter
+  more than the monitor. 40 sources; registers DEP-029..032.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
