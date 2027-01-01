@@ -32,12 +32,6 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-11. **Cross-pillar arbitration on a shared axis** — three pillars can push the
-    same tension axis in the same tick (`signal`, `confidence`, `source`).
-    What is the composition rule (sum, last-writer, confidence-weighted), is
-    the order deterministic, and can two pillars cancel with no record of the
-    cancellation? Measure a tick where Cognition and Mneme push opposite ways
-    and ask what the axis position and the TensionEventLog say happened.
 12. **Cache coherence between the calibration caches and the live calibrator** —
     `UnifiedCalibrationCache` / `CalibrationCache` have TTL, eviction and
     certification filters that the live `ConfidenceCalibrator` does not share.
@@ -201,6 +195,44 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   0.05 test. Proposes a `report_id` consume-once marker, a plan-time
   `predicted_confidence` on the report (wiring `evaluate_result`), and the agent
   tick as the controllers' clock; registers DEP-041..043. 21 sources.
+
+### 11. Cross-Pillar Arbitration on a Shared Axis — 2027-01-01
+- **Findings**: research/cross-pillar-arbitration.md
+- **Probe**: examples/arbitration_probe.py (7 cells, read-only) · 32 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: There is no arbitration on a shared axis. `apply_feedback_batch()`
+  computes a step per offer and keeps **the last one in batch order**; earlier
+  offers are silently overwritten, yet each still produces a `FEEDBACK_APPLIED`
+  event, spends the cooldown and inflates a counter. Measured: [cognition −0.10
+  (0.70), mneme +0.30 (0.70)] on `consolidate_prune` moves −0.10 → **+0.0155**
+  (the mneme step only); the same two through `apply_feedback()` give **−0.023**
+  (sum) — batch ≠ loop on the same public API. Priority is batch position, not
+  confidence: a 0.05-confidence push arriving last beats a 0.95 (batch −0.10275
+  vs 0.16125 reversed); 3 colliding offers give **3 distinct end positions**
+  over the 6 permutations; splitting the batch across ticks gives a 4th. Batch
+  order is the literal `[cognition, praxis, mneme]` of `_pillar_map` (Mneme
+  always outranks Cognition on `consolidate_prune`; passing `mneme=` first does
+  not change it). Reachable from shipped code: 10 literal `Feedback(
+  tension_axis_id=...)` sites, **1 cross-pillar** (`cognition/pillar.py:929` →
+  `consolidate_prune`), 3 axes written from >1 site; reproduced end-to-end via
+  `collect_garbage` + `consolidate_now` in one tick. Audit: the log holds
+  **2 `FEEDBACK_APPLIED`** events for one movement, chain broken
+  (cognition `position_before 0.054`, mneme `−0.1`), signed deltas sum 0.14 vs
+  actual 0.1155, `before + Σdelta ≠ after` even for a single feedback (delta is
+  the pre-damping signal×confidence); `position_before` is reconstructed as
+  `pos_after − eff·(1−d)` and is wrong under a clip (0.67 / 0.615 logged when
+  the axis was at 1.0); a `CLIPPED` event is emitted for a step the overwrite
+  then discards; `TensionEventType` has **no** `SUPERSEDED` member (8 types).
+  A dropped feedback still spends cooldown (3 cognition offers → 1 step, 3
+  cooldown hits, hit_count 3, multiplier 0.25, next push 0.125) and the agent
+  counts 2 feedbacks where the engine counts 1. The shipped
+  `detect_cross_pillar_conflicts()` reports the collision as a conflict of
+  intensity 0.14 (min(Σ|totals|/2)) and keeps reporting it after 20 idle ticks
+  on another axis (pools the whole log); same-sign collisions correctly return
+  `[]`. Proposes a read-only `ArbitrationRecord` (per tick, axis: offered,
+  rule, per-offer disposition ∈ applied/superseded/clipped/filtered/
+  cooldown_damped), an explicit `rule=` argument defaulting to **sum**, and a
+  tick-windowed disagreement detector. Registers DEP-048..051.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
