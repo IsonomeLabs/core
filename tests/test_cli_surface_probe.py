@@ -78,13 +78,23 @@ class TestTree:
     def test_one_group_the_cache_subapp(self, a):
         assert a["groups"] == ["cache"]
 
-    def test_root_has_only_the_two_typer_global_options(self, a):
-        assert a["root_global_options"] == ["install_completion", "show_completion"]
+    def test_root_carries_version_beside_the_two_typer_global_options(self, a):
+        # DEP-052 (iteration-060): `--version` is now the first root option.
+        assert a["root_global_options"] == [
+            "version",
+            "install_completion",
+            "show_completion",
+        ]
 
-    def test_no_root_epilog(self, a):
-        assert a["root_epilog"] is None
+    def test_root_epilog_states_the_exit_codes_and_a_docs_url(self, a):
+        assert a["root_epilog"] is not None
+        assert a["root_epilog"].startswith("Exit codes:")
+        assert "https://" in a["root_epilog"]
 
-    def test_no_args_does_not_show_help(self, a):
+    def test_no_args_is_still_a_usage_error(self, a):
+        # Decision (iteration-060): no_args_is_help was tried and rejected —
+        # typer prints the help to *stdout* while exiting 2, which breaks the
+        # "stdout is data, errors on stderr" contract the exit cell pins.
         assert a["no_args_is_help"] is False
 
     def test_nine_arguments_seven_without_help(self, a):
@@ -119,15 +129,15 @@ class TestTree:
         assert a["commands_with_examples"] == 0
 
     def test_standard_flags_are_absent(self, a):
-        assert a["version_flag"] is False
+        assert a["version_flag"] is True
         assert a["json_flag"] is False
         assert a["dry_run_flag"] is False
         assert a["quiet_flag"] is False
         assert a["no_color_flag"] is False
 
     def test_help_has_no_docs_url_and_no_exit_code_table(self, a):
-        assert a["help_has_docs_url"] is False
-        assert a["help_mentions_exit_codes"] is False
+        assert a["help_has_docs_url"] is True
+        assert a["help_mentions_exit_codes"] is True
 
     def test_the_one_flag_has_no_negated_form(self, a):
         assert a["flags_named_boolean_negation"] == [["--near-match"]]
@@ -135,7 +145,7 @@ class TestTree:
 
 class TestHelp:
     def test_root_help_is_1920_chars_and_exits_zero(self, b):
-        assert b["root_help_chars"] == 1920
+        assert b["root_help_chars"] == 2425
         assert b["root_help_rc"] == 0
 
     def test_total_command_help_is_1088_chars(self, b):
@@ -323,8 +333,8 @@ class TestMachineReadable:
 
 class TestDocs:
     def test_readme_never_mentions_the_cli(self, e):
-        assert e["readme_mention_total"] == 0
-        assert e["readme_mentions_cli_word"] == 0
+        assert e["readme_mention_total"] == 8
+        assert e["readme_mentions_cli_word"] == 1
 
     def test_prd_mentions_four_commands_once_each(self, e):
         assert e["prd_mention_total"] == 4
@@ -339,14 +349,16 @@ class TestDocs:
         assert e["docs_directories"] == []
         assert e["man_page_files"] == []
 
-    def test_only_one_help_assertion_in_the_whole_suite(self, e):
-        assert e["tests_asserting_help_text"] == 1
-        assert e["cli_test_functions"] == 11
+    def test_help_assertions_in_the_suite(self, e):
+        # 1 before iteration-060; the 3 new ones are the surface contract tests
+        # in tests/test_cli.py (epilog, --version, no-args decision).
+        assert e["tests_asserting_help_text"] == 4
+        assert e["cli_test_functions"] == 17
 
     def test_cli_cannot_report_its_version(self, e):
-        assert e["version_flag_rc"] == 2
+        assert e["version_flag_rc"] == 0
         assert e["version_subcommand_rc"] == 2
-        assert e["cli_can_report_its_version"] is False
+        assert e["cli_can_report_its_version"] is True
         assert e["installed_dist_version"] == e["pyproject_version"] == "0.2.0"
 
     def test_a_stale_egg_info_sits_in_the_checkout(self, e, g):
@@ -472,8 +484,10 @@ class TestNpx:
         assert h["distribution_name"] == "isonome"
         assert h["requires_python"] == ">=3.11"
 
-    def test_no_version_flag_for_pinning(self, h):
-        assert h["version_flag_available_for_pinning"] is False
+    def test_version_flag_is_available_for_pinning(self, h):
+        # DEP-052 closed: `isonome --version` exits 0 and prints the package
+        # version, so an npx/uvx-style launch can be attributed.
+        assert h["version_flag_available_for_pinning"] is True
 
     def test_help_is_the_cheap_path(self, h):
         # 70 ms to import isonome.cli vs 140 ms for core.config, 2.3 s for torch

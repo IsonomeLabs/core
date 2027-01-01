@@ -513,6 +513,10 @@ def _command_io() -> dict[str, dict[str, int]]:
     for fn in tree.body:
         if not isinstance(fn, ast.FunctionDef):
             continue
+        # Private helpers (``_load_cache``, ``_print_version``) are not commands;
+        # counting them would report the CLI as having commands it does not.
+        if fn.name.startswith("_"):
+            continue
         rec = {"json_stdout": 0, "text_stdout": 0, "stderr": 0, "json_dumps": 0}
         for node in ast.walk(fn):
             if (

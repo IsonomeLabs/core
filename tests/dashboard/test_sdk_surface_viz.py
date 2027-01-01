@@ -250,12 +250,12 @@ class TestOtherSurfaces:
         assert sdk["console_scripts"] == ["isonome"]
         assert sdk["flags"]["dep046"] is True
 
-    def test_version_skew_and_no_stability_docs(self, sdk):
+    def test_version_literals_agree_and_no_stability_docs(self, sdk):
         st = sdk["stability"]
-        assert st["version_literals"] == ["0.1.0", "0.2.0"]
+        assert st["version_literals"] == ["0.2.0"]
         assert st["pyproject_version"] == "0.2.0"
-        assert st["package_version"] == "0.1.0"
-        assert st["version_skew"] is True
+        assert st["package_version"] == "0.2.0"
+        assert st["version_skew"] is False
         assert st["stability_doc_count"] == 0
         assert st["ci_workflow_count"] == 0
         assert st["py_typed"] is False
@@ -407,8 +407,8 @@ class TestRender:
     def test_stability_row(self, live_payload):
         out = _render(live_payload)
         assert out["vp"] == "0.2.0"
-        assert out["vpkg"] == "0.1.0"
-        assert out["vlit"] == "0.1.0, 0.2.0"
+        assert out["vpkg"] == "0.2.0"
+        assert out["vlit"] == "0.2.0"
         assert out["docs"] == "0"
         assert out["ci"] == "0"
         assert out["pytyped"] == "NO"

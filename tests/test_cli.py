@@ -251,3 +251,64 @@ def test_deploy_target_already_exists(cli_runner: CliRunner, tmp_path: Path) -> 
     )
     assert result.exit_code == 1
     assert "Deployment directory already exists" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Surface contract (iteration-060, DEP-052): the CLI can say what it is.
+# ---------------------------------------------------------------------------
+
+
+def test_version_flag_prints_isonome_and_the_package_version(cli_runner: CliRunner) -> None:
+    from isonome import __version__
+
+    result = cli_runner.invoke(app, ["--version"])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == f"isonome {__version__}"
+
+
+def test_version_flag_agrees_with_pyproject(cli_runner: CliRunner) -> None:
+    """One version, two files: the test is what keeps them from drifting again."""
+    import tomllib
+
+    from isonome import __version__
+
+    cfg = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    )
+    assert __version__ == cfg["project"]["version"] == "0.2.0"
+    result = cli_runner.invoke(app, ["--version"])
+    assert result.output.strip() == f"isonome {cfg['project']['version']}"
+
+
+def test_version_is_a_root_option_not_a_subcommand(cli_runner: CliRunner) -> None:
+    assert cli_runner.invoke(app, ["version"]).exit_code == 2
+    # A leaf command does not accept the root option (typer resolves the
+    # command before the group callback); `isonome --version` is the contract.
+    assert cli_runner.invoke(app, ["init", "--version"]).exit_code == 2
+
+
+def test_root_help_states_exit_codes_docs_url_and_version(cli_runner: CliRunner) -> None:
+    result = cli_runner.invoke(app, ["--help"])
+    assert result.exit_code == 0, result.output
+    assert "Exit codes: 0 success, 1 command failed, 2 usage error." in result.output
+    assert "https://github.com/IsonomeLabs/core#cli" in result.output
+    assert "--version" in result.output
+
+
+def test_no_args_stays_a_usage_error_on_stderr(cli_runner: CliRunner) -> None:
+    """Decision: `isonome` with no args is a usage error, not a help screen.
+
+    typer's `no_args_is_help=True` writes the help to *stdout* and still exits
+    2, so a caller could no longer treat non-empty stdout as machine data.
+    The command list is one flag away (`isonome --help`).
+    """
+    result = cli_runner.invoke(app, [])
+    assert result.exit_code == 2
+    assert "Missing command." in result.output
+
+
+def test_help_subcommand_is_not_offered(cli_runner: CliRunner) -> None:
+    """Explicit decision: one help surface (`--help`), not a second `help` verb."""
+    result = cli_runner.invoke(app, ["help"])
+    assert result.exit_code == 2
+    assert "No such command 'help'." in result.output

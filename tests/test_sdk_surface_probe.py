@@ -112,11 +112,15 @@ class TestCellBInstallClosure:
         assert b["importable_if_numpy_declared_count"] == 13
         assert b["still_failing_after_numpy_declared"] == []
 
-    def test_version_skew_between_pyproject_and_package(self, b):
+    def test_version_literals_agree_between_pyproject_and_package(self, b):
+        # iteration-060 aligned isonome.__version__ with pyproject (DEP-047
+        # half one).  The skew that remains is entirely the stale egg-info on
+        # disk (DEP-055): pyproject == package == 0.2.0, metadata says 0.1.0.
         assert b["pyproject_version"] == "0.2.0"
-        assert b["package_dunder_version"] == "0.1.0"
-        assert b["version_skew_detected"] is True
+        assert b["package_dunder_version"] == "0.2.0"
         assert b["in_tree_egg_info_version"] == "0.1.0"
+        assert b["installed_metadata_version"] == "0.1.0"
+        assert b["version_skew_detected"] is True  # shadow only
         assert b["distinct_version_literals"] == ["0.1.0", "0.2.0"]
 
     def test_console_script_is_declared(self, b):
@@ -221,7 +225,8 @@ class TestCellGStability:
 
     def test_version_is_pre_one(self, g):
         assert g["private_1_0"] is True
-        assert g["version_skew"] is True
+        assert g["version_skew"] is False
+        assert g["package_version"] == g["pyproject_version"] == "0.2.0"
 
     def test_no_stability_documents(self, g):
         assert g["stability_doc_count"] == 0

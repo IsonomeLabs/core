@@ -9,9 +9,50 @@ from typing import Optional
 
 import typer
 
-app = typer.Typer(name="isonome", help="Isonome -- Agentic robotics framework")
+from isonome import __version__
+
+#: Root help footer.  The exit-code table is the contract the rest of the
+#: commands obey (0 success, 1 command failed, 2 usage error); it is stated
+#: here because ``--help`` is the only reference document the CLI ships.
+_EPILOG = (
+    "Exit codes: 0 success, 1 command failed, 2 usage error.\n"
+    "Docs: https://github.com/IsonomeLabs/core#cli"
+)
+
+app = typer.Typer(
+    name="isonome",
+    help="Isonome -- Agentic robotics framework",
+    epilog=_EPILOG,
+)
 cache_app = typer.Typer(name="cache", help="Calibration cache management")
 app.add_typer(cache_app, name="cache")
+
+
+def _print_version(value: bool) -> bool:
+    """Eager ``--version`` callback: print ``isonome {version}`` and exit 0.
+
+    The version comes from ``isonome.__version__``, not the installed
+    distribution metadata: a checkout on ``sys.path`` shadows the installed
+    distribution with a stale ``isonome.egg-info`` (DEP-055), so metadata
+    reports the wrong number.
+    """
+    if value:
+        typer.echo(f"isonome {__version__}")
+        raise typer.Exit()
+    return value
+
+
+@app.callback()
+def _root(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        help="Show the isonome version and exit.",
+        is_eager=True,
+        callback=_print_version,
+    ),
+) -> None:
+    """Root options shared by every command."""
 
 
 INIT_FILES: dict[str, str] = {
