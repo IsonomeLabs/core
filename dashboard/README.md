@@ -436,6 +436,88 @@ State block: `state["credit"]` — `available`, `report` (`id`,
 no framework objects, only counter snapshots, so it is safe to clear between
 runs (the tests do).
 
+### 🔌 SDK Surface · Install Closure (topic 3.1 / DEP-044..047)
+
+What a clean install can actually do. Research topic 3.1
+(`content/robotics/open-source-agentic-sdk.md`) measured six developer
+surfaces and found all six failing; `examples/sdk_surface_probe.py` is the
+subprocess measurement (8 cells) and this panel re-measures the same claim
+statically, from the AST, so it costs milliseconds and can run on every tick.
+The head line is the install closure:
+
+- **DEP-044 · RESOLVED (iteration-056).** `numpy` is declared and `torch` moved
+  off module scope, so all 13 public modules import on the declared install.
+  The panel computes the *module-scope* third-party imports of each public
+  module plus everything it transitively reaches inside `isonome`, against
+  `[project].dependencies`. Badge: `13/13 IMPORT`, or `N/13 IMPORT · BLOCKED`
+  with a `desc-over` badge when a public module's closure needs an undeclared
+  name (`blocked` is non-empty). Summary row: `PUBLIC MODULES`, `IMPORTABLE`,
+  `BLOCKED`, `DECLARED`, `UNDECLARED AT MODULE SCOPE`, `OFF-PATH SITES`,
+  `DEFERRED`. The table lists each public module with its own module-scope
+  third-party imports, its full closure, how many `isonome` modules it reaches
+  at import time, the blocking names and `IMPORT` / `BLOCKED`.
+- **Three import buckets, kept apart.** Imports inside `try:` are `guarded`,
+  inside `if TYPE_CHECKING:` are `type_only`, and inside a function body are
+  `deferred` (the lazy-import shape the fix used) — none of the three blocks.
+  Today: `type_only` = torch in `core.state`, `core.ports.body_bridge`,
+  `core.unified_calibration_cache`, `praxis.calibration_cache`,
+  `utils.morphology`; `guarded` = PIL / aiortc / av in the sim bridges;
+  `deferred` = torch in `cli` and `sim.isaac_lab_bridge`.
+- **Honest zeros.** `UNDECLARED AT MODULE SCOPE` reads `torch` with 15
+  `OFF-PATH SITES` (`core.layers.*`, `bridge.adapters.*`,
+  `core.coordination.*`, `praxis.calibration.*`): those modules still `import
+  torch` at module scope but no public module reaches them at import time (the
+  public entry points import them lazily), so the closure is clear while the
+  observation is not hidden. `DEP-044` is the public-path flag, not the
+  off-path count.
+- **DEP-045 · OPEN, scaffold urdf.** `SomaConfig.urdf_path` defaults to `""`
+  (`Path("")` is `"."`) and the `init` scaffold's `config.yaml` names
+  `urdf/robot.urdf` while `INIT_FILES` creates no `urdf/` dir. Shown as
+  `URDF DEFAULT` (`"" → '.'`) and `SCAFFOLD FILES` (10).
+- **DEP-046 · OPEN, extension.** `ENTRY-POINT GROUPS` (0) and `LAYERS_DIR
+  READERS` (`1 (1 refs)` — only `isonome/core/config.py`, which declares it).
+- **DEP-047 · OPEN, stability.** `PYPROJECT` 0.2.0 vs `PACKAGE` 0.1.0,
+  `VERSION LITERALS` `0.1.0, 0.2.0`, `STABILITY DOCS` 0, `CI WORKFLOWS` 0,
+  `PY.TYPED` NO.
+
+Namespace row (AST, same counts as the probe's cell A): `PY FILES` 107,
+`CLASSES` 233, `FUNCTIONS` 28, `DOC COVERAGE` 87 %, `TOP-LEVEL EXPORTS`
+(`SERIALIZATION_SCHEMA_VERSION` only), `SUBPACKAGES` 12, `CONSOLE SCRIPTS`
+(`isonome`), `AGENT ENTRY POINTS` `2 (0 exported)`.
+
+Flag chips: `DEP-044 · UNDECLARED IMPORT ON THE PUBLIC PATH` (expected clear),
+`DEP-045 · SCAFFOLD URDF / ZERO-CONFIG DEFAULT`, `DEP-046 · LAYERS_DIR /
+ENTRY POINTS`, `DEP-047 · VERSION SKEW / STABILITY DOCS / CI`. The warning
+banner collects the active ones, plus the off-path torch note when an
+undeclared name is imported at module scope but not on a public path.
+`tests/dashboard/test_sdk_surface_viz.py` pins the numbers against the probe
+(13/13, 107/233/28/0.8697, the 13 public modules mirrored from
+`examples/sdk_surface_probe.py::PUBLIC_MODULES`), includes a blocked payload
+render and a `NO DATA` render, and asserts the analysis leaves the tree
+untouched.
+
+State block: `state["sdk_surface"]` — `available`, `root`, `measured_by`
+(`"ast"`), `declared_dependencies`, `declared_dependency_names`, `extras`,
+`extra_available`, `public_modules`, `importable_under_declared_deps`,
+`importable_count`, `blocked`, `module_scope_third_party`,
+`undeclared_module_scope`, `off_path_undeclared_modules`,
+`guarded_third_party`, `type_only_third_party`, `deferred_third_party`,
+`rows` (`module`, `module_scope`, `closure`, `internal_modules`, `blocked`,
+`status`), `namespace` (`python_files`, `public_classes`,
+`public_functions`, `docstring_coverage`, `top_level_exports`,
+`top_level_has_all`, `per_module`), `subpackages`,
+`entry_points` (`agent_entry_points`, `count`,
+`reachable_from_top_level`), `extension` (`entry_point_groups`,
+`layers_dir_references`, `layers_dir_readers`, `layers_dir_read_by_runtime`),
+`scaffold` (`files`, `file_count`, `urdf_dir_created`,
+`urdf_mentioned_in_scaffold`, `soma_urdf_default`,
+`urdf_default_is_directory`), `stability` (`version_literals`,
+`pyproject_version`, `package_version`, `version_skew`, `stability_docs`,
+`stability_doc_count`, `ci_workflows`, `ci_workflow_count`, `py_typed`),
+`console_scripts`, `python_requires`, `flags` (`dep044`, `dep045`, `dep046`,
+`dep047`). Cached in `_SDK_SURFACE_CACHE` per project root (the analysis is
+static; `_sdk_surface_state(refresh=True)` re-reads).
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
