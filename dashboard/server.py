@@ -1422,6 +1422,33 @@ def _cli_surface_state(refresh: bool = False) -> dict[str, Any]:
     return res
 
 
+# ── Calibration cache TTL · wall clock (DEP-059 / iteration-063) ─────────
+#
+# The cache TTL is measured on a persisted wall clock (measured_at, epoch) --
+# the field iteration-063 added after direction 12 measured that a serialized
+# time.monotonic() stamp reports a negative age after a reboot and never
+# expires.  The panel is the static twin of examples/cache_coherence_probe.py
+# --cell H: AST reads of the two entry dataclasses (defaults, to_dict keys,
+# is_expired_at, injectable now=) plus a temporary round-trip that never
+# sleeps.  flags["dep059"] fires when either side stops agreeing.
+
+_CACHE_TTL_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _cache_ttl_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static+round-trip measurement of the cache TTL contract."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _CACHE_TTL_CACHE:
+        return _CACHE_TTL_CACHE[key]
+    try:
+        from dashboard.cache_ttl import analyze as analyze_cache_ttl
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from cache_ttl import analyze as analyze_cache_ttl  # type: ignore[no-redef]
+    res = analyze_cache_ttl(_PROJECT_ROOT)
+    _CACHE_TTL_CACHE[key] = res
+    return res
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2152,6 +2179,14 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         cli_surface = None
 
+    # Calibration cache TTL contract (DEP-059 / iteration-063): wall-clock
+    # measured_at serialized, monotonic cached_at never, expiry counted as an
+    # eviction, injectable clock.  Read-only, cached, static+round-trip.
+    try:
+        cache_ttl = _cache_ttl_state()
+    except Exception:
+        cache_ttl = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2350,6 +2385,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "credit": credit,
         "sdk_surface": sdk_surface,
         "cli_surface": cli_surface,
+        "cache_ttl": cache_ttl,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,

@@ -2546,6 +2546,39 @@
     </div>
     <div class="fleet-note" id="cli-note"></div>
   </div>
+  <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
+  <div class="panel panel-wide" id="ct-panel">
+    <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
+      <span class="desc-badge" id="ct-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="ct-summary">
+      <span title="dataclass default_factory of measured_at on both entries (the wall clock)">measured_at DEFAULT: <strong id="ct-defmeasured">--</strong></span>
+      <span title="dataclass default_factory of cached_at on both entries (the in-process monotonic clock)">cached_at DEFAULT: <strong id="ct-defcached">--</strong></span>
+      <span title="the field actually written into entry.json">STORED STAMP: <strong id="ct-stamp">--</strong></span>
+      <span title="is a time.monotonic() stamp serialized to disk? it must not be">MONOTONIC SERIALIZED: <strong id="ct-monotonic">--</strong></span>
+      <span title="a 24 h-old wall stamp read by a fresh cache: expired or treated as fresh">REBOOT 24H: <strong id="ct-reboot">--</strong></span>
+      <span title="a pre-fix payload with only a monotonic cached_at and a ttl: refused (expired) or loaded as fresh">LEGACY STAMP: <strong id="ct-legacy">--</strong></span>
+      <span title="the same legacy payload with ttl=None still loads — no upgrade cliff">LEGACY NO-TTL: <strong id="ct-legacynottl">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="ct-summary2">
+      <span title="injected now=1030 for a 60 s TTL written at measured_at=1000: a hit">CLOCK now=1030: <strong id="ct-clockhit">--</strong></span>
+      <span title="injected now=1100 for the same entry: a miss">CLOCK now=1100: <strong id="ct-clockmiss">--</strong></span>
+      <span title="core stats evictions before → after an expired get">CORE EVICTIONS: <strong id="ct-evict">--</strong></span>
+      <span title="unified cache evictions counted on an expired read">UNIFIED EVICTIONS: <strong id="ct-uevict">--</strong></span>
+      <span title="CalibrationCacheEntry.from_dict(entry.to_dict()).measured_at == entry.measured_at">CORE ROUND-TRIP: <strong id="ct-roundtrip">--</strong></span>
+      <span title="get/has/evict_expired accept an injectable now= on both caches">INJECTABLE now=: <strong id="ct-nowparam">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="ct-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="ct-warning" style="display:none;"></div>
+    <div class="credit-flags" id="ct-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="ct-table">
+        <thead id="ct-thead"></thead>
+        <tbody id="ct-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="ct-note"></div>
+  </div>
   <!-- Arbitration · shared-axis collision (direction 11 / DEP-048..051) -->
   <div class="panel panel-wide" id="arb-panel">
     <div class="panel-title">ARBITRATION · SHARED-AXIS COLLISION
@@ -3056,6 +3089,7 @@ function render(state) {
   renderCredit(state);
   renderSdkSurface(state);
   renderCliSurface(state);
+  renderCacheTtl(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -5942,6 +5976,141 @@ function renderCliSurface(state) {
     "falsify themselves when a command or doc line lands. The subprocess counterpart is " +
     "examples/cli_surface_probe.py cells A..H (help lengths at COLUMNS=100, exit streams, " +
     "live cache runs, completion protocol, startup latency).";
+}
+
+function renderCacheTtl(state) {
+  const c = state && state.cache_ttl;
+  const badge = document.getElementById("ct-badge");
+  const warn = document.getElementById("ct-warning");
+  const flagsEl = document.getElementById("ct-flags");
+  const note = document.getElementById("ct-note");
+  const thead = document.getElementById("ct-thead");
+  const tbody = document.getElementById("ct-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const zero = () => {
+    for (const id of ["ct-defmeasured", "ct-defcached", "ct-stamp", "ct-monotonic",
+                      "ct-reboot", "ct-legacy", "ct-legacynottl", "ct-clockhit",
+                      "ct-clockmiss", "ct-evict", "ct-uevict", "ct-roundtrip",
+                      "ct-nowparam", "ct-contract"]) {
+      put(id, "--");
+    }
+  };
+
+  if (!c || !c.available) {
+    badge.textContent = c ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = c ? "Both cache modules must exist at this root."
+                         : "No cache_ttl block in this tick.";
+    return;
+  }
+
+  const st = c.static || {};
+  const core = st.core || {};
+  const uni = st.unified || {};
+  const m = c.measured || {};
+  const contract = c.contract || {};
+  const flags = c.flags || {};
+
+  const defOf = (side, k) => ((side.field_defaults || {})[k] || "none");
+  const dMeas = defOf(core, "measured_at") === "time.time" && defOf(uni, "measured_at") === "time.time"
+    ? "both time.time"
+    : defOf(core, "measured_at") + " / " + defOf(uni, "measured_at");
+  const dCached = defOf(core, "cached_at") === "time.monotonic" && defOf(uni, "cached_at") === "time.monotonic"
+    ? "both time.monotonic"
+    : defOf(core, "cached_at") + " / " + defOf(uni, "cached_at");
+  const nowParams = [].concat(
+    Object.values(uni.cache_now_params || {}), Object.values(core.cache_now_params || {})
+  );
+  const nowOk = nowParams.filter(Boolean).length;
+  const before = m.core_stats_before_expired_get || {};
+  const after = m.core_stats_after_expired_get || {};
+
+  put("ct-defmeasured", dMeas);
+  put("ct-defcached", dCached);
+  put("ct-stamp", m.stored_measured_at_key || "--");
+  put("ct-monotonic", m.monotonic_cached_at_serialized ? "YES" : "NO");
+  put("ct-reboot", m.reboot_entry_treated_as_fresh ? "FRESH" : "EXPIRED");
+  put("ct-legacy", m.legacy_monotonic_stamp_refused ? "REFUSED" : "LOADED");
+  put("ct-legacynottl", m.legacy_no_ttl_still_loads ? "LOADS" : "LOST");
+  put("ct-clockhit", m.injectable_clock_hit_at_next_minute ? "HIT" : "MISS");
+  put("ct-clockmiss", m.injectable_clock_miss_past_ttl ? "MISS" : "HIT");
+  put("ct-evict", (before.evictions === undefined ? "--" : before.evictions) +
+      " \u2192 " + (after.evictions === undefined ? "--" : after.evictions));
+  put("ct-uevict", m.unified_evictions_counted_on_expired_read ? "COUNTED" : "NOT COUNTED");
+  put("ct-roundtrip", m.core_roundtrip_preserves_measured_at ? "PRESERVED" : "LOST");
+  put("ct-nowparam", nowOk + "/" + nowParams.length);
+  put("ct-contract", (c.contract_held || 0) + "/" + (c.contract_total || 0));
+
+  if (flags.dep059) {
+    badge.textContent = "TTL REGRESSION";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = (c.contract_held || 0) + "/" + (c.contract_total || 0) + " HELD";
+    badge.className = "desc-badge";
+  }
+
+  flagsEl.innerHTML = '<span class="credit-flag ' +
+    (flags.dep059 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep059 ? "" : "CLEAR \u00b7 ") +
+    "DEP-059 \u00b7 TTL ON A PERSISTED WALL CLOCK</span>";
+
+  const labels = {
+    one_wall_stamp_serialized: "ONE WALL STAMP \u00b7 only measured_at is written to disk",
+    defaults_wall_and_monotonic: "DEFAULTS \u00b7 measured_at=time.time, cached_at=time.monotonic",
+    unreadable_clock_refused: "UNREADABLE CLOCK \u00b7 ttl on a legacy stamp is expired; ttl=None loads",
+    reboot_does_not_extend_ttl: "REBOOT \u00b7 a 24 h-old stamp expires for a fresh cache",
+    clock_injectable: "CLOCK \u00b7 now= on get/has/evict_expired on both caches",
+    expired_read_is_an_eviction: "EVICTION \u00b7 an expired read counts evictions as well as misses",
+  };
+  const keys = Object.keys(contract);
+  const failed = keys.filter(function(k) { return !contract[k]; });
+
+  const warnings = [];
+  if (c.error) warnings.push("ROUND-TRIP FAILED: " + c.error);
+  if (failed.length) {
+    warnings.push("TTL CONTRACT (DEP-059): " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") + ".");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th title=\"one contract statement, checked on the source (AST) and/or a live round-trip\">Statement</th>" +
+    "<th title=\"which side measured it\">Measured by</th>" +
+    "<th title=\"contract holds\">Verdict</th>" +
+    "</tr>";
+  if (!keys.length) {
+    tbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    tbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + round-trip</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  note.textContent = "Static twin of examples/cache_coherence_probe.py --cell H. " +
+    "AST reads both entry dataclasses (default factories, to_dict keys, is_expired_at, " +
+    "injectable now=) and round-trips a UnifiedCalibrationCache through a temp dir plus a " +
+    "CalibrationCache in memory \u2014 no sleep: every age is injected. A 24 h-old wall stamp " +
+    "expires; a pre-fix payload carrying only a monotonic cached_at is refused when a ttl " +
+    "is set and still loads when ttl=None; an expired read is counted as an eviction.";
 }
 
 function renderArbitration(state) {
