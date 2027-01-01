@@ -193,6 +193,138 @@ def _mneme_retention(
     }
 
 
+# ── Safety envelope: boundedness by the clamp (direction 6, DEP-018) ──
+
+#: |position| at/above this counts as sitting on the clamp wall.
+CLAMP_WALL_EPS = 1e-9
+
+
+class SafetyEnvelopeProbe:
+    """Dashboard-side observer of the clamp that bounds every tension axis.
+
+    ``TensionAxis.adjust`` is ``p ← clip(p + (1-d)·s·c)``: a saturating
+    integrator with no restoring term, and the event log has no CLIPPED member
+    (``TensionEventType`` carries FEEDBACK_APPLIED, DEFAULT_ADJUSTED,
+    OSCILLATION_DETECTED, COOLDOWN_APPLIED, CONVERGENCE_SHIFTED, RESET). So
+    boundedness — the one safety property the open-loop map actually has
+    (research direction 6) — is invisible in the payload. This probe counts
+    bindings at the single feedback-step choke point (``_step_axis``, iter-043)
+    and samples wall occupancy once per tick.
+
+    The counts are a *dashboard-side observation*, not framework telemetry. The
+    configured base damping is snapshotted at construction, before any tick, so
+    a stored ``axis.damping`` that drifts from it is visible as a DEP-018 latch
+    (the effective damping leaking back into the static field, fixed in
+    iter-043).
+    """
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+        self.ticks = 0
+        self.steps: dict[str, int] = {}
+        self.bindings: dict[str, int] = {}
+        self.wall_ticks: dict[str, int] = {}
+        self.base_damping: dict[str, float] = {
+            axis_id: float(axis.damping) for axis_id, axis in engine._axes.items()
+        }
+        self._install(engine)
+
+    def _install(self, engine: Any) -> None:
+        original = engine._step_axis
+        probe = self
+
+        def observed(axis: Any, delta: float) -> Any:
+            out = original(axis, delta)
+            ad = engine._adaptive_damping
+            eff = ad.effective_damping(axis.id) if ad is not None else axis.damping
+            candidate = axis.position + delta * (1.0 - eff)
+            lo, hi = axis.clip
+            probe.steps[axis.id] = probe.steps.get(axis.id, 0) + 1
+            if candidate < lo or candidate > hi:
+                probe.bindings[axis.id] = probe.bindings.get(axis.id, 0) + 1
+            return out
+
+        engine._step_axis = observed
+
+    def sample_tick(self) -> None:
+        """Count this tick and how many axes sit on the ±1 wall."""
+        self.ticks += 1
+        for axis_id, axis in self.engine._axes.items():
+            if abs(axis.position) >= 1.0 - CLAMP_WALL_EPS:
+                self.wall_ticks[axis_id] = self.wall_ticks.get(axis_id, 0) + 1
+
+
+def _safety_envelope_state(agent: IsonomeAgent) -> dict[str, Any] | None:
+    """Boundedness view (direction 6 / DEP-018) over the agent's engine.
+
+    Reports what the clamp *does* (binding rate, wall occupancy) and what it
+    does not do (there is no CLIPPED event type; a clamped step is not logged as
+    clamped, and the clamp is the only bound). Also carries the DEP-018
+    regression check: stored ``axis.damping`` must equal the configured base —
+    the pre-iter-043 latch overwrote the static field with the boosted
+    effective damping.
+    """
+    engine = getattr(agent, "engine", None)
+    if engine is None:
+        return None
+    probe = getattr(agent, "_dashboard_safety_probe", None)
+    ad = engine.adaptive_damping
+    rows: list[dict[str, Any]] = []
+    total_steps = 0
+    total_bindings = 0
+    occupancies: list[float] = []
+    for axis_id, axis in engine._axes.items():
+        eff = ad.effective_damping(axis_id) if ad is not None else axis.damping
+        configured = (
+            probe.base_damping.get(axis_id, float(axis.damping))
+            if probe is not None
+            else float(axis.damping)
+        )
+        steps = probe.steps.get(axis_id, 0) if probe is not None else 0
+        bindings = probe.bindings.get(axis_id, 0) if probe is not None else 0
+        ticks = probe.ticks if probe is not None else 0
+        wall_ticks = probe.wall_ticks.get(axis_id, 0) if probe is not None else 0
+        wall_occupancy = (wall_ticks / ticks) if ticks else None
+        rows.append(
+            {
+                "axis_id": axis_id,
+                "pillar": axis.pillar.value,
+                "position": round(float(axis.position), 4),
+                "on_wall": abs(axis.position) >= 1.0 - CLAMP_WALL_EPS,
+                "steps": steps,
+                "bindings": bindings,
+                "clip_rate": round(bindings / steps, 4) if steps else None,
+                "wall_occupancy": round(wall_occupancy, 4) if wall_occupancy is not None else None,
+                "base_damping": round(configured, 4),
+                "stored_damping": round(float(axis.damping), 4),
+                "effective_damping": round(float(eff), 4),
+                "damping_boost": round(float(eff) - configured, 4),
+                "latch_delta": round(float(axis.damping) - configured, 4),
+            }
+        )
+        total_steps += steps
+        total_bindings += bindings
+        if wall_occupancy is not None:
+            occupancies.append(wall_occupancy)
+    latched_axes = [r["axis_id"] for r in rows if abs(r["latch_delta"]) > 1e-6]
+    clipped_event = any("CLIP" in member.name for member in TensionEventType)
+    return {
+        "source": "dashboard SafetyEnvelopeProbe over equilibrium engine (direction 6)",
+        "observed": probe is not None,
+        "ticks": probe.ticks if probe is not None else 0,
+        "steps": total_steps,
+        "bindings": total_bindings,
+        "clip_rate": round(total_bindings / total_steps, 4) if total_steps else None,
+        "wall_occupancy": round(sum(occupancies) / len(occupancies), 4) if occupancies else None,
+        "axes_on_wall": [r["axis_id"] for r in rows if r["on_wall"]],
+        "clipped_event_type": clipped_event,
+        "static_damping_clean": not latched_axes,
+        "latched_axes": latched_axes,
+        "max_boost": round(max((r["damping_boost"] for r in rows), default=0.0), 4),
+        "axes": rows,
+    }
+
+
 def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     """Extract all dashboard-relevant state from a live agent."""
     engine = agent.engine
@@ -699,6 +831,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
             "behavior_profile": bp,
         },
         "adaptive_damping": ad_state,
+        "safety_envelope": _safety_envelope_state(agent),
         "pillar_activity": pillar_activity,
         "attention": attention,
         "mneme": mneme_stats,
@@ -748,6 +881,9 @@ class LiveAgent:
             self.agent.engine._adaptive_damping.register_axis(axis.id, axis.damping)
         # Wire velocity tracker to adaptive damping for preemptive detection
         self.agent.engine._adaptive_damping.velocity_tracker = self.agent.engine._velocity_tracker
+        # Observe the clamp (direction 6 / DEP-018): snapshots the configured
+        # base damping before the first tick and counts bindings at _step_axis.
+        setattr(self.agent, "_dashboard_safety_probe", SafetyEnvelopeProbe(self.agent.engine))
         # Enable tension event logging for the event log dashboard panel
         self.agent.engine._event_log = TensionEventLog()
         # Enable health scoring for the convergence & health dashboard panel
@@ -882,6 +1018,8 @@ class LiveAgent:
 
             for pillar in self.agent._pillar_map.values():
                 pillar.process_queued()
+
+            self.agent._dashboard_safety_probe.sample_tick()
 
     def get_state(self) -> dict:
         with self._lock:

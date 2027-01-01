@@ -36,6 +36,47 @@ Semicircular gauge showing RMS drift across all axes. Color-coded:
 - Yellow (0.15–0.35): Mild perturbation
 - Red (> 0.35): High stress — corrective feedback active
 
+### 🛡 Safety Envelope · Boundedness (direction 6 / DEP-018)
+The one safety property the open-loop equilibrium map actually has is
+boundedness, and it comes from the clamp in `TensionAxis.adjust`
+(`p ← clip(p + (1-d)·s·c)`), not from any restoring term: the map is a
+saturating integrator, `V = ½Σp²` has indefinite ΔV, and the event log has no
+CLIPPED member (`TensionEventType` carries FEEDBACK_APPLIED, DEFAULT_ADJUSTED,
+OSCILLATION_DETECTED, COOLDOWN_APPLIED, CONVERGENCE_SHIFTED, RESET). So a
+clamped step is invisible in the framework payload; the dashboard measures it
+itself.
+
+- **How it is measured**: `dashboard.server.SafetyEnvelopeProbe` wraps
+  `EquilibriumEngine._step_axis` (the single feedback-step choke point
+  introduced in iter-043) and counts a step as *binding* when the pre-clip
+  candidate `p + (1-d_eff)·delta` falls outside `axis.clip`. It also samples
+  wall occupancy once per tick (`|position| >= 1 - 1e-9`). These counts are a
+  **dashboard-side observation, not framework telemetry**, and are labelled as
+  such in the panel note.
+- **Summary row**: ticks observed, steps, bindings and clip rate, mean wall
+  occupancy, axes on the wall now, DEP-018 damping state, max effective boost,
+  and `CLIPPED EVENT TYPE: ABSENT` (a runtime check over `TensionEventType`).
+- **Per-axis table**: position with the clamp walls marked (the mark turns red
+  on the wall), clip rate, wall occupancy, configured base damping, stored
+  `axis.damping`, effective damping, boost, and a `LATCH OK` / `LATCHED` cell.
+- **DEP-018 latch guard**: the configured base damping is snapshotted before
+  the first tick. Stored `axis.damping` must equal it on every axis — the
+  pre-iter-043 latch copied the controller's effective damping into the static
+  field, so the decay branch anchored on the polluted value and could never
+  return to base. Any drift renders `DEP-018 LATCHED` and a red warning naming
+  the axes; the panel badge turns `DEP-018 LATCHED` (from `BOUNDED BY THE
+  CLAMP`).
+- **Honest zeros**: the live tick signal is ±0.15 gaussian around a small
+  number of axes, so bindings are expected to be near zero at rest. The note
+  cites the direction-6 measurement on the same 8-axis engine at ±0.5 coherent
+  load (10.2% of steps bind; an axis sits on ±1 on 54% of ticks) so a zero is
+  not read as "the clamp never binds".
+- **Bare agents**: `extract_agent_state()` on an agent without a probe still
+  reports positions and the damping check, with `observed: false`, a
+  `NO PROBE ATTACHED` warning and `--` for the rates.
+
+State block: `state["safety_envelope"]` in `GET /api/state`.
+
 ### 🏛 Pillar Activity
 Per-pillar cards showing axis counts, stress levels, oscillation warnings,
 and initialization status for Cognition, Praxis, and Mneme.
@@ -157,7 +198,7 @@ does this — it only needs the settlement rows).
 | Endpoint | Description |
 |----------|-------------|
 | `GET /` | Dashboard HTML |
-| `GET /api/state` | Full agent state as JSON (includes `meta_persistence`, severity-graded `delegation`, and `mneme.retention`) |
+| `GET /api/state` | Full agent state as JSON (includes `meta_persistence`, severity-graded `delegation`, `mneme.retention`, and `safety_envelope`) |
 | `GET /api/fleet` | Read-only fleet view over the `--fleet-size` agents (`mode: observation_only`, `coupling_w: 0.0`); includes `framework` (FleetTensionView) and `descriptors` (AgentDescriptor wire/ceiling/equivalence) |
 
 ### 🛰 Fleet View (read-only)

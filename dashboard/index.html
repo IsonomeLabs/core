@@ -1211,6 +1211,44 @@
 .pillar-praxis .ad-damp-axis-name { color: var(--accent-amber); }
 .pillar-mneme .ad-damp-axis-name { color: var(--accent-green); }
 
+/* ── Safety Envelope (clamp, direction 6 / DEP-018) ──── */
+.sv-track {
+  position: relative;
+  display: inline-block;
+  width: 96px;
+  height: 9px;
+  background: #0a0a0a;
+  border: 1px solid var(--border);
+  vertical-align: middle;
+}
+.sv-wall {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent-red);
+  opacity: 0.45;
+}
+.sv-wall.sv-wall-left { left: 0; }
+.sv-wall.sv-wall-right { right: 0; }
+.sv-mark {
+  position: absolute;
+  top: -2px;
+  width: 2px;
+  height: 13px;
+  background: var(--accent-cyan);
+}
+.sv-mark.sv-on-wall { background: var(--accent-red); }
+.sv-pos-val {
+  font-variant-numeric: tabular-nums;
+  font-size: 9px;
+  color: var(--text-dim);
+  margin-left: 6px;
+}
+.desc-status-warn { color: var(--accent-amber); }
+.sv-latch-bad { color: var(--accent-red); font-weight: 600; }
+.sv-latch-ok { color: var(--accent-green); }
+
 /* ── Tension Event Log ───────────────────────────────── */
 .eventlog-summary {
     display: flex;
@@ -2292,6 +2330,31 @@
   </div>
   </div>
 
+  <!-- Safety Envelope: boundedness by the clamp (direction 6 / DEP-018) -->
+  <div class="panel panel-wide" id="safety-panel">
+  <div class="panel-title">SAFETY ENVELOPE · BOUNDEDNESS
+    <span class="desc-badge" id="safety-badge">CLAMP ONLY</span>
+  </div>
+  <div class="fleet-summary" id="safety-summary">
+    <span>TICKS: <strong id="safety-ticks">0</strong></span>
+    <span>STEPS: <strong id="safety-steps">0</strong></span>
+    <span>BINDINGS: <strong id="safety-bindings">0</strong> (<strong id="safety-clip-rate">--</strong>)</span>
+    <span>WALL OCCUPANCY: <strong id="safety-wall-occ">--</strong></span>
+    <span>ON WALL NOW: <strong id="safety-on-wall">0</strong></span>
+    <span>DEP-018 DAMPING: <strong id="safety-latch">--</strong></span>
+    <span>MAX BOOST: <strong id="safety-boost">--</strong></span>
+    <span>CLIPPED EVENT TYPE: <strong id="safety-clipped-event">--</strong></span>
+  </div>
+  <div class="fleet-warning" id="safety-warning" style="display:none;"></div>
+  <div class="fleet-table-wrap">
+    <table class="fleet-table" id="safety-table">
+      <thead id="safety-thead"></thead>
+      <tbody id="safety-tbody"></tbody>
+    </table>
+  </div>
+  <div class="fleet-note" id="safety-note"></div>
+  </div>
+
   <!-- Attention Budget -->
   <div class="panel" id="attention-panel">
   <div class="panel-title">ATTENTION BUDGET</div>
@@ -2575,6 +2638,7 @@ function render(state) {
   renderCrossPillar(state);
   renderVelocity(state);
   renderAdaptiveDamping(state);
+  renderSafetyEnvelope(state);
   renderConvergenceHealth(state);
   renderEventLog(state);
   renderFeedbackTimeline(state);
@@ -2904,6 +2968,142 @@ function renderAdaptiveDamping(state) {
   summaryItems[2].querySelector('.ad-damp-summary-num').textContent = (ad.damping_min || 0).toFixed(2);
   summaryItems[3].querySelector('.ad-damp-summary-num').textContent = (ad.damping_max || 0).toFixed(2);
  }
+}
+
+function renderSafetyEnvelope(state) {
+  const container = document.getElementById("safety-panel");
+  if (!container) return;
+  const se = state && state.safety_envelope;
+  const badge = document.getElementById("safety-badge");
+  const warn = document.getElementById("safety-warning");
+  const note = document.getElementById("safety-note");
+  const thead = document.getElementById("safety-thead");
+  const tbody = document.getElementById("safety-tbody");
+
+  if (!se) {
+    badge.textContent = "NO ENGINE";
+    badge.className = "desc-badge";
+    document.getElementById("safety-ticks").textContent = "0";
+    document.getElementById("safety-steps").textContent = "0";
+    document.getElementById("safety-bindings").textContent = "0";
+    document.getElementById("safety-clip-rate").textContent = "--";
+    document.getElementById("safety-wall-occ").textContent = "--";
+    document.getElementById("safety-on-wall").textContent = "0";
+    document.getElementById("safety-latch").textContent = "--";
+    document.getElementById("safety-boost").textContent = "--";
+    document.getElementById("safety-clipped-event").textContent = "--";
+    warn.style.display = "none";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = "No equilibrium engine on the agent — boundedness is not observable.";
+    return;
+  }
+
+  const clipRate = se.clip_rate === null || se.clip_rate === undefined
+    ? "--" : (Number(se.clip_rate) * 100).toFixed(2) + "%";
+  const wallOcc = se.wall_occupancy === null || se.wall_occupancy === undefined
+    ? "--" : (Number(se.wall_occupancy) * 100).toFixed(1) + "%";
+  const onWall = se.axes_on_wall || [];
+
+  document.getElementById("safety-ticks").textContent = se.ticks || 0;
+  document.getElementById("safety-steps").textContent = se.steps || 0;
+  document.getElementById("safety-bindings").textContent = se.bindings || 0;
+  document.getElementById("safety-clip-rate").textContent = clipRate;
+  document.getElementById("safety-wall-occ").textContent = wallOcc;
+  document.getElementById("safety-on-wall").textContent =
+    onWall.length + "/" + (se.axes || []).length;
+  const boostEl = document.getElementById("safety-boost");
+  const maxBoost = Number(se.max_boost || 0);
+  boostEl.textContent = (maxBoost >= 0 ? "+" : "") + maxBoost.toFixed(3);
+
+  const latchEl = document.getElementById("safety-latch");
+  if (se.static_damping_clean) {
+    latchEl.textContent = "CLEAN (stored = configured)";
+    latchEl.className = "sv-latch-ok";
+  } else {
+    latchEl.textContent = "LATCHED: " + (se.latched_axes || []).join(", ");
+    latchEl.className = "sv-latch-bad";
+  }
+
+  const clippedEl = document.getElementById("safety-clipped-event");
+  clippedEl.textContent = se.clipped_event_type ? "PRESENT" : "ABSENT";
+  clippedEl.className = se.clipped_event_type ? "sv-latch-ok" : "desc-status-warn";
+
+  // Badge: boundedness comes from the clamp, never from the dynamics.
+  badge.textContent = se.static_damping_clean
+    ? "BOUNDED BY THE CLAMP"
+    : "DEP-018 LATCHED";
+  badge.className = se.static_damping_clean ? "desc-badge" : "desc-badge desc-over";
+
+  // Warnings
+  if (!se.observed) {
+    warn.style.display = "block";
+    warn.textContent = "NO PROBE ATTACHED: clamp counters are collected by the dashboard " +
+      "SafetyEnvelopeProbe on a LiveAgent; extract_agent_state() on a bare agent has no " +
+      "binding/wall history. Position and damping checks below are still live.";
+  } else if (!se.static_damping_clean) {
+    warn.style.display = "block";
+    warn.textContent = "STATIC DAMPING POLLUTED (DEP-018): stored axis.damping differs from the " +
+      "configured base on " + (se.latched_axes || []).join(", ") +
+      " — the adaptive controller's effective damping leaked into the static field, so its " +
+      "decay branch cannot return to base. Fixed in iter-043; this is a regression.";
+  } else if (onWall.length) {
+    warn.style.display = "block";
+    warn.textContent = "ON THE WALL: " + onWall.join(", ") +
+      " at |position| >= 1 — the clamp is holding these axes, not the dynamics " +
+      "(no restoring term, no CLIPPED event in the log).";
+  } else {
+    warn.style.display = "none";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th>Axis</th><th>Position</th>" +
+    "<th title=\"steps where the pre-clip candidate fell outside the axis clip range\">Clip rate</th>" +
+    "<th title=\"fraction of sampled ticks with |position| at the clamp wall\">Wall occupancy</th>" +
+    "<th title=\"damping the axis was configured with (snapshotted before the first tick)\">Base damp</th>" +
+    "<th title=\"axis.damping as stored on the engine — must equal the configured base (DEP-018)\">Stored</th>" +
+    "<th title=\"adaptive controller's effective damping used for the step\">Effective</th>" +
+    "<th>Boost</th><th>Latch</th>" +
+    "</tr>";
+
+  tbody.innerHTML = (se.axes || []).map(function(row) {
+    const pos = Number(row.position || 0);
+    const pct = Math.max(0, Math.min(100, ((pos + 1) / 2) * 100));
+    const onWall = !!row.on_wall;
+    const clip = row.clip_rate === null || row.clip_rate === undefined
+      ? "\u2014" : (Number(row.clip_rate) * 100).toFixed(1) + "%";
+    const occ = row.wall_occupancy === null || row.wall_occupancy === undefined
+      ? "\u2014" : (Number(row.wall_occupancy) * 100).toFixed(0) + "%";
+    const boost = Number(row.damping_boost || 0);
+    const latchDelta = Number(row.latch_delta || 0);
+    return "<tr>" +
+      "<td>" + escapeHtml(String(row.axis_id)) +
+        ' <span style="font-size:8px;color:var(--text-dim)">' + escapeHtml(String(row.pillar || "")) + "</span></td>" +
+      '<td><span class="sv-track"><span class="sv-wall sv-wall-left"></span>' +
+        '<span class="sv-wall sv-wall-right"></span>' +
+        '<span class="sv-mark' + (onWall ? " sv-on-wall" : "") + '" style="left:' + pct.toFixed(1) + '%"></span>' +
+        '</span><span class="sv-pos-val">' + pos.toFixed(3) + "</span></td>" +
+      "<td>" + clip + "</td>" +
+      "<td>" + occ + "</td>" +
+      "<td>" + Number(row.base_damping || 0).toFixed(2) + "</td>" +
+      '<td class="' + (Math.abs(latchDelta) > 1e-6 ? "sv-latch-bad" : "sv-latch-ok") + '">' +
+        Number(row.stored_damping || 0).toFixed(2) + "</td>" +
+      "<td>" + Number(row.effective_damping || 0).toFixed(2) + "</td>" +
+      '<td class="' + (boost > 0.01 ? "sv-latch-bad" : "") + '">' +
+        (boost >= 0 ? "+" : "") + boost.toFixed(2) + "</td>" +
+      '<td class="' + (Math.abs(latchDelta) > 1e-6 ? "sv-latch-bad" : "sv-latch-ok") + '">' +
+        (Math.abs(latchDelta) > 1e-6 ? "LATCHED" : "OK") + "</td>" +
+      "</tr>";
+  }).join("");
+
+  note.textContent =
+    "TensionAxis.adjust is p <- clip(p + (1-d)*s*c): a saturating integrator with no " +
+    "restoring term, so boundedness is a property of the clamp alone. Counts are a " +
+    "dashboard-side observation at the _step_axis choke point (iter-043), not framework " +
+    "telemetry — the event log has no CLIPPED type. Direction-6 measurement at a " +
+    "+-0.5 coherent load on this 8-axis engine: 10.2% of steps bind and an axis sits on " +
+    "+-1 on 54% of ticks; the live tick signal is +-0.15 gaussian, so zeros here mean " +
+    "nothing has drifted to a pole yet, not that the clamp is inactive.";
 }
 
 function buildSparkline(history, defaultPos, strokeColor) {
