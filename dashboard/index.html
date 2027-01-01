@@ -2493,6 +2493,41 @@
     </div>
     <div class="fleet-note" id="sdk-note"></div>
   </div>
+  <!-- Arbitration · shared-axis collision (direction 11 / DEP-048..051) -->
+  <div class="panel panel-wide" id="arb-panel">
+    <div class="panel-title">ARBITRATION · SHARED-AXIS COLLISION
+      <span class="desc-badge" id="arb-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="arb-summary">
+      <span title="the composition rule apply_feedback_batch implements (probe cells A/B): last-writer-wins by batch position">RULE: <strong id="arb-rule">--</strong></span>
+      <span title="order the agent builds the batch: the literal order of agent._pillar_map">BATCH ORDER: <strong id="arb-order">--</strong></span>
+      <span title="literal Feedback(tension_axis_id=...) sites in isonome/ (AST)">FEEDBACK SITES: <strong id="arb-sites">0</strong></span>
+      <span title="sites writing another pillar's axis">CROSS-PILLAR SITES: <strong id="arb-cross">0</strong></span>
+      <span title="axes written from more than one site (a collision is reachable on each)">AXES WITH &gt;1 WRITER: <strong id="arb-multi">0</strong></span>
+      <span title="TensionEventType members; a superseded/dropped member would let the log name the loser">EVENT TYPES: <strong id="arb-types">0</strong></span>
+      <span title="does TensionEventType name an offered-but-not-applied feedback?">SUPERSEDED TYPE: <strong id="arb-superseded">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="arb-live-summary">
+      <span title="calls to apply_feedback_batch observed on this engine (dashboard ArbitrationProbe)">BATCHES: <strong id="arb-batches">0</strong></span>
+      <span title="feedbacks offered in those batches">OFFERED: <strong id="arb-offered">0</strong></span>
+      <span title="distinct axes that actually stepped (phase 2 iterates the updates keys)">STEPS: <strong id="arb-steps">0</strong></span>
+      <span title="offers overwritten before phase 2 — the silent drop">DROPPED: <strong id="arb-dropped">0</strong></span>
+      <span title="batches in which one axis received more than one offer">COLLISION BATCHES: <strong id="arb-collisions">0</strong></span>
+      <span title="FEEDBACK_APPLIED events emitted for offers that did not step">PHANTOM EVENTS: <strong id="arb-phantom">0</strong></span>
+      <span title="dropped offers whose (pillar, axis) cooldown hit_count moved during the batch">DROPPED &middot; COOLDOWN HITS: <strong id="arb-cdhits">0</strong></span>
+      <span title="collisions where an overwritten offer had higher confidence than the winner (priority is position, not confidence)">CONFIDENCE INVERSIONS: <strong id="arb-inversions">0</strong></span>
+    </div>
+    <div class="fleet-warning" id="arb-warning" style="display:none;"></div>
+    <div class="credit-flags" id="arb-flags"></div>
+    <div class="fleet-note" id="arb-last"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="arb-table">
+        <thead id="arb-thead"></thead>
+        <tbody id="arb-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="arb-note"></div>
+  </div>
   <!-- Fleet View Panel (read-only, direction 4 / DEP-011) -->
   <div class="panel panel-wide" id="fleet-panel">
     <div class="panel-title">FLEET VIEW <span class="fleet-mode-badge" id="fleet-mode">OBSERVATION ONLY</span></div>
@@ -2967,6 +3002,7 @@ function render(state) {
   renderAuthority(state);
   renderCredit(state);
   renderSdkSurface(state);
+  renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
 }
@@ -5657,6 +5693,188 @@ function renderSdkSurface(state) {
     "never block; imports inside a function body are deferred \u2014 the shape DEP-044 used to " +
     "take torch off module scope. The subprocess counterpart is " +
     "examples/sdk_surface_probe.py cell B (13/13 importable on the declared install).";
+}
+
+function renderArbitration(state) {
+  const a = state && state.arbitration;
+  const badge = document.getElementById("arb-badge");
+  const warn = document.getElementById("arb-warning");
+  const flagsEl = document.getElementById("arb-flags");
+  const note = document.getElementById("arb-note");
+  const lastEl = document.getElementById("arb-last");
+  const thead = document.getElementById("arb-thead");
+  const tbody = document.getElementById("arb-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const zero = () => {
+    for (const id of ["arb-rule", "arb-order", "arb-sites", "arb-cross", "arb-multi",
+                      "arb-types", "arb-superseded", "arb-batches", "arb-offered",
+                      "arb-steps", "arb-dropped", "arb-collisions", "arb-phantom",
+                      "arb-cdhits", "arb-inversions"]) {
+      put(id, id.indexOf("arb-rule") === 0 || id === "arb-order" ? "--"
+        : (id === "arb-superseded" ? "--" : "0"));
+    }
+  };
+
+  if (!a || !a.available) {
+    badge.textContent = a ? "UNAVAILABLE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    lastEl.textContent = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = a ? "No engine on this agent."
+                         : "No arbitration block in this tick.";
+    return;
+  }
+
+  const oc = a.observed_counts || {};
+  const flags = a.flags || {};
+  const rows = a.rows || [];
+  const order = a.batch_order || [];
+  const multi = a.axes_multi_site || {};
+  const reports = a.conflict_reports || [];
+
+  put("arb-rule", String(a.rule || "--").replace(/_/g, " ").toUpperCase());
+  put("arb-order", order.length ? order.join(" \u2192 ") : "--");
+  put("arb-sites", a.site_count || 0);
+  put("arb-cross", a.cross_pillar_count || 0);
+  put("arb-multi", Object.keys(multi).length);
+  put("arb-types", (a.event_types || []).length);
+  put("arb-superseded", a.has_superseded_event_type ? "PRESENT" : "ABSENT");
+
+  put("arb-batches", oc.batches || 0);
+  put("arb-offered", oc.offered || 0);
+  put("arb-steps", oc.steps || 0);
+  put("arb-dropped", oc.dropped || 0);
+  put("arb-collisions", oc.collision_batches || 0);
+  put("arb-phantom", oc.phantom_events || 0);
+  put("arb-cdhits", oc.cooldown_hits_dropped || 0);
+  put("arb-inversions", oc.confidence_inversions || 0);
+
+  if (flags.dep048) {
+    badge.textContent = "DROP SEEN";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = "LAST WRITER WINS";
+    badge.className = "desc-badge";
+  }
+
+  const flagDefs = [
+    ["dep048", "DEP-048 \u00b7 SHARED-AXIS DROP (LAST WRITER WINS)"],
+    ["dep049", "DEP-049 \u00b7 PHANTOM FEEDBACK_APPLIED / RECONSTRUCTED position_before"],
+    ["dep050", "DEP-050 \u00b7 GHOST COOLDOWN HIT / COUNTER GAP"],
+    ["dep051", "DEP-051 \u00b7 CONFLICT DETECTOR REPORTS THE DROP"],
+  ];
+  flagsEl.innerHTML = flagDefs.map(function(pair) {
+    const active = !!flags[pair[0]];
+    return '<span class="credit-flag ' + (active ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (active ? "" : "CLEAR \u00b7 ") + pair[1] + "</span>";
+  }).join("");
+
+  const droppedAxes = Object.keys(oc.dropped_by_axis || {});
+  const warnings = [];
+  if (flags.dep048) {
+    warnings.push("SHARED-AXIS DROP (DEP-048): rule is " +
+      String(a.rule || "").replace(/_/g, " ") + " by batch position (" + order.join(" \u2192 ") +
+      "); " + (oc.dropped || 0) + " offer(s) overwritten" +
+      (droppedAxes.length ? " on " + droppedAxes.join(", ") : "") +
+      " \u2014 the winner's only claim to priority is that it came last.");
+  }
+  if (flags.dep049) {
+    warnings.push("AUDIT (DEP-049): " + (oc.phantom_events || 0) + " FEEDBACK_APPLIED event(s) " +
+      "emitted for offers that did not step; TensionEventType has no superseded member " +
+      "(" + (a.event_types || []).length + " types, SUPERSEDED " +
+      (a.has_superseded_event_type ? "present" : "absent") + ").");
+  }
+  if (flags.dep050) {
+    warnings.push("COOLDOWN (DEP-050): " + (oc.cooldown_hits_dropped || 0) +
+      " dropped offer(s) still moved their (pillar, axis) cooldown hit_count.");
+  } else if (!a.cooldown_manager) {
+    warnings.push("COOLDOWN not attached \u2014 run the dashboard with --attach-cooldown to " +
+      "observe the ghost cooldown hit (DEP-050).");
+  }
+  if (flags.dep051) {
+    warnings.push("DETECTOR (DEP-051): detect_cross_pillar_conflicts reports " +
+      reports.map(function(c) {
+        return c.axis + " intensity " + c.conflict_intensity +
+          " (" + (c.pillars || []).join(" vs ") + ")";
+      }).join("; ") + " \u2014 it pools the whole log and counts the dropped push as applied.");
+  }
+  if ((oc.confidence_inversions || 0) > 0) {
+    warnings.push("CONFIDENCE INVERSION: " + oc.confidence_inversions +
+      " collision(s) where an overwritten offer had higher confidence than the winner.");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  const lb = oc.last_batch;
+  if (lb && (lb.entries || []).length) {
+    lastEl.innerHTML = "LAST BATCH: offered " + lb.offered + " \u2192 steps " + lb.steps +
+      " (dropped " + lb.dropped + ") &middot; actual change " +
+      Object.keys(lb.actual_change || {}).map(function(k) {
+        return escapeHtml(k) + " " + lb.actual_change[k];
+      }).join(", ") + " &middot; " +
+      lb.entries.map(function(e) {
+        return '<span class="' + (e.applied ? "credit-ok" : "credit-bad") + '">' +
+          escapeHtml(e.pillar) + " " + escapeHtml(e.axis) + " " + e.signal +
+          " (conf " + e.confidence + ") " + (e.applied ? "APPLIED" : "SUPERSEDED") + "</span>";
+      }).join(" &middot; ");
+  } else {
+    lastEl.textContent = "No feedback batch observed yet (the live demo driver sends one " +
+      "cross-pillar collision on consolidate_prune every 5th tick).";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th title=\"tension axis\">Axis</th>" +
+    "<th title=\"pillar that owns the axis\">Owner</th>" +
+    "<th title=\"literal Feedback(tension_axis_id=...) sites in isonome/ (AST), package@file:line\">Writers (AST)</th>" +
+    "<th title=\"batches where this axis received more than one offer\">Collisions</th>" +
+    "<th title=\"offers overwritten on this axis\">Dropped</th>" +
+    "<th title=\"pillar whose offer was last in the batch\">Last winner</th>" +
+    "<th title=\"current axis position\">Position</th>" +
+    "</tr>";
+
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="credit-dim">No axes.</td></tr>';
+  } else {
+    tbody.innerHTML = rows.map(function(r) {
+      const w = r.writers || [];
+      const hadDrop = (r.dropped || 0) > 0;
+      const multiWriter = (r.writers || []).length > 1;
+      return "<tr>" +
+        "<td>" + escapeHtml(r.axis) + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(r.owner || "\u2014") + "</td>" +
+        '<td class="' + (multiWriter ? "credit-bad" : "credit-dim") + '">' +
+          escapeHtml(w.join(" ") || "\u2014") + "</td>" +
+        '<td class="' + ((r.collisions || 0) > 0 ? "credit-bad" : "credit-dim") + '">' +
+          (r.collisions || 0) + "</td>" +
+        '<td class="' + (hadDrop ? "credit-bad" : "credit-dim") + '">' +
+          (r.dropped || 0) + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(r.last_winner || "\u2014") + "</td>" +
+        '<td class="credit-dim">' + (r.position === undefined ? "--" : r.position) + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  note.textContent = "Dashboard observation, not framework telemetry: ArbitrationProbe wraps " +
+    "engine.apply_feedback_batch and groups the offers by axis in batch order, because the " +
+    "framework has no expression for 'offered but not applied' (DEP-049). " +
+    "apply_feedback_batch() keeps the LAST offer per axis (phase 1 overwrites updates[axis], " +
+    "phase 2 steps once); the same two feedbacks through apply_feedback() add. " +
+    "Measured counterpart: examples/arbitration_probe.py cells A\u2013F \u2014 the cell-D " +
+    "collision moves consolidate_prune -0.1 \u2192 +0.0155 (actual change 0.1155), logs 2 " +
+    "FEEDBACK_APPLIED events for that 1 step, and detect_cross_pillar_conflicts() reports " +
+    "intensity 0.14 from opposing deltas -0.07 / 0.21.";
 }
 
 function renderDelegation(state) {

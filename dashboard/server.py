@@ -54,6 +54,7 @@ from isonome.praxis.pillar import PraxisPillar
 from isonome.praxis.orchestrator import Action, ActionRisk, RetryPolicy
 from isonome.mneme.pillar import MnemePillar
 from isonome.equilibrium.velocity import TensionVelocityTracker
+from isonome.equilibrium.cooldown import FeedbackCooldownManager
 from isonome.equilibrium.event_log import TensionEventLog, TensionEventType
 from isonome.equilibrium import AdaptiveDampingController
 from isonome.equilibrium.fleet import FleetTensionView
@@ -1387,6 +1388,375 @@ def _sdk_surface_state(refresh: bool = False) -> dict[str, Any]:
     return res
 
 
+# ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
+#
+# Direction 11 (cross-pillar arbitration on a shared axis) measured what
+# apply_feedback_batch() does when two pillars push one axis in the same batch:
+#
+#   DEP-048  the composition rule is **last-writer-wins by batch position** and
+#            the earlier offers are silently overwritten.  Priority is not
+#            confidence (a 0.05 arriving last beats a 0.95) and not the axis
+#            owner; batch order is the literal [cognition, praxis, mneme] of
+#            agent._pillar_map, so Mneme outranks Cognition on
+#            consolidate_prune.  apply_feedback() on the same two feedbacks
+#            gives the sum: a batch and a loop are two different operators.
+#   DEP-049  the event log records the drop as a move: phase 5 emits a
+#            FEEDBACK_APPLIED per *offered* feedback (2 events for 1 step) with
+#            position_before reconstructed as pos_after - eff*(1-d), which is
+#            wrong under a clip, and TensionEventType has no SUPERSEDED member.
+#   DEP-050  a dropped offer still spends cooldown (check_and_apply runs in
+#            phase 1 for every offer: 3 offers -> 1 step, 3 cooldown hits) and
+#            the agent counts offers (2) where the engine counts steps (1).
+#   DEP-051  detect_cross_pillar_conflicts() reads the phantom events, measures
+#            magnitude (min(sum|totals|/2)) not disagreement and pools the
+#            whole log, so it reports a conflict that never disagreed-in-effect
+#            and keeps reporting it after the axis is idle.
+#
+# What this panel adds: an *observer* of the batch entry point.  The framework
+# has no expression for "offered but not applied" (DEP-049), so the only way
+# to show the drop is to count it from outside: ArbitrationProbe wraps
+# engine.apply_feedback_batch, groups the offers by axis in batch order, and
+# reports offered / stepped / dropped, the FEEDBACK_APPLIED events emitted for
+# dropped offers, and the cooldown hit_count move on the dropped offers'
+# (pillar, axis) key.  Every count is a **dashboard-side observation, not
+# framework telemetry**.  The measured counterpart is
+# examples/arbitration_probe.py cells A-F; tests/dashboard/test_arbitration_viz.py
+# checks the two against each other.
+
+ARBITRATION_AXIS = "consolidate_prune"
+ARBITRATION_RULE = "last_writer_wins"
+
+_ARBITRATION_SITES: dict[str, Any] | None = None
+
+
+def _arbitration_sites() -> dict[str, Any]:
+    """Static: every literal ``Feedback(tension_axis_id=...)`` site in the package.
+
+    Mirrors examples/arbitration_probe.py::_feedback_sites (AST only, no
+    import of the scanned modules): the emitting package is the directory
+    under isonome/, the axis owner is ``EquilibriumEngine.DEFAULT_AXES``.
+    """
+    global _ARBITRATION_SITES
+    if _ARBITRATION_SITES is not None:
+        return _ARBITRATION_SITES
+    import ast as _ast
+
+    owners: dict[str, str] = {}
+    try:
+        from isonome.equilibrium import EquilibriumEngine as _Engine
+        owners = {a.id: a.pillar.value for a in _Engine.DEFAULT_AXES}
+    except Exception:
+        owners = {}
+    sites: list[dict[str, Any]] = []
+    root = _PROJECT_ROOT / "isonome"
+    try:
+        paths = sorted(root.rglob("*.py")) if root.is_dir() else []
+    except Exception:
+        paths = []
+    for path in paths:
+        try:
+            src = path.read_text()
+        except OSError:
+            continue
+        if "tension_axis_id=" not in src:
+            continue
+        try:
+            tree = _ast.parse(src)
+        except SyntaxError:
+            continue
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Call) and getattr(node.func, "id", None) == "Feedback":
+                for kw in node.keywords:
+                    if kw.arg == "tension_axis_id" and isinstance(kw.value, _ast.Constant):
+                        axis = kw.value.value
+                        pkg = path.parent.name
+                        try:
+                            rel = str(path.relative_to(_PROJECT_ROOT))
+                        except ValueError:
+                            rel = str(path)
+                        sites.append({
+                            "file": rel,
+                            "line": kw.value.lineno,
+                            "axis": axis,
+                            "axis_owner": owners.get(axis),
+                            "emitting_package": pkg,
+                            "cross_pillar": axis in owners and pkg != owners[axis],
+                        })
+    writers: dict[str, list[str]] = {}
+    for s in sites:
+        tag = f"{s['emitting_package']}@{s['file'].split('/')[-1]}:{s['line']}"
+        writers.setdefault(s["axis"], []).append(tag)
+    multi_site = {a: w for a, w in writers.items() if len(w) > 1}
+    multi_writer = {
+        a: sorted({t.split("@")[0] for t in w})
+        for a, w in multi_site.items()
+        if len({t.split("@")[0] for t in w}) > 1
+    }
+    cross = [s for s in sites if s["cross_pillar"]]
+    _ARBITRATION_SITES = {
+        "sites": sites,
+        "site_count": len(sites),
+        "writers": writers,
+        "axes_multi_site": multi_site,
+        "axes_multi_writer": multi_writer,
+        "cross_pillar_sites": cross,
+        "cross_pillar_count": len(cross),
+    }
+    return _ARBITRATION_SITES
+
+
+def _log_feedback_counts(log: Any) -> tuple[int, int] | None:
+    """(FEEDBACK_APPLIED, CLIPPED) event counts, or None if not observable."""
+    if log is None:
+        return None
+    try:
+        counts = log.count_by_type()
+        return (
+            int(counts.get(TensionEventType.FEEDBACK_APPLIED, 0)),
+            int(counts.get(TensionEventType.CLIPPED, 0)),
+        )
+    except Exception:
+        return None
+
+
+def _cooldown_hit_counts(cd: Any) -> dict[tuple[str, str], int]:
+    """Snapshot of (pillar, axis) -> hit_count; empty when cooldown is off."""
+    if cd is None:
+        return {}
+    try:
+        return {
+            k: int(v.get("hit_count", 0))
+            for k, v in getattr(cd, "_state", {}).items()
+        }
+    except Exception:
+        return {}
+
+
+class ArbitrationProbe:
+    """Dashboard-side observer of how the engine composes one feedback batch.
+
+    Wraps ``EquilibriumEngine.apply_feedback_batch`` — the only composition
+    point in the API (``apply_feedback`` is single-offer and adds).  For each
+    batch it records what was offered, how many distinct axes actually stepped
+    (phase 2 iterates ``updates`` keys, one per axis), which offers were
+    overwritten, the FEEDBACK_APPLIED events emitted for those overwritten
+    offers, and whether their (pillar, axis) cooldown hit_count moved during
+    the batch.  The framework has no "superseded" event (DEP-049), so these
+    counts exist nowhere else; they are a dashboard-side observation, not
+    framework telemetry.
+    """
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+        self.batches = 0
+        self.offered = 0
+        self.steps = 0
+        self.dropped = 0
+        self.collision_batches = 0
+        self.collision_axes: dict[str, int] = {}
+        self.dropped_by_axis: dict[str, int] = {}
+        self.winner_by_axis: dict[str, str] = {}
+        self.phantom_events = 0
+        self.cooldown_hits_dropped = 0
+        self.confidence_inversions = 0
+        self.last_batch: dict[str, Any] | None = None
+        self._install(engine)
+
+    def _install(self, engine: Any) -> None:
+        original = engine.apply_feedback_batch
+        probe = self
+
+        def observed(feedbacks: Any) -> Any:
+            fbs = list(feedbacks)
+            involved = {fb.tension_axis_id for fb in fbs}
+            pos_before = {
+                a: float(ax.position) for a, ax in engine._axes.items() if a in involved
+            }
+            log = getattr(engine, "_event_log", None)
+            events_before = _log_feedback_counts(log)
+            cd = getattr(engine, "_feedback_cooldown", None)
+            cd_before = _cooldown_hit_counts(cd)
+            out = original(feedbacks)
+            events_after = _log_feedback_counts(log)
+            cd_after = _cooldown_hit_counts(cd)
+            pos_after = {
+                a: float(ax.position) for a, ax in engine._axes.items() if a in involved
+            }
+            try:
+                probe._record(fbs, events_before, events_after, cd_before, cd_after,
+                              pos_before, pos_after)
+            except Exception:
+                pass
+            return out
+
+        engine.apply_feedback_batch = observed
+
+    def _record(
+        self,
+        fbs: list[Any],
+        events_before: tuple[int, int] | None,
+        events_after: tuple[int, int] | None,
+        cd_before: dict[tuple[str, str], int],
+        cd_after: dict[tuple[str, str], int],
+        pos_before: dict[str, float],
+        pos_after: dict[str, float],
+    ) -> None:
+        axes = getattr(self.engine, "_axes", {})
+        groups: dict[str, list[Any]] = {}
+        for fb in fbs:
+            groups.setdefault(fb.tension_axis_id, []).append(fb)
+        known = [a for a in groups if a in axes]
+        steps = len(known)
+        dropped = sum(len(groups[a]) - 1 for a in known)
+        collided = [a for a in known if len(groups[a]) > 1]
+
+        self.batches += 1
+        self.offered += len(fbs)
+        self.steps += steps
+        self.dropped += dropped
+        if collided:
+            self.collision_batches += 1
+        for a in collided:
+            self.collision_axes[a] = self.collision_axes.get(a, 0) + 1
+            winners = groups[a]
+            self.winner_by_axis[a] = winners[-1].source.value
+            self.dropped_by_axis[a] = self.dropped_by_axis.get(a, 0) + len(winners) - 1
+            if any(fb.confidence > winners[-1].confidence + 1e-12 for fb in winners[:-1]):
+                self.confidence_inversions += 1
+            for fb in winners[:-1]:
+                key = (fb.source.value, a)
+                if cd_after.get(key, 0) > cd_before.get(key, 0):
+                    self.cooldown_hits_dropped += 1
+
+        if events_before is not None and events_after is not None:
+            self.phantom_events += max(0, (events_after[0] - events_before[0]) - steps)
+
+        entries = []
+        for a in known:
+            g = groups[a]
+            for i, fb in enumerate(g):
+                entries.append({
+                    "pillar": fb.source.value,
+                    "axis": a,
+                    "signal": round(float(fb.signal), 4),
+                    "confidence": round(float(fb.confidence), 4),
+                    "applied": i == len(g) - 1,
+                })
+        self.last_batch = {
+            "offered": len(fbs),
+            "steps": steps,
+            "dropped": dropped,
+            "collision_axes": collided,
+            "entries": entries,
+            "actual_change": {
+                a: round(pos_after.get(a, 0.0) - pos_before.get(a, 0.0), 4) for a in known
+            },
+        }
+
+
+def _arbitration_state(agent: IsonomeAgent) -> dict[str, Any] | None:
+    """Read-only shared-axis arbitration view for one agent (DEP-048..051)."""
+    engine = getattr(agent, "engine", None)
+    if engine is None:
+        return None
+    facts = _arbitration_sites()
+    probe = getattr(agent, "_dashboard_arbitration_probe", None)
+    log = getattr(engine, "_event_log", None)
+    event_types = sorted(t.value for t in TensionEventType)
+    has_superseded = any(
+        ("supersed" in t or "drop" in t or "overrid" in t) for t in event_types
+    )
+
+    try:
+        batch_order = [p.value for p in agent._pillar_map.keys()]
+    except Exception:
+        batch_order = []
+
+    crossings: list[dict[str, Any]] = []
+    if log is not None:
+        try:
+            for c in log.detect_cross_pillar_conflicts():
+                pillars = c.get("pillars", [])
+                crossings.append({
+                    "axis": c.get("axis_id", ""),
+                    "pillars": [
+                        p.value if hasattr(p, "value") else str(p) for p in pillars
+                    ],
+                    "conflict_intensity": round(float(c.get("conflict_intensity", 0.0)), 4),
+                    "opposing_deltas": {
+                        (p.value if hasattr(p, "value") else str(p)): round(float(v), 4)
+                        for p, v in (c.get("opposing_deltas") or {}).items()
+                    },
+                })
+        except Exception:
+            crossings = []
+
+    observed = {
+        "batches": probe.batches if probe is not None else 0,
+        "offered": probe.offered if probe is not None else 0,
+        "steps": probe.steps if probe is not None else 0,
+        "dropped": probe.dropped if probe is not None else 0,
+        "collision_batches": probe.collision_batches if probe is not None else 0,
+        "collision_axes": dict(probe.collision_axes) if probe is not None else {},
+        "dropped_by_axis": dict(probe.dropped_by_axis) if probe is not None else {},
+        "winner_by_axis": dict(probe.winner_by_axis) if probe is not None else {},
+        "phantom_events": probe.phantom_events if probe is not None else 0,
+        "cooldown_hits_dropped": probe.cooldown_hits_dropped if probe is not None else 0,
+        "confidence_inversions": probe.confidence_inversions if probe is not None else 0,
+        "last_batch": probe.last_batch if probe is not None else None,
+    }
+
+    dropped_axes = set(observed["dropped_by_axis"])
+    detector_on_drop = any(c["axis"] in dropped_axes for c in crossings)
+
+    rows: list[dict[str, Any]] = []
+    for axis_id, axis in engine._axes.items():
+        rows.append({
+            "axis": axis_id,
+            "owner": axis.pillar.value,
+            "writers": facts["writers"].get(axis_id, []),
+            "collisions": (probe.collision_axes.get(axis_id, 0) if probe is not None else 0),
+            "dropped": (probe.dropped_by_axis.get(axis_id, 0) if probe is not None else 0),
+            "last_winner": (probe.winner_by_axis.get(axis_id) if probe is not None else None),
+            "position": round(float(axis.position), 4),
+        })
+
+    return {
+        "available": True,
+        "source": "dashboard ArbitrationProbe over engine.apply_feedback_batch "
+                  "(direction 11) + AST site scan",
+        "observed": probe is not None,
+        "rule": ARBITRATION_RULE,
+        "rule_evidence": "examples/arbitration_probe.py cells A/B — engine equals "
+                         "last_writer on 3 scripted pairs and the 3-feedback menu",
+        "batch_order": batch_order,
+        "event_types": event_types,
+        "has_superseded_event_type": has_superseded,
+        "sites": facts["sites"],
+        "site_count": facts["site_count"],
+        "writers": facts["writers"],
+        "axes_multi_site": facts["axes_multi_site"],
+        "axes_multi_writer": facts["axes_multi_writer"],
+        "cross_pillar_sites": facts["cross_pillar_sites"],
+        "cross_pillar_count": facts["cross_pillar_count"],
+        "observed_counts": observed,
+        "conflict_reports": crossings,
+        "cooldown_manager": getattr(engine, "_feedback_cooldown", None) is not None,
+        "rows": rows,
+        "flags": {
+            "dep048": observed["dropped"] > 0,
+            "dep049": observed["phantom_events"] > 0,
+            "dep050": observed["cooldown_hits_dropped"] > 0,
+            "dep051": detector_on_drop,
+        },
+        "counters": {
+            "engine_total_feedback_received": int(getattr(engine, "total_feedback_received", 0)),
+            "engine_feedback_count": int(getattr(engine, "_feedback_count", 0)),
+            "agent_feedback_applied": int(getattr(agent, "_feedback_applied", 0)),
+        },
+    }
+
+
 def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     """Extract all dashboard-relevant state from a live agent."""
     engine = agent.engine
@@ -1741,6 +2111,14 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         sdk_surface = None
 
+    # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
+    # feedback batch did to each axis, counted from outside the engine.  See
+    # ArbitrationProbe / _arbitration_state.
+    try:
+        arbitration = _arbitration_state(agent)
+    except Exception:
+        arbitration = None
+
     # Task type homeostasis
     tth = agent.task_type_homeostasis
     profiles = {}
@@ -1930,6 +2308,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "authority": authority,
         "credit": credit,
         "sdk_surface": sdk_surface,
+        "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
         "event_log": event_log_data,
@@ -1975,6 +2354,13 @@ class LiveAgent:
         # Observe the clamp (direction 6 / DEP-018): snapshots the configured
         # base damping before the first tick and counts bindings at _step_axis.
         setattr(self.agent, "_dashboard_safety_probe", SafetyEnvelopeProbe(self.agent.engine))
+        # Observe batch composition (direction 11 / DEP-048..051).  The probe
+        # must wrap apply_feedback_batch before the first batch of the run.
+        setattr(self.agent, "_dashboard_arbitration_probe", ArbitrationProbe(self.agent.engine))
+        # NOTE: no FeedbackCooldownManager here on purpose — attaching one
+        # changes the axis dynamics of every other panel (a repeated push is
+        # damped and no longer reaches the band edge).  `--attach-cooldown`
+        # wires one so the ghost cooldown hit of a dropped offer is visible.
         # Enable tension event logging for the event log dashboard panel
         self.agent.engine._event_log = TensionEventLog()
         # Enable health scoring for the convergence & health dashboard panel
@@ -2128,6 +2514,31 @@ class LiveAgent:
                         reason="persistent bias (fleet fixture)",
                     )
                 )
+            # Cross-pillar collision (direction 11 / DEP-048..051): every 5th
+            # tick Cognition and Mneme push consolidate_prune in ONE batch, in
+            # opposite directions — the pair examples/arbitration_probe.py cell
+            # D measures.  The batch keeps the last offer only, so the
+            # ArbitrationProbe sees one step, one dropped offer, a phantom
+            # FEEDBACK_APPLIED event and a ghost cooldown hit; the conflict
+            # detector reports the collision as a conflict of intensity 0.14
+            # although the axis only moved by the last offer's step.
+            if self.tick_count % 5 == 0:
+                self.agent.engine.apply_feedback_batch([
+                    Feedback(
+                        source=Pillar.COGNITION,
+                        tension_axis_id=ARBITRATION_AXIS,
+                        signal=-0.10,
+                        confidence=0.7,
+                        reason="arbitration fixture (cognition)",
+                    ),
+                    Feedback(
+                        source=Pillar.MNEME,
+                        tension_axis_id=ARBITRATION_AXIS,
+                        signal=0.30,
+                        confidence=0.7,
+                        reason="arbitration fixture (mneme)",
+                    ),
+                ])
             for _ in range(random.randint(1, 3)):
                 axis_id = random.choice(axes)
                 pillar = self.agent.engine._axes[axis_id].pillar
@@ -3252,6 +3663,12 @@ def main():
         help="Attach a default TensionSafetyFilter (band 0.8, project) to the live agent's "
         "engine so the BAND FILTER section has live numbers (default: off, as in the framework)",
     )
+    parser.add_argument(
+        "--attach-cooldown",
+        action="store_true",
+        help="Attach a FeedbackCooldownManager to the live agent's engine so the ARBITRATION "
+        "panel's ghost cooldown hit on a dropped offer is visible (default: off, as in the framework)",
+    )
     args = parser.parse_args()
 
     print(f"Starting live agent (tick interval: {args.tick_interval}s)")
@@ -3259,6 +3676,9 @@ def main():
     if args.attach_safety_filter:
         live.agent.engine.attach_safety_filter(TensionSafetyFilter(band=0.8, mode="project"))
         print("Band safety filter attached to live agent (band 0.8, project)")
+    if args.attach_cooldown:
+        live.agent.engine._feedback_cooldown = FeedbackCooldownManager()
+        print("Feedback cooldown manager attached to live agent (window 5, decay 0.5)")
     DashboardHandler.live = live
     t = threading.Thread(target=run_live_ticker, args=(live, args.tick_interval), daemon=True)
     t.start()
