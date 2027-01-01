@@ -209,6 +209,12 @@ def install_cell() -> dict[str, Any]:
     except importlib_metadata.PackageNotFoundError:
         installed = None
 
+    egg = REPO / "isonome.egg-info" / "PKG-INFO"
+    egg_version = None
+    if egg.exists():
+        found = re.search(r"^Version:\s*(\S+)", egg.read_text(), re.MULTILINE)
+        egg_version = found.group(1) if found else None
+
     return {
         "declared_dependencies": declared,
         "declared_dependency_names": declared_names,
@@ -229,6 +235,10 @@ def install_cell() -> dict[str, Any]:
         "pyproject_version": cfg["project"]["version"],
         "package_dunder_version": isonome.__version__,
         "installed_metadata_version": installed,
+        "in_tree_egg_info_version": egg_version,
+        "distinct_version_literals": sorted(
+            {v for v in (cfg["project"]["version"], isonome.__version__, installed,
+                         egg_version) if v}),
         "version_skew_detected": len({cfg["project"]["version"], isonome.__version__,
                                      installed or cfg["project"]["version"]}) > 1,
         "console_script_declared": list(cfg["project"].get("scripts", {}).keys()),

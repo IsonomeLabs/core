@@ -122,6 +122,8 @@ class TestCellBInstallClosure:
         assert b["pyproject_version"] == "0.2.0"
         assert b["package_dunder_version"] == "0.1.0"
         assert b["version_skew_detected"] is True
+        assert b["in_tree_egg_info_version"] == "0.1.0"
+        assert b["distinct_version_literals"] == ["0.1.0", "0.2.0"]
 
     def test_console_script_is_declared(self, b):
         assert b["console_script_declared"] == ["isonome"]
