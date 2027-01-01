@@ -43,14 +43,20 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeAlias
 
+from isonome.equilibrium.descriptor import AgentDescriptor, DescriptorSnapshot
 from isonome.types import TensionAxis, TensionID, TensionSnapshot
 
 __all__ = [
     "FLEET_HIDDEN_GAP",
     "FleetTensionView",
 ]
+
+#: Anything the aggregate can be built over: a full ``TensionSnapshot`` or a
+#: snapshot-shaped ``DescriptorSnapshot`` projected from an ``AgentDescriptor``
+#: (DEP-017 phase 1).  Every aggregate goes through this one code path.
+FleetMember: TypeAlias = TensionSnapshot | DescriptorSnapshot
 
 #: mean-vs-worst deviation gap that counts as a hidden outlier (same rule the
 #: dashboard fleet panel uses; a plain mean is a rank-1 projector).
@@ -60,14 +66,14 @@ FLEET_HIDDEN_GAP = 0.10
 _ANON_PREFIX = "unidentified"
 
 
-def _label(snapshot: TensionSnapshot, index: int) -> str:
+def _label(snapshot: FleetMember, index: int) -> str:
     """Stable per-snapshot label: agent_id if present, else an explicit hole."""
     if snapshot.agent_id is None or str(snapshot.agent_id) == "":
         return f"{_ANON_PREFIX}-{index}"
     return str(snapshot.agent_id)
 
 
-def _axis_map(snapshot: TensionSnapshot) -> dict[TensionID, TensionAxis]:
+def _axis_map(snapshot: FleetMember) -> dict[TensionID, TensionAxis]:
     return {axis.id: axis for axis in snapshot.axes}
 
 
@@ -92,7 +98,7 @@ class FleetTensionView:
             engine and therefore contributed no snapshot.
     """
 
-    snapshots: tuple[TensionSnapshot, ...] = ()
+    snapshots: tuple[FleetMember, ...] = ()
     coupling_w: float = 0.0
     envelope: float = 1.0
     axis_weights: Mapping[TensionID, float] | None = None
@@ -152,6 +158,35 @@ class FleetTensionView:
         )
         return view
 
+    @classmethod
+    def from_descriptors(
+        cls,
+        descriptors: Sequence[AgentDescriptor],
+        *,
+        coupling_w: float = 0.0,
+        envelope: float = 1.0,
+        axis_weights: Mapping[TensionID, float] | None = None,
+    ) -> FleetTensionView:
+        """Build a view from bounded ``AgentDescriptor``s (DEP-017 phase 1).
+
+        Each descriptor is projected onto a snapshot-shaped read view
+        (``AgentDescriptor.to_snapshot``) and then goes through the identical
+        per-axis code path as the snapshot construction, so the two routes
+        cannot drift apart; the equivalence is pinned in
+        ``tests/test_agent_descriptor.py``.
+
+        ``slow_weights`` carried by a descriptor (DEP-013) are *not* applied
+        as ``axis_weights``: the caller's weighting is the only weight source,
+        so the snapshot and descriptor paths cannot silently disagree on which
+        axes are selected.
+        """
+        return cls(
+            snapshots=tuple(d.to_snapshot() for d in descriptors),
+            coupling_w=coupling_w,
+            envelope=envelope,
+            axis_weights=axis_weights,
+        )
+
     # ── membership / staleness ──────────────────────────────────────
 
     @property
@@ -181,7 +216,7 @@ class FleetTensionView:
             reference = datetime.now() if naive else datetime.now(tz=UTC)
         else:
             reference = now.replace(tzinfo=None) if naive else now
-        kept: list[TensionSnapshot] = []
+        kept: list[FleetMember] = []
         dropped = self.stale_dropped
         for snap in self.snapshots:
             ts = snap.timestamp.replace(tzinfo=None) if naive else snap.timestamp

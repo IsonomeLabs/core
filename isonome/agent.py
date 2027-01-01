@@ -142,6 +142,11 @@ class IsonomeAgent:
     def lifecycle(self) -> AgentLifecycle:
         return self.state.lifecycle
 
+    @property
+    def tick_count(self) -> int:
+        """Number of completed ``tick()`` cycles (public counter for descriptors)."""
+        return self._tick_count
+
     # ── Lifecycle ───────────────────────────────────────────────
 
     def start(self) -> None:

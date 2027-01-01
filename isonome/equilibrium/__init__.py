@@ -43,6 +43,11 @@ from isonome.equilibrium.convergence import (
     ConvergenceRecord as ConvergenceRecord,
 )
 from isonome.equilibrium.restoring import MomentumRestoringForce
+from isonome.equilibrium.descriptor import (
+    DESCRIPTOR_MAX_BYTES as DESCRIPTOR_MAX_BYTES,
+    AgentDescriptor as AgentDescriptor,
+    DescriptorSnapshot as DescriptorSnapshot,
+)
 from isonome.equilibrium.fleet import (
     FLEET_HIDDEN_GAP as FLEET_HIDDEN_GAP,
     FleetTensionView as FleetTensionView,
