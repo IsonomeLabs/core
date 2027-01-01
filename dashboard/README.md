@@ -440,6 +440,59 @@ whether the axis is selected in the chip title.
   keeps the tick history (mean/worst stress, last 60 ticks) and per-agent
   settled streaks that the panel reads.
 
+#### Fleet cut row (`state["framework"]["cut"]`, DEP-026)
+
+Since iteration-052 the framework labels the *logical time* a fleet reading was
+taken at: `TensionSnapshot.tick` (the **agent** tick counter, never the engine
+event ordinal — DEP-025) and `FleetTensionView.cut()`:
+
+```text
+{unit, min_tick, max_tick, skew, mixed, complete, members, missing_tick, note}
+```
+
+`mixed` is `skew > 0`: the aggregate mixes ticks and must not be acted on as
+simultaneous. `complete` is False when any member has no tick — an unknown tick
+is reported missing, never counted as 0. `extract_fleet_state` copies the label
+from `summary()["cut"]` (no re-derivation), and `framework["cut_member_ticks_agree"]`
+pins the cut's member ticks to the `tick_count` the per-agent rows carry.
+`framework["cut_self_test"]` is the cached contract self-test
+(`_fleet_cut_self_test`), measured on throwaway fleets: 12/10/4 → min 4, max
+12, skew 8, mixed True; 6/6/6 → skew 0, mixed False; `from_descriptors` cut
+dict-equal to `from_agents`; a bare `engine.snapshot()` → tick None, complete
+False, `missing_tick` non-empty; stripping the ticks moves `weighted_deviation`
+and `mean_stress` by 0.0 (the cut is read-only).
+
+| Cell | Field | Meaning |
+|---|---|---|
+| badge | `mixed` | `MIXED TICKS` (skew > 0) / `ONE TICK` (skew 0) |
+| badge | `complete`, `missing_tick` | `CUT COMPLETE` / `CUT INCOMPLETE ×N` |
+| badge | `cut_self_test.passed` | `CUT SELF-TEST PASS` / `FAIL` |
+| badge | `cut_member_ticks_agree` | `MEMBER TICKS AGREE` / `TICKS DISAGREE` |
+| `min tick` / `max tick` | `min_tick`, `max_tick` | span of member tick counters |
+| `skew` | `skew` | `max_tick − min_tick`, printed in ticks (the `unit` cell says `agent_tick`) |
+| `members` | `members` | per-agent tick (agent name · tick) |
+| `missing tick` | `missing_tick` | members with no tick, by name |
+| `dashboard fleet tick` | `state["fleet_tick"]` | the `Fleet` ticker counter — the panel's own clock |
+| `self-test plan` / `self-test skew` | `cut_self_test.plan`, `cut_self_test.cut.skew` | the forced uneven case (12/10/4 → 8) proving the label can report skew |
+
+Honest limits the note states:
+
+- **skew is in ticks, not seconds.** A member timestamp here is read time: all
+  snapshots in one `from_agents` call are stamped within ~3.4e-5 s whatever the
+  logical skew is. That is why DEP-026 was a cut label and not a snapshot
+  algorithm — with no inter-agent channels, consistency is free and
+  simultaneity is what is lost.
+- **a zero live skew is the ticker being even.** `Fleet.tick()` steps every
+  member, so the dashboard's fleet reads skew 0 / ONE TICK by construction. The
+  self-test forces the 12/10/4 case so the panel still proves it can report
+  skew; a zero here does not mean a simultaneous reading is free.
+- **read-only.** No aggregate number (Ω, `weighted_deviation`, stress,
+  `fleet_deviation`) reads the cut; the self-test pins that.
+
+Live check (`/api/fleet`): `cut` has the 9 framework keys, `skew 0`, `mixed
+False`, `complete True`, `cut_member_ticks_agree True`, `cut_self_test.passed
+True`. Tests: `tests/dashboard/test_fleet_cut_viz.py` (18).
+
 #### Framework surface (`state["framework"]`, iteration-038)
 
 Since iteration-038 the framework owns the fleet aggregate
