@@ -580,6 +580,57 @@ cells A–F.
   `has_superseded_event_type`, `batch_order`, `conflict_reports`, `rows`,
   `cooldown_manager`, `flags`.
 
+### ⌨ CLI Surface · Developer Front Door (topic 4.3 / DEP-052..055)
+
+The `isonome` command line is the developer surface with the shortest path to
+a new user and the one an agent calls when no MCP server exists.
+`dashboard/cli_surface.py` reads its contract from the source tree — AST of
+`isonome/cli.py` plus README/PRD/tests, no subprocess and no import — so the
+panel is fresh on every request and can falsify itself when a command, an
+option or a doc line lands. Subprocess counterpart:
+`examples/cli_surface_probe.py` cells A–H (help lengths at `COLUMNS=100`,
+exit streams, live cache runs, completion protocol, startup latency).
+
+- **Tree row**: `COMMANDS` 8 leaf commands (8 static decorators, one `cache`
+  group from `app.add_typer`), `GROUPS`, `ARGUMENTS` documented/total (2/9),
+  `OPTIONS` documented/total (19/27; 18 with short flags, 22 with defaults, 1
+  required, 1 boolean flag), `EXAMPLES` 0, `HELP CHARS` 1,088 across 8
+  docstrings, `EXIT CODES` the literal `raise typer.Exit(N)` codes (`1`; 0 is
+  implicit success and 2 is the usage error).
+- **Channel row**: `JSON STDOUT` 3 (`cache list`, `cache lookup`, `calibrate` —
+  by convention, not by flag), `PROSE STDOUT` 5, `MIXED STDOUT` 0, `JSON TO
+  FILE` 1 (`deploy`), `--JSON` / `--QUIET` / `--DRY-RUN` NO, `DOCS URL` YES and
+  `EXIT TABLE` YES (both from the iter-060 `_EPILOG`).
+- **Discoverability row**: `README MENTIONS` 8/8 (the iter-060 generated CLI
+  table), `PRD MENTIONS` 4, `HELP ASSERTIONS` 4, `CLI TESTS` 17, `DOCS DIRS` 0,
+  `MAN PAGES` 0, `VERSION` `0.2.0 = 0.2.0`. The help-assertion count excludes
+  `test_cli_surface*` — a suite-wide count must not include the artefacts doing
+  the counting (the probe and this panel's tests both mention `--help`).
+- **Extension row**: `ENTRY-POINT GROUPS` 0 besides `console_scripts`,
+  `DYNAMIC DISCOVERY` 0, `ADD_TYPER` 1, `DECORATORS` 8, `CHOICE OPTIONS`
+  `1 (0 enforced)` — `deploy --protocol` documents `ros2 | mqtt | serial | http`
+  on a plain `str`, `EGG-INFO` `0.1.0` (a stale checkout `isonome.egg-info`
+  shadows the installed dist on repo-first `sys.path`), `COMPLETION SHELL ARG`
+  NO (Typer's implicit `--show-completion` sniffs the parent process).
+- **Flags**: `DEP-052` is CLEAR since iteration-060 (eager root `--version`
+  callback, exit-code epilog + docs URL, README CLI section rendered from the
+  live tree; the flag fires again on a missing flag or a version skew).
+  `DEP-053` no declared machine channel (no `--json` / `--format` / `--output`),
+  `DEP-054` help is not the contract (15 of 36 parameters undocumented, 0
+  examples, one unenforced choice set), `DEP-055` no entry-point group and a
+  stale egg-info. Badge: `8 CMDS · 15 UNDOC` (red) or `8 CMDS · DOCUMENTED`;
+  `NO DATA` / `NO SOURCE TREE` when the block or `isonome/cli.py` is absent.
+- **Table**: one row per leaf command — help chars, documented/total args,
+  documented/total options, stdout channel (`JSON` / `PROSE` / `FILE JSON` /
+  `MIXED`), literal exit codes, whether the help contains an example.
+- **Honest scope**: static AST read. Help lengths are docstring lengths, not
+  rendered `--help` widths (the probe measures those at `COLUMNS=100`); exit
+  codes are literals inside command bodies (not the codes click/typer add for
+  usage errors); the channel split is `typer.echo` accounting, not a live run.
+  `state["cli_surface"]` is the full payload: `commands`, `leaf_commands`,
+  `groups`, `arguments_*`, `options_*`, `help_chars_total`, `exit_code_literals`,
+  `root`, `io`, `docs`, `extension`, `versions`, `flags`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
