@@ -46,18 +46,28 @@ Delegation Outcome Tracking (iter-020):
      the calibrator records (predicted_confidence, False), confirming
      the system's self-assessment of poor calibration.
 
-  Dynamic threshold adaptation:
-  θ_delegate adapts based on delegation accuracy over a rolling window:
+  Dynamic threshold adaptation (revised after DEP-030):
+  The adaptive knob is R_threshold (``overconfident_risk_threshold``), the
+  decision knob on the delegating side — NOT θ_delegate.  θ_delegate is a
+  *regime boundary*: lowering it moves a borderline MODERATE agent into
+  OVERCONFIDENT, which delegates, so adapting it inverted the rule's
+  stated intent.  The risk threshold compares as ``risk >= R_threshold``,
+  so "tighten" means *raise* it:
 
     delegation_accuracy = successful_delegations / total_delegated_outcomes
 
-    If delegation_accuracy > 0.8:  θ_delegate *= (1 − α)  (tighten —
-      system is delegating well but maybe too much; lower threshold
-      means fewer actions delegated)
-    If delegation_accuracy < 0.5:  θ_delegate *= (1 + α)  (loosen —
-      system needs to delegate more; higher threshold means more
-      actions delegated)
+    If delegation_accuracy > 0.8:  R_threshold *= (1 + α)  (tighten —
+      delegating well but maybe too much; a higher cutoff means fewer
+      actions are delegated)
+    If delegation_accuracy < 0.5:  R_threshold *= (1 − α)  (loosen —
+      system needs to delegate more; a lower cutoff delegates more)
+    If 0.5 ≤ delegation_accuracy ≤ 0.8: no adaptation (sweet spot)
     α = 0.02 per outcome (slow, conservative adaptation)
+    R_threshold ∈ [1.0, 4.0] (LOW .. CRITICAL): the floor is the lowest
+      meaningful cutoff (TRIVIAL never delegates by rule) and the ceiling
+      keeps CRITICAL actions delegating, so the gate narrows but never
+      closes.  θ_delegate stays at its configured value; only the
+      calibrator's ECE can move a gate between regimes.
 
 Metacognitive augmentation (iter-035):
   ECE is one number computed over the confidence stream.  A gate that
@@ -129,6 +139,18 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
 from uuid import UUID
+
+# Bounds of the adaptive overconfident risk threshold (DEP-030, iteration-053).
+# ActionRisk: TRIVIAL=0, LOW=1, MODERATE=2, HIGH=3, CRITICAL=4.  The risk
+# threshold compares as ``risk_value >= threshold``, so raising it delegates
+# fewer actions and lowering it delegates more.
+#   - floor 1.0 (LOW): the lowest meaningful cutoff — TRIVIAL never delegates
+#     by rule, so below 1.0 the knob has no further effect;
+#   - ceiling 4.0 (CRITICAL): a perfectly successful delegation stream narrows
+#     the gate to CRITICAL-only, it never closes the gate completely (a closed
+#     gate records no outcomes and could never reopen).
+RISK_THRESHOLD_FLOOR = 1.0
+RISK_THRESHOLD_CEILING = 4.0
 
 
 class DelegationMode(Enum):
@@ -269,7 +291,8 @@ class DelegationGate:
             agents delegate (default MODERATE = 2).
         underconfident_risk_threshold: Risk level at which underconfident
             agents delegate (default HIGH = 3).
-        adaptation_rate: How fast the ECE threshold adapts (default 0.02).
+        adaptation_rate: How fast the overconfident risk threshold adapts
+            (default 0.02).
         outcome_window: How many recent outcomes to track (default 50).
     """
 
@@ -279,7 +302,7 @@ class DelegationGate:
         calibrator: Any = None,
         ece_threshold: float = 0.15,
         min_predictions: int = 10,
-        overconfident_risk_threshold: int = 2,  # ActionRisk.MODERATE.value
+        overconfident_risk_threshold: float = 2,  # ActionRisk.MODERATE.value
         underconfident_risk_threshold: int = 3,  # ActionRisk.HIGH.value
         adaptation_rate: float = 0.02,
         outcome_window: int = 50,
@@ -292,7 +315,10 @@ class DelegationGate:
         self._ece_threshold = ece_threshold
         self._ece_threshold_initial = ece_threshold  # For reset
         self._min_predictions = min_predictions
-        self._overconfident_risk_threshold = overconfident_risk_threshold
+        self._overconfident_risk_threshold = float(overconfident_risk_threshold)
+        self._overconfident_risk_threshold_initial = float(
+            overconfident_risk_threshold
+        )  # For reset (DEP-030: this is the knob _adapt_threshold moves)
         self._underconfident_risk_threshold = underconfident_risk_threshold
         self._adaptation_rate = adaptation_rate
         self._outcome_window = outcome_window
@@ -435,6 +461,18 @@ class DelegationGate:
     @ece_threshold.setter
     def ece_threshold(self, value: float) -> None:
         self._ece_threshold = max(0.0, min(1.0, value))
+
+    @property
+    def overconfident_risk_threshold(self) -> float:
+        """Risk cutoff (>= threshold delegates) for an overconfident agent.
+
+        Read-only view of the decision knob that ``_adapt_threshold`` moves
+        (DEP-030).  It is a real number: fractional values are meaningful —
+        ``2.02`` is MODERATE-plus-2%-of-a-level and delegates anything at
+        risk >= 2.02, i.e. HIGH and above, until the accuracy channel earns
+        the threshold back down.
+        """
+        return self._overconfident_risk_threshold
 
     @property
     def min_predictions(self) -> int:
@@ -688,17 +726,20 @@ class DelegationGate:
           1. Records the outcome for audit/tracking
           2. Feeds (predicted_confidence, actual_success) to the calibrator
              if feedback_to_calibrator is True
-          3. Adapts the ECE threshold based on delegation accuracy
+          3. Adapts the overconfident risk threshold based on delegation accuracy
 
-        Threshold adaptation logic:
-          - delegation_accuracy > 0.8: tighten threshold (decrease by α),
-            because the system is delegating well but perhaps too cautiously
-          - delegation_accuracy < 0.5: loosen threshold (increase by α),
-            because the system needs to delegate more aggressively
+        Threshold adaptation logic (DEP-030 — the decision knob, not the regime
+        boundary):
+          - delegation_accuracy > 0.8: tighten the gate (raise the
+            overconfident risk threshold by α), because the system is
+            delegating well but perhaps too much
+          - delegation_accuracy < 0.5: loosen the gate (lower the threshold
+            by α), because the system needs to delegate more aggressively
           - 0.5 ≤ delegation_accuracy ≤ 0.8: no adaptation needed
 
         The adaptation rate α is conservative (default 0.02) to prevent
-        oscillation in the threshold. Threshold bounds: [0.05, 0.5].
+        oscillation in the threshold. Threshold bounds: [1.0, 4.0]
+        (LOW .. CRITICAL).  ``ece_threshold`` is not adapted.
 
         Args:
             outcome: The DelegationOutcome to record.
@@ -719,19 +760,33 @@ class DelegationGate:
             )
             self._total_calibrator_feedbacks += 1
 
-        # Adapt ECE threshold based on delegation accuracy
+        # Adapt the overconfident risk threshold based on delegation accuracy
         self._adapt_threshold()
 
     def _adapt_threshold(self) -> None:
-        """Adapt ECE threshold based on recent delegation accuracy.
+        """Adapt the overconfident risk threshold from delegation accuracy.
 
-        Uses a rolling window of recent outcomes. The adaptation is
-        intentionally conservative (α = 0.02) to prevent oscillation.
+        The knob is ``overconfident_risk_threshold`` — the risk level at or
+        above which an OVERCONFIDENT agent delegates.  It is **not**
+        ``ece_threshold``: that field is a *regime boundary* (ECE <= θ is
+        MODERATE, which executes everything), so lowering it moved a
+        borderline agent *into* the delegating regime and turned successful
+        delegation into more delegation (DEP-030, measured: 3 successes).
 
-        Bounds: θ_delegate ∈ [0.05, 0.5]
-            - Floor 0.05: never drop below well-calibrated boundary
-            - Ceiling 0.5: never exceed half the ECE range (extreme
-              delegation would be counterproductive)
+        The decision compares ``risk_value >= threshold``, so tightening the
+        gate means *raising* the threshold:
+
+          - accuracy > 0.8: threshold *= (1 + α)  → fewer delegations
+          - accuracy < 0.5: threshold *= (1 - α)  → more delegations
+          - 0.5 <= accuracy <= 0.8: no adaptation (sweet spot)
+
+        Bounds: [RISK_THRESHOLD_FLOOR, RISK_THRESHOLD_CEILING] = [1.0, 4.0]
+        (LOW .. CRITICAL).  The floor is the lowest meaningful cutoff — TRIVIAL
+        (0) never delegates by rule; the ceiling keeps CRITICAL actions
+        delegating, so a perfect stream narrows the gate without closing it
+        (a closed gate records no outcomes and could never reopen).
+        ``ece_threshold`` is untouched: only the calibrator's ECE moves a
+        gate between regimes.
         """
         recent = self._outcomes[-self._outcome_window :]
         if len(recent) < 3:
@@ -742,18 +797,18 @@ class DelegationGate:
 
         if accuracy > 0.8:
             # High accuracy: system is delegating well but possibly
-            # too much. Tighten threshold → fewer delegations.
-            self._ece_threshold = max(
-                0.05,
-                self._ece_threshold * (1.0 - self._adaptation_rate),
+            # too much. Raise the risk cutoff → fewer delegations.
+            self._overconfident_risk_threshold = min(
+                RISK_THRESHOLD_CEILING,
+                self._overconfident_risk_threshold * (1.0 + self._adaptation_rate),
             )
             self._threshold_adaptations += 1
         elif accuracy < 0.5:
-            # Low accuracy: system should delegate more. Loosen
-            # threshold → more delegations.
-            self._ece_threshold = min(
-                0.5,
-                self._ece_threshold * (1.0 + self._adaptation_rate),
+            # Low accuracy: system should delegate more. Lower the
+            # risk cutoff → more delegations.
+            self._overconfident_risk_threshold = max(
+                RISK_THRESHOLD_FLOOR,
+                self._overconfident_risk_threshold * (1.0 - self._adaptation_rate),
             )
             self._threshold_adaptations += 1
         # 0.5 ≤ accuracy ≤ 0.8: no adaptation (sweet spot)
@@ -777,12 +832,14 @@ class DelegationGate:
         return tuple(self._outcomes)
 
     def reset_threshold(self) -> None:
-        """Reset ECE threshold to its initial value.
+        """Restore both adaptive thresholds to their initial values.
 
-        Useful for testing or when the adaptation has drifted
-        significantly from the starting point.
+        Resets the ECE threshold **and** the overconfident risk threshold
+        (the knob ``_adapt_threshold`` moves, DEP-030).  Useful for testing
+        or when an adaptation has drifted significantly from the start.
         """
         self._ece_threshold = self._ece_threshold_initial
+        self._overconfident_risk_threshold = self._overconfident_risk_threshold_initial
 
     # ── Statistics ─────────────────────────────────────────────
 
@@ -814,6 +871,9 @@ class DelegationGate:
             "ece_threshold_initial": self._ece_threshold_initial,
             "min_predictions": self._min_predictions,
             "overconfident_risk_threshold": self._overconfident_risk_threshold,
+            "overconfident_risk_threshold_initial": (
+                self._overconfident_risk_threshold_initial
+            ),
             "underconfident_risk_threshold": self._underconfident_risk_threshold,
             # Metacognitive augmentation (iter-035, magnitudes iter-036)
             "metacognitive_attached": self._metacognitive_profile is not None,
@@ -860,6 +920,9 @@ class DelegationGate:
             "ece_threshold_initial": self._ece_threshold_initial,
             "min_predictions": self._min_predictions,
             "overconfident_risk_threshold": self._overconfident_risk_threshold,
+            "overconfident_risk_threshold_initial": (
+                self._overconfident_risk_threshold_initial
+            ),
             "underconfident_risk_threshold": self._underconfident_risk_threshold,
             "adaptation_rate": self._adaptation_rate,
             "outcome_window": self._outcome_window,
@@ -945,6 +1008,12 @@ class DelegationGate:
         gate._ece_threshold_initial = data.get(
             "ece_threshold_initial", gate._ece_threshold
         )
+        gate._overconfident_risk_threshold_initial = float(
+            data.get(
+                "overconfident_risk_threshold_initial",
+                gate._overconfident_risk_threshold,
+            )
+        )
 
         # Restore cumulative stats
         gate._total_checks = int(data.get("total_checks", 0))
@@ -1016,5 +1085,6 @@ class DelegationGate:
             f"delegated={self._total_delegated}/{self._total_checks}, "
             f"outcomes={self._total_outcomes_recorded}, "
             f"accuracy={self.delegation_accuracy:.2f}, "
-            f"threshold={self._ece_threshold:.4f})"
+            f"threshold={self._ece_threshold:.4f}, "
+            f"risk_threshold={self._overconfident_risk_threshold:.4f})"
         )
