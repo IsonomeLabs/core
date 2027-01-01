@@ -37,6 +37,7 @@ class TensionEventType(StrEnum):
     OSCILLATION_DETECTED = "oscillation_detected"
     COOLDOWN_APPLIED = "cooldown_applied"
     CLIPPED = "clipped"
+    FILTERED = "filtered"
     CONVERGENCE_SHIFTED = "convergence_shifted"
     RESET = "reset"
 
@@ -56,6 +57,9 @@ class TensionEvent:
                (clipped target - unclipped target); |delta| is the overshoot
                and the sign says which bound bound it (negative for the
                upper bound, positive for the lower).
+               For FILTERED events: the keep fraction the band safety filter
+               applied to the step (1.0 would be untouched; 0.0 = rejected or
+               zeroed; otherwise the signal was scaled by this factor).
         confidence: The confidence associated with the event.
         tick: The engine tick when this event occurred.
     """

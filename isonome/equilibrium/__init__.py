@@ -57,6 +57,11 @@ from isonome.equilibrium.envelope import (
     EnvelopeAudit as EnvelopeAudit,
     EnvelopeSample as EnvelopeSample,
 )
+from isonome.equilibrium.safety_filter import (
+    DEFAULT_BAND as DEFAULT_BAND,
+    FilterResult as FilterResult,
+    TensionSafetyFilter as TensionSafetyFilter,
+)
 
 
 class PillarEquilibriumView:
@@ -1017,6 +1022,8 @@ class EquilibriumEngine:
         enable_convergence_detection: bool = False,
         momentum_restoring_force: MomentumRestoringForce | None = None,
         enable_momentum_restoring_force: bool = False,
+        safety_filter: TensionSafetyFilter | None = None,
+        enable_safety_filter: bool = False,
         ):
         """Initialize the equilibrium engine.
         
@@ -1056,6 +1063,12 @@ class EquilibriumEngine:
             momentum_restoring_force is None, create a default
             MomentumRestoringForce. Requires velocity tracking.
             If False (default), the restoring force is disabled.
+            safety_filter: A ``TensionSafetyFilter`` to attach (DEP-020).
+            If None and enable_safety_filter is True, a default filter
+            (band 0.8, project) is created.
+            enable_safety_filter: If True and safety_filter is None, create
+            a default ``TensionSafetyFilter``.  If False (default), no filter
+            is attached and the control path is unchanged.
             """
         axes = tuple(axes) if axes is not None else self.DEFAULT_AXES
         # Initialize each axis with its position set to its default_position,
@@ -1085,6 +1098,17 @@ class EquilibriumEngine:
         self._oscillation_events: int = 0
         self._tick: int = 0
         self._envelope_audit: EnvelopeAudit | None = None
+
+        # -- Band safety filter (DEP-020, default off) --
+        if safety_filter is not None:
+            self._safety_filter: TensionSafetyFilter | None = safety_filter
+        elif enable_safety_filter:
+            self._safety_filter = TensionSafetyFilter()
+        else:
+            self._safety_filter = None
+        # counters for the attached filter (steps seen, steps changed)
+        self._filter_steps: int = 0
+        self._filter_interventions: int = 0
 
         # -- Adaptive damping integration --
         if adaptive_damping is not None:
@@ -1311,6 +1335,46 @@ class EquilibriumEngine:
             self._envelope_audit.note_step(binds=(candidate < lo or candidate > hi))
         return stepped.model_copy(update={"damping": axis.damping})
 
+    def _apply_safety_filter(
+        self, feedbacks: Sequence[Feedback]
+    ) -> tuple[list[Feedback], FilterResult | None]:
+        """Run the attached band filter over ``feedbacks`` (DEP-020).
+
+        Returns ``(feedbacks_to_apply, result)``.  With no filter attached the
+        input is returned unchanged and ``result`` is None.  Counters on the
+        engine are advanced (``filter_steps`` / ``filter_interventions``) and
+        every intervened step is recorded as a FILTERED event when an event
+        log is attached: ``delta`` is the keep fraction applied (0.0 for a
+        rejected/zeroed step), ``position_before`` the axis position and
+        ``position_after`` the target the filter produced (before the clip).
+        """
+        if self._safety_filter is None:
+            return list(feedbacks), None
+        result = self._safety_filter.filter(self, feedbacks)
+        self._filter_steps += result.steps
+        self._filter_interventions += result.interventions
+        if result.interventions and self._event_log is not None:
+            for fb, scale in zip(feedbacks, result.scales):
+                if scale == 1.0:
+                    continue
+                axis = self._axes.get(fb.tension_axis_id)
+                if axis is None:
+                    continue
+                room = max(0.0, 1.0 - self._step_gain(axis))
+                self._tick += 1
+                self._event_log.record(
+                    event_type=TensionEventType.FILTERED,
+                    axis_id=fb.tension_axis_id,
+                    source_pillar=fb.source,
+                    position_before=axis.position,
+                    position_after=axis.position
+                    + fb.signal * fb.confidence * scale * room,
+                    delta=scale,
+                    confidence=fb.confidence,
+                    tick=self._tick,
+                )
+        return list(result.feedbacks), result
+
     def apply_feedback(self, feedback: Feedback) -> TensionAxis:
         """Process a single feedback signal and return the updated axis.
 
@@ -1334,6 +1398,16 @@ class EquilibriumEngine:
                 f"Unknown tension axis '{feedback.tension_axis_id}'. "
                 f"Known axes: {list(self._axes)}"
             )
+
+        # DEP-020: band safety filter (default off).  Runs before everything
+        # else so a projected step is what cooldown, the audit and the event
+        # log all see; a rejected step is dropped entirely (the axis does not
+        # move and nothing is counted as a feedback).
+        if self._safety_filter is not None:
+            filtered, _ = self._apply_safety_filter((feedback,))
+            if not filtered:
+                return axis
+            feedback = filtered[0]
 
         # Weight the signal by confidence — low-confidence feedback
         # moves the needle less
@@ -1462,6 +1536,14 @@ class EquilibriumEngine:
         current effective damping rather than its static value.
         The controller is notified after all updates are applied.
         """
+        # DEP-020: band safety filter (default off).  Applied to the whole
+        # batch before phase 1 so the projected (or rejected) feedbacks are
+        # what every phase below sees.  A rejected feedback simply disappears
+        # from the batch: the axis does not move and nothing is counted.
+        if self._safety_filter is not None:
+            filtered_batch, _ = self._apply_safety_filter(feedbacks)
+            feedbacks = filtered_batch
+
         # Phase 1: compute all new positions
         updates: dict[TensionID, TensionAxis] = {}
         step_damping: dict[TensionID, float] = {}
@@ -1753,6 +1835,63 @@ class EquilibriumEngine:
         self._envelope_audit = None
         return audit
 
+    @property
+    def safety_filter(self) -> TensionSafetyFilter | None:
+        """The attached band safety filter, or None (DEP-020, default off)."""
+        return self._safety_filter
+
+    @property
+    def filter_steps(self) -> int:
+        """Feedback steps the attached filter has considered (0 if none)."""
+        return self._filter_steps
+
+    @property
+    def filter_interventions(self) -> int:
+        """Feedback steps the attached filter changed or dropped (0 if none)."""
+        return self._filter_interventions
+
+    @property
+    def filter_intervention_rate(self) -> float:
+        """``filter_interventions / filter_steps`` (0.0 when no steps yet)."""
+        if self._filter_steps == 0:
+            return 0.0
+        return self._filter_interventions / self._filter_steps
+
+    def attach_safety_filter(
+        self, safety_filter: TensionSafetyFilter | None = None
+    ) -> TensionSafetyFilter:
+        """Attach a band safety filter to this engine (DEP-020).
+
+        From here on every ``apply_feedback`` / ``apply_feedback_batch`` call
+        runs the filter first: a step whose prospective target
+        ``p + (1 - gain) * signal * confidence`` leaves ``|p - p*| <= band``
+        is either projected onto the boundary (``mode="project"`` — the
+        signal is scaled down, never up) or dropped (``mode="reject"``).
+        Intervened steps are recorded as FILTERED events when an event log is
+        attached and counted in ``filter_steps`` / ``filter_interventions``.
+
+        Args:
+            safety_filter: An existing filter to attach, or None for the
+                default (band 0.8, project).
+
+        Returns:
+            The attached ``TensionSafetyFilter``.
+        """
+        if safety_filter is None:
+            safety_filter = TensionSafetyFilter()
+        self._safety_filter = safety_filter
+        return safety_filter
+
+    def detach_safety_filter(self) -> TensionSafetyFilter | None:
+        """Detach and return the current filter (None if there was none).
+
+        The step/intervention counters are left as they are (they describe the
+        history of the engine, not the attachment).
+        """
+        safety_filter = self._safety_filter
+        self._safety_filter = None
+        return safety_filter
+
     def view_for(self, pillar: Pillar) -> PillarEquilibriumView:
         """Create a structured read-only view for a specific pillar.
 
@@ -1883,6 +2022,11 @@ class EquilibriumEngine:
             "momentum_restoring_force_state": (
                 self._momentum_restoring_force.serialize() if self._momentum_restoring_force is not None else None
             ),
+            "safety_filter_state": (
+                self._safety_filter.to_dict() if self._safety_filter is not None else None
+            ),
+            "filter_steps": self._filter_steps,
+            "filter_interventions": self._filter_interventions,
             }
 
     @classmethod
@@ -2001,5 +2145,12 @@ class EquilibriumEngine:
         mrf_state = data.get("momentum_restoring_force_state")
         if mrf_state is not None:
             engine._momentum_restoring_force = MomentumRestoringForce.from_serialized(mrf_state)
+
+        # Restore band safety filter if present (DEP-020, default off)
+        sf_state = data.get("safety_filter_state")
+        if sf_state is not None:
+            engine._safety_filter = TensionSafetyFilter.from_dict(sf_state)
+        engine._filter_steps = int(data.get("filter_steps", 0))
+        engine._filter_interventions = int(data.get("filter_interventions", 0))
 
         return engine
