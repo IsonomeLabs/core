@@ -1357,6 +1357,36 @@ def _credit_state(agent: IsonomeAgent) -> dict[str, Any]:
     }
 
 
+# ── SDK surface · install closure (topic 3.1 / DEP-044..047) ─────
+#
+# DEP-044 (the declared install imports every public module) was resolved in
+# iteration-056 by declaring numpy and moving torch off module scope.  This
+# block measures the same claim from the AST instead of a subprocess: every
+# public module's module-scope third-party imports, plus everything it
+# transitively reaches inside `isonome`, against `[project].dependencies`.
+# Three buckets keep it honest — `guarded` (inside try:) and `type_only`
+# (inside `if TYPE_CHECKING:`) never block, `deferred` (inside a function) is
+# the lazy-import shape the fix used.  The flags are the three DEPs still open
+# after DEP-044 (045 scaffold urdf, 046 layers_dir/entry points, 047 version
+# skew / stability docs / CI).  Static, read-only, cached per process root.
+
+_SDK_SURFACE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _sdk_surface_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static SDK-surface measurement of the project root."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _SDK_SURFACE_CACHE:
+        return _SDK_SURFACE_CACHE[key]
+    try:
+        from dashboard.sdk_surface import analyze
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from sdk_surface import analyze  # type: ignore[no-redef]
+    res = analyze(_PROJECT_ROOT)
+    _SDK_SURFACE_CACHE[key] = res
+    return res
+
+
 def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     """Extract all dashboard-relevant state from a live agent."""
     engine = agent.engine
@@ -1704,6 +1734,13 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         credit = None
 
+    # SDK surface (topic 3.1 / DEP-044..047): static install closure per public
+    # module, extension points, version literals.  Read-only, cached, static.
+    try:
+        sdk_surface = _sdk_surface_state()
+    except Exception:
+        sdk_surface = None
+
     # Task type homeostasis
     tth = agent.task_type_homeostasis
     profiles = {}
@@ -1892,6 +1929,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "delegation": delegation,
         "authority": authority,
         "credit": credit,
+        "sdk_surface": sdk_surface,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
         "event_log": event_log_data,

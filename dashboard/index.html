@@ -2447,6 +2447,52 @@
     </div>
     <div class="fleet-note" id="credit-note"></div>
   </div>
+  <!-- SDK surface · install closure (topic 3.1 / DEP-044..047) -->
+  <div class="panel panel-wide" id="sdk-panel">
+    <div class="panel-title">SDK SURFACE · INSTALL CLOSURE
+      <span class="desc-badge" id="sdk-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="sdk-summary">
+      <span title="public modules the SDK promises import on the declared install">PUBLIC MODULES: <strong id="sdk-modules">0</strong></span>
+      <span title="public modules whose module-scope third-party closure is a subset of [project].dependencies">IMPORTABLE: <strong id="sdk-importable">--</strong></span>
+      <span title="public modules that need an undeclared name at import time (DEP-044)">BLOCKED: <strong id="sdk-blocked">0</strong></span>
+      <span title="[project].dependencies as declared">DECLARED: <strong id="sdk-declared">--</strong></span>
+      <span title="third-party top-level names imported at module scope that no declared dependency provides">UNDECLARED AT MODULE SCOPE: <strong id="sdk-undeclared">--</strong></span>
+      <span title="modules with a module-scope undeclared import that no public module reaches at import time (lazy-only paths)">OFF-PATH SITES: <strong id="sdk-offpath">0</strong></span>
+      <span title="third-party names imported inside a function body (the lazy-import shape DEP-044 used)">DEFERRED: <strong id="sdk-deferred">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="sdk-warning" style="display:none;"></div>
+    <div class="credit-flags" id="sdk-flags"></div>
+    <div class="fleet-summary" id="sdk-namespace-summary">
+      <span title=".py files under isonome/">PY FILES: <strong id="sdk-files">0</strong></span>
+      <span title="top-level public classes (AST)">CLASSES: <strong id="sdk-classes">0</strong></span>
+      <span title="top-level public functions (AST)">FUNCTIONS: <strong id="sdk-funcs">0</strong></span>
+      <span title="share of those with a docstring">DOC COVERAGE: <strong id="sdk-doc">--</strong></span>
+      <span title="names isonome/__init__.py exports at the top level">TOP-LEVEL EXPORTS: <strong id="sdk-exports">--</strong></span>
+      <span title="subpackages with an __init__.py">SUBPACKAGES: <strong id="sdk-subpkgs">0</strong></span>
+      <span title="console scripts declared under [project.scripts]">CONSOLE SCRIPTS: <strong id="sdk-scripts">--</strong></span>
+      <span title="agent entry points found in the source (Agent, IsonomeAgent) and how many are exported at the top level">AGENT ENTRY POINTS: <strong id="sdk-entries">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="sdk-stability-summary">
+      <span title="[project].version in pyproject.toml">PYPROJECT: <strong id="sdk-vp">--</strong></span>
+      <span title="isonome.__version__ in the package">PACKAGE: <strong id="sdk-vpkg">--</strong></span>
+      <span title="distinct version literals found (a skew is DEP-047)">VERSION LITERALS: <strong id="sdk-vlit">--</strong></span>
+      <span title="CHANGELOG / VERSIONING / STABILITY / DEPRECATION-POLICY / CONTRIBUTING / SECURITY / docs">STABILITY DOCS: <strong id="sdk-docs">0</strong></span>
+      <span title="workflow files under .github/workflows">CI WORKFLOWS: <strong id="sdk-ci">0</strong></span>
+      <span title="isonome/py.typed marker">PY.TYPED: <strong id="sdk-pytyped">--</strong></span>
+      <span title="[project.entry-points] groups — a config key no plugin can register against is not an extension point">ENTRY-POINT GROUPS: <strong id="sdk-epgroups">0</strong></span>
+      <span title="files that mention layers_dir (the first is the config that declares it)">LAYERS_DIR READERS: <strong id="sdk-layers">--</strong></span>
+      <span title="SomaConfig.urdf_path default — Path('') is '.'">URDF DEFAULT: <strong id="sdk-urdf">--</strong></span>
+      <span title="files the init scaffold writes; DEP-045 is that its config names urdf/robot.urdf and it creates no urdf dir">SCAFFOLD FILES: <strong id="sdk-scaffold">0</strong></span>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="sdk-table">
+        <thead id="sdk-thead"></thead>
+        <tbody id="sdk-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="sdk-note"></div>
+  </div>
   <!-- Fleet View Panel (read-only, direction 4 / DEP-011) -->
   <div class="panel panel-wide" id="fleet-panel">
     <div class="panel-title">FLEET VIEW <span class="fleet-mode-badge" id="fleet-mode">OBSERVATION ONLY</span></div>
@@ -2920,6 +2966,7 @@ function render(state) {
   renderDelegation(state);
   renderAuthority(state);
   renderCredit(state);
+  renderSdkSurface(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
 }
@@ -5438,6 +5485,177 @@ function renderCredit(state) {
     "the ticks after it (idle). One outcome, one credit reads multiplier 1.0 with idle credits 0. " +
     "DEP-042 label shape and DEP-043 clock are shown from the same read. " +
     "Measured counterpart: examples/credit_assignment_probe.py cells B/E/F/G.";
+}
+
+function renderSdkSurface(state) {
+  const s = state && state.sdk_surface;
+  const badge = document.getElementById("sdk-badge");
+  const warn = document.getElementById("sdk-warning");
+  const flagsEl = document.getElementById("sdk-flags");
+  const note = document.getElementById("sdk-note");
+  const thead = document.getElementById("sdk-thead");
+  const tbody = document.getElementById("sdk-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const zero = () => {
+    for (const id of ["sdk-modules", "sdk-importable", "sdk-blocked", "sdk-declared",
+                      "sdk-undeclared", "sdk-offpath", "sdk-deferred", "sdk-files",
+                      "sdk-classes", "sdk-funcs", "sdk-doc", "sdk-exports",
+                      "sdk-subpkgs", "sdk-scripts", "sdk-entries", "sdk-vp",
+                      "sdk-vpkg", "sdk-vlit", "sdk-docs", "sdk-ci", "sdk-pytyped",
+                      "sdk-epgroups", "sdk-layers", "sdk-urdf", "sdk-scaffold"]) {
+      put(id, "--");
+    }
+  };
+
+  if (!s || !s.available) {
+    badge.textContent = s ? "NO SOURCE TREE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = s ? "No isonome/ package or pyproject.toml at this root."
+                         : "No sdk_surface block in this tick.";
+    return;
+  }
+
+  const ns = s.namespace || {};
+  const st = s.stability || {};
+  const ext = s.extension || {};
+  const sc = s.scaffold || {};
+  const ep = s.entry_points || {};
+  const flags = s.flags || {};
+  const rows = s.rows || [];
+  const declared = s.declared_dependency_names || [];
+  const undeclared = s.undeclared_module_scope || [];
+
+  put("sdk-modules", (s.public_modules || []).length);
+  put("sdk-importable", (s.importable_count || 0) + "/" + (s.public_modules || []).length);
+  put("sdk-blocked", Object.keys(s.blocked || {}).length);
+  put("sdk-declared", declared.length ? declared.join(" ") : "none");
+  put("sdk-undeclared", undeclared.length ? undeclared.join(" ") : "none");
+  put("sdk-offpath", (s.off_path_undeclared_modules || []).length);
+  put("sdk-deferred", Object.keys(s.deferred_third_party || {}).join(" ") || "none");
+
+  put("sdk-files", ns.python_files || 0);
+  put("sdk-classes", ns.public_classes || 0);
+  put("sdk-funcs", ns.public_functions || 0);
+  put("sdk-doc", ns.docstring_coverage === undefined ? "--"
+    : (100 * Number(ns.docstring_coverage)).toFixed(0) + "%");
+  put("sdk-exports", (ns.top_level_exports || []).length
+    ? (ns.top_level_exports || []).join(", ") : "none");
+  put("sdk-subpkgs", (s.subpackages || []).length);
+  put("sdk-scripts", (s.console_scripts || []).join(", ") || "none");
+  put("sdk-entries", (ep.count || 0) + " (" + (ep.reachable_from_top_level || []).length + " exported)");
+
+  put("sdk-vp", st.pyproject_version || "--");
+  put("sdk-vpkg", st.package_version || "--");
+  put("sdk-vlit", (st.version_literals || []).join(", ") || "--");
+  put("sdk-docs", st.stability_doc_count === undefined ? "--" : st.stability_doc_count);
+  put("sdk-ci", st.ci_workflow_count === undefined ? "--" : st.ci_workflow_count);
+  put("sdk-pytyped", st.py_typed ? "YES" : "NO");
+  put("sdk-epgroups", (ext.entry_point_groups || []).length);
+  put("sdk-layers", (ext.layers_dir_readers || []).length + " (" +
+    (ext.layers_dir_references || 0) + " refs)");
+  put("sdk-urdf", JSON.stringify(sc.soma_urdf_default === undefined ? "--" : sc.soma_urdf_default) +
+    (sc.urdf_default_is_directory ? " \u2192 '.'" : ""));
+  put("sdk-scaffold", sc.file_count || 0);
+
+  const blocked = Object.keys(s.blocked || {});
+  if (flags.dep044) {
+    badge.textContent = (s.importable_count || 0) + "/" + (s.public_modules || []).length +
+      " IMPORT \u00b7 BLOCKED";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = (s.importable_count || 0) + "/" + (s.public_modules || []).length +
+      " IMPORT";
+    badge.className = "desc-badge";
+  }
+
+  const flagDefs = [
+    ["dep044", "DEP-044 \u00b7 UNDECLARED IMPORT ON THE PUBLIC PATH"],
+    ["dep045", "DEP-045 \u00b7 SCAFFOLD URDF / ZERO-CONFIG DEFAULT"],
+    ["dep046", "DEP-046 \u00b7 LAYERS_DIR / ENTRY POINTS"],
+    ["dep047", "DEP-047 \u00b7 VERSION SKEW / STABILITY DOCS / CI"],
+  ];
+  flagsEl.innerHTML = flagDefs.map(function(pair) {
+    const active = !!flags[pair[0]];
+    return '<span class="credit-flag ' + (active ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (active ? "" : "CLEAR \u00b7 ") + pair[1] + "</span>";
+  }).join("");
+
+  const warnings = [];
+  if (flags.dep044) {
+    warnings.push("INSTALL CLOSURE (DEP-044): " + blocked.length + " public module(s) need an " +
+      "undeclared name at import time" + (blocked.length ? " \u2014 " + blocked.join(", ") : "") + ".");
+  }
+  if (undeclared.length) {
+    warnings.push("UNDECLARED AT MODULE SCOPE: " + undeclared.join(", ") + " \u2014 " +
+      (s.off_path_undeclared_modules || []).length + " off-path module(s) import it at module " +
+      "scope, reached only through a deferred import (not a public path).");
+  }
+  if (flags.dep045) {
+    warnings.push("SCAFFOLD (DEP-045): SomaConfig.urdf_path defaults to " +
+      JSON.stringify(sc.soma_urdf_default) + " (Path('') is '.'), and the init scaffold " +
+      (sc.urdf_mentioned_in_scaffold ? "names urdf/robot.urdf" : "does not name a urdf") +
+      " while creating " + (sc.urdf_dir_created ? "it" : "no urdf dir") + ".");
+  }
+  if (flags.dep046) {
+    warnings.push("EXTENSION (DEP-046): " + (ext.entry_point_groups || []).length +
+      " entry-point group(s); layers_dir mentioned in " + (ext.layers_dir_readers || []).join(", ") +
+      " only \u2014 read by " + (ext.layers_dir_read_by_runtime ? "runtime" : "nothing") + ".");
+  }
+  if (flags.dep047) {
+    warnings.push("STABILITY (DEP-047): version literals " + (st.version_literals || []).join(" / ") +
+      ", " + (st.stability_doc_count || 0) + " stability doc(s), " +
+      (st.ci_workflow_count || 0) + " CI workflow(s)" +
+      (st.py_typed ? "" : ", no py.typed") + ".");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th title=\"public module name\">Public Module</th>" +
+    "<th title=\"third-party top-level names imported at module scope in this module itself\">Module-Scope 3P</th>" +
+    "<th title=\"third-party names needed by this module and everything it transitively imports inside isonome, at import time\">Closure 3P</th>" +
+    "<th title=\"isonome modules reached at import time\">Modules</th>" +
+    "<th title=\"closure names that [project].dependencies does not provide\">Blocked</th>" +
+    "<th>Status</th>" +
+    "</tr>";
+
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="credit-dim">No public modules measured.</td></tr>';
+  } else {
+    tbody.innerHTML = rows.map(function(r) {
+      const isBlocked = (r.blocked || []).length > 0;
+      return "<tr>" +
+        "<td>" + escapeHtml(r.module) + "</td>" +
+        '<td class="credit-dim">' + escapeHtml((r.module_scope || []).join(" ") || "\u2014") + "</td>" +
+        "<td>" + escapeHtml((r.closure || []).join(" ") || "\u2014") + "</td>" +
+        '<td class="credit-dim">' + (r.internal_modules || 0) + "</td>" +
+        '<td class="' + (isBlocked ? "credit-bad" : "credit-dim") + '">' +
+          escapeHtml((r.blocked || []).join(" ") || "\u2014") + "</td>" +
+        '<td class="' + (isBlocked ? "credit-bad" : "credit-ok") + '">' +
+          (isBlocked ? "BLOCKED" : "IMPORT") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  note.textContent = "Static closure, read from the AST: the module-scope third-party imports " +
+    "of each public module plus everything it transitively reaches inside isonome, against " +
+    "[project].dependencies. Imports inside try: (guarded) or if TYPE_CHECKING: (type-only) " +
+    "never block; imports inside a function body are deferred \u2014 the shape DEP-044 used to " +
+    "take torch off module scope. The subprocess counterpart is " +
+    "examples/sdk_surface_probe.py cell B (13/13 importable on the declared install).";
 }
 
 function renderDelegation(state) {
