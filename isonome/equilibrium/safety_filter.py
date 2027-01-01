@@ -90,6 +90,11 @@ class FilterResult:
             nothing intervened; 0.0 if any step was rejected or zeroed).
         intervened_axes: Axis ids hit by at least one intervention, in
             first-hit order.
+        intervention_counts: ``(axis_id, count)`` for every axis that was
+            intervened on, in the same first-hit order as ``intervened_axes``;
+            the counts sum to ``interventions``.  A batch can intervene on the
+            same axis more than once, so ``len(intervened_axes)`` is not the
+            number of interventions.
     """
 
     feedbacks: tuple[Feedback, ...]
@@ -101,6 +106,12 @@ class FilterResult:
     max_scale: float
     min_scale: float
     intervened_axes: tuple[TensionID, ...]
+    intervention_counts: tuple[tuple[TensionID, int], ...] = ()
+
+    @property
+    def counts_by_axis(self) -> dict[TensionID, int]:
+        """``{axis_id: interventions}`` (same order as ``intervened_axes``)."""
+        return dict(self.intervention_counts)
 
     @property
     def intervention_rate(self) -> float:
@@ -123,6 +134,7 @@ class FilterResult:
             "max_scale": self.max_scale,
             "min_scale": self.min_scale,
             "intervened_axes": list(self.intervened_axes),
+            "intervention_counts": self.counts_by_axis,
         }
 
 
@@ -201,6 +213,7 @@ class TensionSafetyFilter:
         scales: list[float] = []
         projected = rejected = interventions = steps = 0
         hit_axes: list[TensionID] = []
+        hit_counts: dict[TensionID, int] = {}
         best_max = 0.0
         best_min = 1.0
 
@@ -240,8 +253,9 @@ class TensionSafetyFilter:
                     continue
 
             interventions += 1
-            if fb.tension_axis_id not in hit_axes:
+            if fb.tension_axis_id not in hit_counts:
                 hit_axes.append(fb.tension_axis_id)
+            hit_counts[fb.tension_axis_id] = hit_counts.get(fb.tension_axis_id, 0) + 1
 
             if self.mode == "reject":
                 rejected += 1
@@ -284,4 +298,5 @@ class TensionSafetyFilter:
             max_scale=1.0 if interventions == 0 else best_max,
             min_scale=1.0 if interventions == 0 else best_min,
             intervened_axes=tuple(hit_axes),
+            intervention_counts=tuple((a, hit_counts[a]) for a in hit_axes),
         )

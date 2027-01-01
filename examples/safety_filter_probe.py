@@ -101,6 +101,9 @@ def _run_arm(
         "stress": math.sqrt(sum(d * d for d in drifts) / len(drifts)),
         "steps": engine.filter_steps,
         "interventions": engine.filter_interventions,
+        "projected": engine.filter_projected,
+        "rejected": engine.filter_rejected,
+        "interventions_by_axis": engine.filter_interventions_by_axis,
         "clipped_events": clipped,
         "filtered_events": filtered_events,
         "band_violations": band_violations,
@@ -134,6 +137,8 @@ def compare(
     stress_filtered: list[float] = []
     steps = interventions = violations = clipped = boundary_ticks = 0
     steps_per_seed: list[float] = []
+    projected = rejected = 0
+    by_axis: dict[str, int] = {}
     unfiltered_outside_band_at_end = 0
 
     for seed in range(seeds):
@@ -149,6 +154,10 @@ def compare(
         stress_filtered.append(f["stress"])
         steps += f["steps"]
         interventions += f["interventions"]
+        projected += f["projected"]
+        rejected += f["rejected"]
+        for axis_id, count in f["interventions_by_axis"].items():
+            by_axis[axis_id] = by_axis.get(axis_id, 0) + count
         steps_per_seed.append(f["interventions"] / f["steps"] if f["steps"] else 0.0)
         violations += f["band_violations"]
         clipped += f["clipped_events"]
@@ -173,6 +182,9 @@ def compare(
         "mode": mode,
         "intervention_rate": interventions / steps if steps else 0.0,
         "interventions": interventions,
+        "projected": projected,
+        "rejected": rejected,
+        "interventions_by_axis": by_axis,
         "steps": steps,
         "max_seed_intervention_rate": max(steps_per_seed),
         "final_mean_drift": {"unfiltered": mean_u, "filtered": mean_f},
@@ -258,6 +270,17 @@ def main() -> None:
         f"unfiltered seeds ending outside band "
         f"{reg['unfiltered_seeds_ending_outside_band']}/{reg['seeds']}"
     )
+    print(
+        f"  split             projected {reg['projected']}  "
+        f"rejected {reg['rejected']}  "
+        f"(sum {reg['projected'] + reg['rejected']} vs interventions "
+        f"{reg['interventions']})"
+    )
+    axis_rows = sorted(
+        reg["interventions_by_axis"].items(), key=lambda kv: (-kv[1], kv[0])
+    )
+    if axis_rows:
+        print("  per-axis          " + "  ".join(f"{a} {n}" for a, n in axis_rows))
     binding = reg["intervention_rate"] >= 0.01
     print(
         "  exit answer: "

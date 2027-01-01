@@ -806,3 +806,204 @@ class TestPreRegisteredExperimentSmall:
         assert violations == 0  # no filtered step ever leaves the band
         assert clipped == 0  # the band keeps the clip idle
         assert sum(fil) / len(fil) <= sum(unf) / len(unf)  # drift reduced
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Per-axis attribution and the project/reject split (iteration-046)
+# ══════════════════════════════════════════════════════════════════════════
+
+SECOND_AXIS = "shallow_deep"  # p* = -0.20, damping 0.50, band [-1.00, 0.60]
+
+
+class TestInterventionCountsOnResult:
+    def test_empty_input_has_no_counts(self):
+        r = TensionSafetyFilter().filter(_engine(), [])
+        assert r.intervention_counts == ()
+        assert r.counts_by_axis == {}
+        assert r.summary()["intervention_counts"] == {}
+
+    def test_counts_sum_to_interventions_and_keep_order(self):
+        eng = _engine()
+        f = TensionSafetyFilter(band=0.8, mode="project")
+        _set(eng, AXIS, 0.5)
+        _set(eng, SECOND_AXIS, -0.9)
+        fbs = [
+            _fb(signal=1.0),
+            _fb(axis_id=SECOND_AXIS, signal=-1.0),
+            _fb(signal=0.9),
+        ]
+        r = f.filter(eng, fbs)
+        assert r.interventions == 3
+        assert r.intervention_counts == ((AXIS, 2), (SECOND_AXIS, 1))
+        assert sum(n for _, n in r.intervention_counts) == r.interventions
+        assert tuple(a for a, _ in r.intervention_counts) == r.intervened_axes
+        assert r.counts_by_axis == {AXIS: 2, SECOND_AXIS: 1}
+
+    def test_untouched_axis_absent_from_counts(self):
+        eng = _engine()
+        f = TensionSafetyFilter(band=0.8, mode="project")
+        _set(eng, AXIS, 0.5)
+        r = f.filter(eng, [_fb(signal=1.0), _fb(axis_id=SECOND_AXIS, signal=0.01)])
+        assert r.counts_by_axis == {AXIS: 1}
+        assert SECOND_AXIS not in r.counts_by_axis
+
+    def test_zeroed_outward_step_is_counted_for_its_axis(self):
+        eng = _engine()
+        f = TensionSafetyFilter(band=0.8, mode="project")
+        _set(eng, AXIS, 1.0)  # outside band (hi 0.95), outward step
+        r = f.filter(eng, [_fb(signal=1.0)])
+        assert r.scales == (0.0,)
+        assert r.projected == 1
+        assert r.counts_by_axis == {AXIS: 1}
+
+    def test_reject_mode_counts_rejected_axis(self):
+        eng = _engine()
+        f = TensionSafetyFilter(band=0.8, mode="reject")
+        _set(eng, AXIS, 0.5)
+        r = f.filter(eng, [_fb(signal=1.0)])
+        assert r.rejected == 1 and r.projected == 0
+        assert r.counts_by_axis == {AXIS: 1}
+
+    def test_summary_json_safe_with_counts(self):
+        eng = _engine()
+        _set(eng, AXIS, 0.5)
+        s = TensionSafetyFilter().filter(eng, [_fb(signal=1.0)]).summary()
+        assert json.loads(json.dumps(s))["intervention_counts"] == {AXIS: 1}
+
+    def test_random_walk_counts_sum_to_interventions(self):
+        eng = _engine()
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        rng = random.Random(7)
+        ids = sorted(eng._axes)
+        for _ in range(150):
+            eng.apply_feedback_batch(
+                [_fb(a, signal=rng.uniform(-1.0, 1.0)) for a in ids]
+            )
+        by_axis = eng.filter_interventions_by_axis
+        assert sum(by_axis.values()) == eng.filter_interventions > 0
+        assert sum(by_axis.values()) == eng.filter_projected + eng.filter_rejected
+        assert set(by_axis) <= set(ids)
+
+
+class TestEngineAttribution:
+    def test_project_split_and_by_axis(self):
+        eng = _engine()
+        _set(eng, AXIS, 0.5)
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        eng.apply_feedback(_fb(signal=1.0))
+        assert eng.filter_steps == 1
+        assert eng.filter_interventions == 1
+        assert eng.filter_projected == 1
+        assert eng.filter_rejected == 0
+        assert eng.filter_interventions_by_axis == {AXIS: 1}
+
+    def test_reject_split(self):
+        eng = _engine()
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8, mode="reject"))
+        _set(eng, AXIS, 0.5)
+        eng.apply_feedback(_fb(signal=1.0))
+        assert eng.filter_interventions == 1
+        assert eng.filter_rejected == 1
+        assert eng.filter_projected == 0
+        assert eng.filter_interventions_by_axis == {AXIS: 1}
+
+    def test_single_path_and_batch_path_agree(self):
+        single, batch = _engine(), _engine()
+        for e in (single, batch):
+            e.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        _set(single, AXIS, 0.5)
+        _set(batch, AXIS, 0.5)
+        _set(single, SECOND_AXIS, -0.9)
+        _set(batch, SECOND_AXIS, -0.9)
+        fbs = [_fb(signal=1.0), _fb(axis_id=SECOND_AXIS, signal=-1.0)]
+        single.apply_feedback(fbs[0])
+        single.apply_feedback(fbs[1])
+        batch.apply_feedback_batch(fbs)
+        for attr in (
+            "filter_steps",
+            "filter_interventions",
+            "filter_projected",
+            "filter_rejected",
+            "filter_interventions_by_axis",
+        ):
+            assert getattr(single, attr) == getattr(batch, attr), attr
+
+    def test_snapshot_is_a_copy(self):
+        eng = _engine()
+        _set(eng, AXIS, 0.5)
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        eng.apply_feedback(_fb(signal=1.0))
+        snapshot = eng.filter_interventions_by_axis
+        snapshot[AXIS] = 99
+        snapshot["bogus"] = 5
+        assert eng.filter_interventions_by_axis == {AXIS: 1}
+
+    def test_detach_keeps_split_and_by_axis(self):
+        eng = _engine()
+        _set(eng, AXIS, 0.5)
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        eng.apply_feedback(_fb(signal=1.0))
+        eng.detach_safety_filter()
+        assert eng.safety_filter is None
+        assert eng.filter_projected == 1
+        assert eng.filter_rejected == 0
+        assert eng.filter_interventions_by_axis == {AXIS: 1}
+        assert eng.filter_interventions == 1
+
+    def test_unknown_axis_not_attributed(self):
+        eng = _engine()
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        with pytest.raises(KeyError):
+            eng.apply_feedback(_fb(axis_id="no_such_axis", signal=1.0))
+        assert eng.filter_interventions_by_axis == {}
+
+
+class TestAttributionPersistence:
+    def _run(self):
+        eng = _engine()
+        _set(eng, AXIS, 0.5)
+        _set(eng, SECOND_AXIS, -0.9)
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8))
+        eng.apply_feedback_batch(
+            [_fb(signal=1.0), _fb(axis_id=SECOND_AXIS, signal=-1.0), _fb(signal=0.9)]
+        )
+        return eng
+
+    def test_round_trip(self):
+        eng = self._run()
+        restored = EquilibriumEngine.from_dict(eng.to_dict())
+        assert restored.filter_projected == eng.filter_projected == 3
+        assert restored.filter_rejected == eng.filter_rejected == 0
+        assert restored.filter_interventions_by_axis == {AXIS: 2, SECOND_AXIS: 1}
+        assert restored.filter_interventions == 3
+
+    def test_round_trip_reject(self):
+        eng = _engine()
+        _set(eng, AXIS, 0.5)
+        eng.attach_safety_filter(TensionSafetyFilter(band=0.8, mode="reject"))
+        eng.apply_feedback(_fb(signal=1.0))
+        restored = EquilibriumEngine.from_dict(eng.to_dict())
+        assert restored.filter_rejected == 1
+        assert restored.filter_projected == 0
+        assert restored.filter_interventions_by_axis == {AXIS: 1}
+
+    def test_legacy_payload_keeps_totals_but_split_is_empty(self):
+        eng = self._run()
+        data = eng.to_dict()
+        data.pop("filter_projected")
+        data.pop("filter_rejected")
+        data.pop("filter_interventions_by_axis")
+        restored = EquilibriumEngine.from_dict(data)
+        assert restored.filter_interventions == 3
+        assert restored.filter_steps == 3
+        assert restored.filter_projected == 0
+        assert restored.filter_rejected == 0
+        assert restored.filter_interventions_by_axis == {}
+
+    def test_malformed_by_axis_falls_back_to_empty(self):
+        data = self._run().to_dict()
+        for bad in (["explore_exploit", 1], {"explore_exploit": "many"}, "nope"):
+            data["filter_interventions_by_axis"] = bad
+            restored = EquilibriumEngine.from_dict(data)
+            assert restored.filter_interventions_by_axis == {}
+            assert restored.filter_interventions == 3

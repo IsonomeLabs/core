@@ -1106,9 +1106,13 @@ class EquilibriumEngine:
             self._safety_filter = TensionSafetyFilter()
         else:
             self._safety_filter = None
-        # counters for the attached filter (steps seen, steps changed)
+        # counters for the attached filter (steps seen, steps changed, the
+        # project/reject split, and per-axis attribution of interventions)
         self._filter_steps: int = 0
         self._filter_interventions: int = 0
+        self._filter_projected: int = 0
+        self._filter_rejected: int = 0
+        self._filter_interventions_by_axis: dict[TensionID, int] = {}
 
         # -- Adaptive damping integration --
         if adaptive_damping is not None:
@@ -1343,16 +1347,26 @@ class EquilibriumEngine:
         Returns ``(feedbacks_to_apply, result)``.  With no filter attached the
         input is returned unchanged and ``result`` is None.  Counters on the
         engine are advanced (``filter_steps`` / ``filter_interventions``) and
-        every intervened step is recorded as a FILTERED event when an event
-        log is attached: ``delta`` is the keep fraction applied (0.0 for a
-        rejected/zeroed step), ``position_before`` the axis position and
-        ``position_after`` the target the filter produced (before the clip).
+        the project/reject split (``filter_projected`` / ``filter_rejected``,
+        which sum to ``filter_interventions``) plus a per-axis attribution
+        (``filter_interventions_by_axis``, keys in first-hit order) are kept
+        from ``FilterResult.intervention_counts``; every intervened step is
+        recorded as a FILTERED event when an event log is attached:
+        ``delta`` is the keep fraction applied (0.0 for a rejected/zeroed
+        step), ``position_before`` the axis position and ``position_after``
+        the target the filter produced (before the clip).
         """
         if self._safety_filter is None:
             return list(feedbacks), None
         result = self._safety_filter.filter(self, feedbacks)
         self._filter_steps += result.steps
         self._filter_interventions += result.interventions
+        self._filter_projected += result.projected
+        self._filter_rejected += result.rejected
+        for axis_id, count in result.intervention_counts:
+            self._filter_interventions_by_axis[axis_id] = (
+                self._filter_interventions_by_axis.get(axis_id, 0) + count
+            )
         if result.interventions and self._event_log is not None:
             for fb, scale in zip(feedbacks, result.scales):
                 if scale == 1.0:
@@ -1857,6 +1871,27 @@ class EquilibriumEngine:
             return 0.0
         return self._filter_interventions / self._filter_steps
 
+    @property
+    def filter_projected(self) -> int:
+        """Interventions taken in ``project`` mode (0 if none, DEP-020)."""
+        return self._filter_projected
+
+    @property
+    def filter_rejected(self) -> int:
+        """Interventions taken in ``reject`` mode (0 if none, DEP-020)."""
+        return self._filter_rejected
+
+    @property
+    def filter_interventions_by_axis(self) -> dict[TensionID, int]:
+        """Per-axis intervention counts, keys in first-hit order (a copy).
+
+        The dict returned is a snapshot: mutating it does not change the
+        engine.  Keys are the axes hit at least once; values sum to
+        ``filter_interventions``.  ``filter_projected + filter_rejected``
+        also equals ``filter_interventions``.
+        """
+        return dict(self._filter_interventions_by_axis)
+
     def attach_safety_filter(
         self, safety_filter: TensionSafetyFilter | None = None
     ) -> TensionSafetyFilter:
@@ -1885,8 +1920,13 @@ class EquilibriumEngine:
     def detach_safety_filter(self) -> TensionSafetyFilter | None:
         """Detach and return the current filter (None if there was none).
 
-        The step/intervention counters are left as they are (they describe the
-        history of the engine, not the attachment).
+        The counters are left as they are (they describe the history of the
+        engine, not the attachment): ``filter_steps``,
+        ``filter_interventions``, ``filter_projected``, ``filter_rejected``
+        and ``filter_interventions_by_axis`` keep their values, stay readable
+        through the properties, and are still written by ``to_dict()`` — so
+        after a detach ``safety_filter is None`` with
+        ``filter_interventions > 0`` is a real, meaningful state.
         """
         safety_filter = self._safety_filter
         self._safety_filter = None
@@ -2027,6 +2067,9 @@ class EquilibriumEngine:
             ),
             "filter_steps": self._filter_steps,
             "filter_interventions": self._filter_interventions,
+            "filter_projected": self._filter_projected,
+            "filter_rejected": self._filter_rejected,
+            "filter_interventions_by_axis": dict(self._filter_interventions_by_axis),
             }
 
     @classmethod
@@ -2036,6 +2079,12 @@ class EquilibriumEngine:
         Reconstructs all tension axes with saved positions, restores
         oscillation history, and resets feedback counters from saved
         values.
+
+        A payload written before iteration-046 has no ``filter_projected`` /
+        ``filter_rejected`` / ``filter_interventions_by_axis``: those restore
+        to 0 / 0 / {} while ``filter_steps`` and ``filter_interventions`` come
+        back intact, so for a pre-046 payload the split does not sum to the
+        total (it was never recorded).
 
         Args:
             data: A dict produced by to_dict().
@@ -2152,5 +2201,15 @@ class EquilibriumEngine:
             engine._safety_filter = TensionSafetyFilter.from_dict(sf_state)
         engine._filter_steps = int(data.get("filter_steps", 0))
         engine._filter_interventions = int(data.get("filter_interventions", 0))
+        engine._filter_projected = int(data.get("filter_projected", 0))
+        engine._filter_rejected = int(data.get("filter_rejected", 0))
+        by_axis = data.get("filter_interventions_by_axis")
+        if isinstance(by_axis, dict):
+            try:
+                engine._filter_interventions_by_axis = {
+                    str(axis_id): int(count) for axis_id, count in by_axis.items()
+                }
+            except (TypeError, ValueError):
+                engine._filter_interventions_by_axis = {}
 
         return engine
