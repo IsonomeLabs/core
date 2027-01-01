@@ -182,6 +182,9 @@ class MemoryEntry:
             base_half_life=self.base_half_life,  # Base stays fixed; rehearsal_count extends in _effective_half_life
             # The boosted strength is "as of t": restart the decay interval here
             # so the pre-rehearsal gap is not charged a second time.
+            # NOTE: ``last_decayed = t`` is unconditional; an injected clock
+            # that moves backwards re-opens the interval (see DEP-024 — a
+            # monotone clock is the caller's contract until store() has one).
             last_decayed=t,
         )
 
@@ -205,6 +208,8 @@ class MemoryEntry:
             tags=self.tags,
             metadata=self.metadata,
             base_half_life=self.base_half_life,
+            # Restart the interval at t (unconditional: the caller supplies a
+            # monotone clock; see DEP-024).
             last_decayed=t,
         )
 
@@ -703,6 +708,7 @@ class HierarchicalMneme:
         *,
         max_results: int = 10,
         tier_filter: MemoryTier | None = None,
+        now: float | None = None,
     ) -> list[MemoryEntry]:
         """Retrieve memories matching a query across all tiers.
 
@@ -719,6 +725,13 @@ class HierarchicalMneme:
             query: Search query string.
             max_results: Maximum number of results to return.
             tier_filter: Optional tier to restrict search to.
+            now: Optional clock value (epoch seconds) stamped into every
+                returned entry's ``last_accessed`` / ``last_decayed``
+                instead of ``time.time()``. Defaults to ``None`` (wall
+                clock), which is what production callers get. A caller
+                driving a fake clock through ``consolidate(now=...)`` must
+                pass the same value here, or the accessed entries stop
+                decaying relative to their peers (DEP-023).
 
         Returns:
             Sorted list of matching MemoryEntry items (strongest first).
@@ -752,7 +765,7 @@ class HierarchicalMneme:
         # Return top results, marking them as accessed
         results = []
         for score, entry in candidates[:max_results]:
-            accessed = entry.access()
+            accessed = entry.access(now)
             self._update_in_tier(accessed)
             results.append(accessed)
             self._stats.total_retrievals += 1
@@ -1040,18 +1053,25 @@ class HierarchicalMneme:
         entry_id: UUID,
         *,
         boost: float | None = None,
+        now: float | None = None,
     ) -> MemoryEntry | None:
         """Manually rehearse a memory to strengthen it.
 
         This can be triggered by the equilibrium engine when an agent
         revisits a task or context similar to a stored memory.
+
+        Args:
+            entry_id: Id of the entry to rehearse.
+            boost: Strength boost override.
+            now: Optional clock value to stamp instead of ``time.time()``
+                (see ``recall(now=...)``, DEP-023).
         """
         entry = self._find_entry(entry_id)
         if entry is None:
             return None
 
         rehearse_boost = boost if boost is not None else self._rehearsal_boost
-        strengthened = entry.rehearse(boost=rehearse_boost)
+        strengthened = entry.rehearse(boost=rehearse_boost, current_time=now)
         self._update_in_tier(strengthened)
         self._stats.total_rehearsals += 1
         return strengthened
@@ -1061,6 +1081,7 @@ class HierarchicalMneme:
         tags: frozenset[str],
         *,
         boost: float | None = None,
+        now: float | None = None,
     ) -> int:
         """Rehearse all memories matching given tags.
 
@@ -1095,7 +1116,7 @@ class HierarchicalMneme:
             reduced_boost = base_boost * 0.5
             count = 0
             for entry in entries:
-                if self.rehearse(entry.id, boost=reduced_boost):
+                if self.rehearse(entry.id, boost=reduced_boost, now=now):
                     count += 1
             return count
 
@@ -1106,7 +1127,7 @@ class HierarchicalMneme:
             elevated_boost = base_boost * 1.3
             count = 0
             for entry in entries:
-                if self.rehearse(entry.id, boost=elevated_boost):
+                if self.rehearse(entry.id, boost=elevated_boost, now=now):
                     count += 1
             return count
 
@@ -1118,11 +1139,11 @@ class HierarchicalMneme:
             for entry in entries:
                 if entry.significance >= 0.7:
                     # High-value: bonus boost
-                    if self.rehearse(entry.id, boost=base_boost * 1.1):
+                    if self.rehearse(entry.id, boost=base_boost * 1.1, now=now):
                         count += 1
                 elif entry.significance >= 0.35:
                     # Medium: standard boost
-                    if self.rehearse(entry.id, boost=base_boost):
+                    if self.rehearse(entry.id, boost=base_boost, now=now):
                         count += 1
                 # Below 0.35: skipped — well-calibrated significance judgments are trustworthy
             return count
@@ -1131,7 +1152,7 @@ class HierarchicalMneme:
         base_boost = boost if boost is not None else self._rehearsal_boost
         count = 0
         for entry in entries:
-            if self.rehearse(entry.id, boost=base_boost):
+            if self.rehearse(entry.id, boost=base_boost, now=now):
                 count += 1
         return count
 
@@ -1212,7 +1233,7 @@ class HierarchicalMneme:
         base_boost = boost if boost is not None else self._rehearsal_boost
         count = 0
         for entry in candidates:
-            if self.rehearse(entry.id, boost=base_boost):
+            if self.rehearse(entry.id, boost=base_boost, now=current_time):
                 count += 1
         return count
 

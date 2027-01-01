@@ -13,10 +13,11 @@ paradigm built from the framework's own API:
   C  blocking by rank       a stronger competitor demotes rivals only by taking
                             the top-k slots; their strength is untouched
   D  saturation             retrieval practice at strength 1.0 is a no-op
-  E  the clock confound     ``recall()`` stamps the wall clock into
-                            ``last_decayed``; on an injected clock (the way
-                            DEP-015's tests drive time) the accessed entry
-                            stops decaying entirely
+  E  the clock              ``recall(now=...)`` stamps the injected clock;
+                            the default still stamps the wall clock (DEP-023)
+  F  reconsolidation        a post-reminder store makes a new entry
+  G  practice on a driven clock: the RIF signature is still 0.0 and the
+                            accessed entry decays like its peers
 
 No production code is imported differently than a caller would; the only
 private access is ``_rewind``, which back-dates the decay anchors so a
@@ -204,25 +205,104 @@ def _cell_d() -> dict:
 
 
 def _cell_e() -> dict:
-    """The clock confound: recall() stamps the wall clock, not the probe's."""
+    """The clock: ``recall(now=...)`` honours the injected clock (DEP-023).
+
+    Both paths are measured: the default (no ``now``) still stamps the wall
+    clock — that is production behaviour and it is unchanged — while passing
+    ``now`` stamps the injected clock so an accessed entry decays alongside
+    its peers instead of stopping dead.
+    """
     t0 = 1000.0
+    access_boost = 0.03
+
+    # default path: no clock given -> wall time (documented, unchanged)
+    default = _study(items=3, now=t0)
+    default.consolidate(now=t0 + 3 * HOUR)
+    default.recall("fruit item0", max_results=1)
+    default_stamped = {e.content: e.last_decayed for e in default.episodic_memory}["fruit item0"]
+
+    # injected clock threaded through recall()
     mneme = _study(items=3, now=t0)
     mneme.consolidate(now=t0 + 3 * HOUR)
     before = _by_content(mneme)
-    mneme.recall("fruit item0", max_results=1)  # recall() takes no clock
+    mneme.recall("fruit item0", max_results=1, now=t0 + 3 * HOUR)
     stamped = {e.content: e.last_decayed for e in mneme.episodic_memory}
     mneme.consolidate(now=t0 + 4 * HOUR)
     after = _by_content(mneme)
+
+    accessed_before = before["fruit item0"]
+    peer_before = before["fruit item1"]
+    decay = after["fruit item1"] / peer_before  # what 1 h of decay does to a peer
+    expected_gap = (min(1.0, accessed_before + access_boost) - accessed_before) * decay
+    gap = after["fruit item0"] - after["fruit item1"]
     return {
         "injected_clock": t0 + 4 * HOUR,
         "wall_clock": round(time.time(), 3),
         "accessed_last_decayed": round(stamped["fruit item0"] or 0.0, 3),
-        "last_decayed_after_injected_clock": stamped["fruit item0"] is not None
-        and stamped["fruit item0"] > t0 + 4 * HOUR,
-        "accessed_strength_before": round(before["fruit item0"], 6),
+        "clock_honoured": stamped["fruit item0"] == t0 + 3 * HOUR,
+        "default_recall_stamps_wall_clock": bool(
+            default_stamped is not None and default_stamped > 1e8
+        ),
+        "accessed_strength_before": round(accessed_before, 6),
         "accessed_strength_after": round(after["fruit item0"], 6),
         "peer_strength_after": round(after["fruit item1"], 6),
-        "spurious_protection": round(after["fruit item0"] - after["fruit item1"], 6),
+        "peer_decay_factor": round(decay, 6),
+        "gap_accessed_minus_peer": round(gap, 12),
+        "boost_explained_gap": round(expected_gap, 12),
+        "spurious_protection": round(gap - expected_gap, 12) + 0.0,
+    }
+
+
+def _cell_g(items: int = 3, repeats: int = 6, delay: float = HOUR) -> dict:
+    """Retrieval practice on an injected clock: what is left after DEP-023.
+
+    The exit question of DEP-023: once ``recall(now=...)`` honours the clock,
+    does a fake-clock retrieval-practice paradigm still show protection that
+    the framework's own rules do not predict?  Every entry is carried from
+    study to test on the same driven clock, so no wall time leaks in.
+    """
+    t0 = 1000.0
+    mneme = _study(items=items, now=t0)
+    mneme.consolidate(now=t0 + 3 * HOUR)
+    before = _by_content(mneme)
+
+    for category in PRACTISED:
+        for _ in range(repeats):
+            mneme.recall(f"{category} item0", max_results=1, now=t0 + 3 * HOUR)
+    after_practice = _by_content(mneme)
+
+    mneme.consolidate(now=t0 + 4 * HOUR)
+    after = _by_content(mneme)
+
+    accessed = f"{PRACTISED[0]} item0"
+    decay = after[f"{PRACTISED[0]} item1"] / before[f"{PRACTISED[0]} item1"]
+    expected_gap = (
+        min(1.0, after_practice[accessed]) - after_practice[f"{PRACTISED[0]} item1"]
+    ) * decay
+    rp_minus = [
+        after[c] - before[c] * decay
+        for c in before
+        if c.split()[0] in PRACTISED and not c.endswith("item0")
+    ]
+    baseline = [
+        after[c] - before[c] * decay
+        for c in before
+        if c.split()[0] in BASELINE
+    ]
+    return {
+        "clock": t0 + 4 * HOUR,
+        "practice_clock": t0 + 3 * HOUR,
+        "peer_decay_factor": round(decay, 6),
+        "rp_minus_residual_after_decay": [round(d, 12) + 0.0 for d in rp_minus],
+        "baseline_residual_after_decay": [round(d, 12) + 0.0 for d in baseline],
+        "rp_minus_bit_identical": all(d == 0.0 for d in rp_minus),
+        "baseline_bit_identical": all(d == 0.0 for d in baseline),
+        "gap_accessed_minus_peer": round(after[accessed] - after[f"{PRACTISED[0]} item1"], 12),
+        "boost_explained_gap": round(expected_gap, 12),
+        "spurious_protection": round(
+            after[accessed] - after[f"{PRACTISED[0]} item1"] - expected_gap, 12
+        )
+        + 0.0,
     }
 
 
@@ -263,6 +343,7 @@ def main() -> None:
         "D_saturation": _cell_d(),
         "E_clock_confound": _cell_e(),
         "F_reconsolidation": _cell_f(),
+        "G_practice_on_driven_clock": _cell_g(),
     }
 
     if args.json:
@@ -293,13 +374,21 @@ def main() -> None:
           f"(access boost {d['access_boost']} clipped)")
     e = out["E_clock_confound"]
     print(f"E  clock: injected {e['injected_clock']:.0f}, accessed entry stamped "
-          f"{e['accessed_last_decayed']:.0f}")
+          f"{e['accessed_last_decayed']:.0f} (honoured={e['clock_honoured']}, "
+          f"default still wall={e['default_recall_stamps_wall_clock']})")
     print(f"   accessed {e['accessed_strength_before']} -> {e['accessed_strength_after']} "
-          f"vs peer {e['peer_strength_after']} (spurious protection {e['spurious_protection']:+.6f})")
+          f"vs peer {e['peer_strength_after']} (gap {e['gap_accessed_minus_peer']:+.6f}, "
+          f"boost explains {e['boost_explained_gap']:+.6f}, "
+          f"spurious {e['spurious_protection']:+.12f})")
     f = out["F_reconsolidation"]
     print(f"F  reconsolidation: entries {f['entries_before']} -> {f['entries_after']}, "
           f"new entry={f['new_entry_created']}, old trace merged={f['old_trace_merged_new_tokens']}, "
           f"intrusions={f['intrusions_in_old_trace']}")
+    g = out["G_practice_on_driven_clock"]
+    print(f"G  practice on a driven clock: Rp- residual {g['rp_minus_residual_after_decay']} "
+          f"bit-identical={g['rp_minus_bit_identical']}, gaps "
+          f"{g['gap_accessed_minus_peer']:+.6f} vs boost {g['boost_explained_gap']:+.6f}, "
+          f"spurious {g['spurious_protection']:+.12f}")
 
 
 if __name__ == "__main__":
