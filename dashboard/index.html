@@ -2493,6 +2493,59 @@
     </div>
     <div class="fleet-note" id="sdk-note"></div>
   </div>
+  <!-- CLI surface · developer front door (topic 4.3 / DEP-052..055) -->
+  <div class="panel panel-wide" id="cli-panel">
+    <div class="panel-title">CLI SURFACE · DEVELOPER FRONT DOOR
+      <span class="desc-badge" id="cli-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="cli-summary">
+      <span title="leaf commands decorated with @app.command / @cache_app.command (AST)">COMMANDS: <strong id="cli-commands">0</strong></span>
+      <span title="mounted Typer command groups (app.add_typer)">GROUPS: <strong id="cli-groups">--</strong></span>
+      <span title="positional arguments with help text / total">ARGUMENTS: <strong id="cli-args">--</strong></span>
+      <span title="options with help text / total">OPTIONS: <strong id="cli-opts">--</strong></span>
+      <span title="commands whose help text contains the word example">EXAMPLES: <strong id="cli-examples">0</strong></span>
+      <span title="total docstring help characters across leaf commands">HELP CHARS: <strong id="cli-helpchars">0</strong></span>
+      <span title="literal raise typer.Exit(N) codes in command bodies; 0 is implicit success and 2 is the usage error">EXIT CODES: <strong id="cli-exitcodes">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="cli-channel-summary">
+      <span title="commands that print json.dumps(...) to stdout via typer.echo (AST)">JSON STDOUT: <strong id="cli-jsoncmds">0</strong></span>
+      <span title="commands that print prose to stdout">PROSE STDOUT: <strong id="cli-prosecmds">0</strong></span>
+      <span title="commands that print both prose and JSON on stdout — a broken machine channel">MIXED STDOUT: <strong id="cli-mixed">0</strong></span>
+      <span title="commands that json.dumps to a file instead of stdout">JSON TO FILE: <strong id="cli-filejson">0</strong></span>
+      <span title="a declared --json / --format / --output option on any command">--JSON: <strong id="cli-jsonflag">--</strong></span>
+      <span title="a declared --quiet option">--QUIET: <strong id="cli-quietflag">--</strong></span>
+      <span title="a declared --dry-run option">--DRY-RUN: <strong id="cli-dryrunflag">--</strong></span>
+      <span title="root help epilog names a docs URL">DOCS URL: <strong id="cli-docsurl">--</strong></span>
+      <span title="root help epilog states the exit-code contract">EXIT TABLE: <strong id="cli-exittable">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="cli-docs-summary">
+      <span title="leaf commands mentioned as `isonome &lt;cmd&gt;` in README.md / 8">README MENTIONS: <strong id="cli-readme">--</strong></span>
+      <span title="leaf commands mentioned in PRD.md">PRD MENTIONS: <strong id="cli-prd">0</strong></span>
+      <span title="--help occurrences across tests/**, excluding test_cli_surface_probe.py">HELP ASSERTIONS: <strong id="cli-helpasserts">0</strong></span>
+      <span title="test functions in tests/test_cli.py">CLI TESTS: <strong id="cli-clitests">0</strong></span>
+      <span title="docs/ directories in the repo">DOCS DIRS: <strong id="cli-docsdirs">0</strong></span>
+      <span title="man pages (*.1) in the repo">MAN PAGES: <strong id="cli-man">0</strong></span>
+      <span title="pyproject version / isonome.__version__ and whether they skew">VERSION: <strong id="cli-version">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="cli-ext-summary">
+      <span title="[project.entry-points] groups other than console_scripts — a plugin extension surface">ENTRY-POINT GROUPS: <strong id="cli-epgroups">0</strong></span>
+      <span title="entry_points( calls inside the isonome package">DYNAMIC DISCOVERY: <strong id="cli-discovery">0</strong></span>
+      <span title="app.add_typer( call sites in cli.py">ADD_TYPER: <strong id="cli-addtyper">0</strong></span>
+      <span title="static @app.command / @cache_app.command decorators">DECORATORS: <strong id="cli-decorators">0</strong></span>
+      <span title="options whose help lists an `a | b | c` choice set, and how many of those are enforced by an Enum/Literal/Choice type">CHOICE OPTIONS: <strong id="cli-choices">--</strong></span>
+      <span title="stale isonome.egg-info in the checkout (shadows the installed distribution on repo-first sys.path)">EGG-INFO: <strong id="cli-egg">--</strong></span>
+      <span title="does --show-completion take a shell argument (Typer's implicit flag sniffs the parent process)">COMPLETION SHELL ARG: <strong id="cli-shellarg">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="cli-warning" style="display:none;"></div>
+    <div class="credit-flags" id="cli-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="cli-table">
+        <thead id="cli-thead"></thead>
+        <tbody id="cli-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="cli-note"></div>
+  </div>
   <!-- Arbitration · shared-axis collision (direction 11 / DEP-048..051) -->
   <div class="panel panel-wide" id="arb-panel">
     <div class="panel-title">ARBITRATION · SHARED-AXIS COLLISION
@@ -3002,6 +3055,7 @@ function render(state) {
   renderAuthority(state);
   renderCredit(state);
   renderSdkSurface(state);
+  renderCliSurface(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -5693,6 +5747,198 @@ function renderSdkSurface(state) {
     "never block; imports inside a function body are deferred \u2014 the shape DEP-044 used to " +
     "take torch off module scope. The subprocess counterpart is " +
     "examples/sdk_surface_probe.py cell B (13/13 importable on the declared install).";
+}
+
+function renderCliSurface(state) {
+  const s = state && state.cli_surface;
+  const badge = document.getElementById("cli-badge");
+  const warn = document.getElementById("cli-warning");
+  const flagsEl = document.getElementById("cli-flags");
+  const note = document.getElementById("cli-note");
+  const thead = document.getElementById("cli-thead");
+  const tbody = document.getElementById("cli-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const zero = () => {
+    for (const id of ["cli-commands", "cli-groups", "cli-args", "cli-opts",
+                      "cli-examples", "cli-helpchars", "cli-exitcodes",
+                      "cli-jsoncmds", "cli-prosecmds", "cli-mixed", "cli-filejson",
+                      "cli-jsonflag", "cli-quietflag", "cli-dryrunflag",
+                      "cli-docsurl", "cli-exittable", "cli-readme", "cli-prd",
+                      "cli-helpasserts", "cli-clitests", "cli-docsdirs", "cli-man",
+                      "cli-version", "cli-epgroups", "cli-discovery", "cli-addtyper",
+                      "cli-decorators", "cli-choices", "cli-egg", "cli-shellarg"]) {
+      put(id, "--");
+    }
+  };
+
+  if (!s || !s.available) {
+    badge.textContent = s ? "NO SOURCE TREE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = s ? "No isonome/cli.py at this root."
+                         : "No cli_surface block in this tick.";
+    return;
+  }
+
+  const root = s.root_surface || {};
+  const io = s.io || {};
+  const docs = s.docs || {};
+  const ext = s.extension || {};
+  const ver = s.versions || {};
+  const flags = s.flags || {};
+  const cmds = s.commands || [];
+  const n = s.command_count || 0;
+  const argMissing = s.arguments_missing_help || [];
+  const optMissing = s.options_missing_help || [];
+  const undoc = argMissing.length + optMissing.length;
+  const totalParams = (s.arguments_total || 0) + (s.options_total || 0);
+
+  put("cli-commands", n);
+  put("cli-groups", (s.groups || []).length ? (s.groups || []).join(", ") : "none");
+  put("cli-args", (s.arguments_documented || 0) + "/" + (s.arguments_total || 0));
+  put("cli-opts", (s.options_documented || 0) + "/" + (s.options_total || 0));
+  put("cli-examples", s.commands_with_examples || 0);
+  put("cli-helpchars", s.help_chars_total || 0);
+  const exitCodes = s.exit_code_literals || [];
+  put("cli-exitcodes", exitCodes.length ? exitCodes.join(" / ") : "none");
+
+  put("cli-jsoncmds", io.commands_emitting_json_on_stdout_count || 0);
+  put("cli-prosecmds", io.commands_echoing_text_on_stdout_count || 0);
+  put("cli-mixed", (io.commands_mixing_prose_and_json_on_stdout || []).length);
+  put("cli-filejson", (io.commands_writing_json_to_a_file || []).length);
+  put("cli-jsonflag", root.json_flag ? "YES" : "NO");
+  put("cli-quietflag", root.quiet_flag ? "YES" : "NO");
+  put("cli-dryrunflag", root.dry_run_flag ? "YES" : "NO");
+  put("cli-docsurl", root.help_has_docs_url ? "YES" : "NO");
+  put("cli-exittable", root.help_mentions_exit_codes ? "YES" : "NO");
+
+  put("cli-readme", (docs.readme_mention_total || 0) + "/" + n);
+  put("cli-prd", docs.prd_mention_total || 0);
+  put("cli-helpasserts", docs.tests_asserting_help_text || 0);
+  put("cli-clitests", docs.cli_test_functions || 0);
+  put("cli-docsdirs", (docs.docs_directories || []).length);
+  put("cli-man", (docs.man_page_files || []).length);
+  const vp = ver.pyproject_version || "--";
+  const vpkg = ver.package_version || "--";
+  put("cli-version", vp === vpkg ? (vp + " = " + vpkg) : (vp + " vs " + vpkg));
+
+  put("cli-epgroups", (ext.entry_point_groups || []).length);
+  put("cli-discovery", ext.dynamic_discovery_calls_in_package || 0);
+  put("cli-addtyper", ext.add_typer_call_sites || 0);
+  put("cli-decorators", ext.static_command_decorators || 0);
+  const choiceOpts = ext.choice_valued_options || [];
+  const enforcedCount = choiceOpts.filter(function(c) { return c.enforced; }).length;
+  put("cli-choices", choiceOpts.length
+    ? choiceOpts.length + " (" + enforcedCount + " enforced)" : "0");
+  put("cli-egg", ext.checkout_shadow_egg_info_present
+    ? (ext.checkout_shadow_egg_info_version || "present") : "none");
+  put("cli-shellarg", root.completion_shell_argument ? "YES" : "NO");
+
+  if (undoc > 0) {
+    badge.textContent = n + " CMDS \u00b7 " + undoc + " UNDOC";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = n + " CMDS \u00b7 DOCUMENTED";
+    badge.className = "desc-badge";
+  }
+
+  const flagDefs = [
+    ["dep052", "DEP-052 \u00b7 --version / VERSION LITERALS"],
+    ["dep053", "DEP-053 \u00b7 NO MACHINE CHANNEL"],
+    ["dep054", "DEP-054 \u00b7 HELP IS NOT THE CONTRACT"],
+    ["dep055", "DEP-055 \u00b7 PLUGINS / EGG-INFO SHADOW"],
+  ];
+  flagsEl.innerHTML = flagDefs.map(function(pair) {
+    const active = !!flags[pair[0]];
+    return '<span class="credit-flag ' + (active ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (active ? "" : "CLEAR \u00b7 ") + pair[1] + "</span>";
+  }).join("");
+
+  const warnings = [];
+  if (flags.dep052) {
+    warnings.push("VERSION (DEP-052): " + (root.version_flag ? "root has --version" :
+      "root has no --version option") + " and version literals " + vp + " / " + vpkg +
+      (ver.version_skew ? " skew." : "."));
+  }
+  if (flags.dep053) {
+    warnings.push("MACHINE CHANNEL (DEP-053): " +
+      (io.commands_emitting_json_on_stdout || []).length + " of " + n +
+      " commands emit JSON on stdout (" + (io.commands_emitting_json_on_stdout || []).join(", ") +
+      ") by convention, not by flag; " + (io.commands_echoing_text_on_stdout || []).length +
+      " emit prose; " + (io.commands_mixing_prose_and_json_on_stdout || []).length +
+      " mix both; no --json / --format / --output option is declared.");
+  }
+  if (flags.dep054) {
+    warnings.push("HELP (DEP-054): " + undoc + " of " + totalParams +
+      " parameters undocumented (" + argMissing.length + " args, " + optMissing.length +
+      " options), " + (s.commands_with_examples || 0) + " command example(s); " +
+      (choiceOpts.length - enforcedCount) + " choice option(s) list alternatives in a " +
+      "help string while the annotation is a plain str.");
+  }
+  if (flags.dep055) {
+    warnings.push("EXTENSION (DEP-055): " + (ext.entry_point_groups || []).length +
+      " entry-point group(s) besides console_scripts, " +
+      (ext.dynamic_discovery_calls_in_package || 0) + " dynamic discovery call(s)" +
+      (ext.checkout_shadow_egg_info_present ? "; stale isonome.egg-info " +
+        (ext.checkout_shadow_egg_info_version || "?") + " shadows " + vp + " on repo-first sys.path" : "") + ".");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th title=\"leaf command path\">Command</th>" +
+    "<th title=\"docstring help characters\">Help</th>" +
+    "<th title=\"documented arguments / total\">Args</th>" +
+    "<th title=\"documented options / total\">Options</th>" +
+    "<th title=\"what the command prints on stdout (AST typer.echo accounting)\">Channel</th>" +
+    "<th title=\"literal raise typer.Exit(N) codes in the body\">Exit</th>" +
+    "<th title=\"help text contains the word example\">Example</th>" +
+    "</tr>";
+
+  if (!cmds.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="credit-dim">No commands measured.</td></tr>';
+  } else {
+    tbody.innerHTML = cmds.map(function(c) {
+      const c_io = c.io || {};
+      const mixed = (c_io.json_stdout || 0) > 0 && (c_io.text_stdout || 0) > 0;
+      let channel = "PROSE";
+      let cls = "credit-dim";
+      if (mixed) { channel = "MIXED"; cls = "credit-bad"; }
+      else if ((c_io.json_stdout || 0) > 0) { channel = "JSON"; cls = "credit-ok"; }
+      else if ((c_io.json_dumps || 0) > 0) { channel = "FILE JSON"; }
+      const hasExample = (c.help || "").toLowerCase().indexOf("example") >= 0;
+      return "<tr>" +
+        "<td>" + escapeHtml(c.path) + "</td>" +
+        '<td class="' + (c.help_chars ? "credit-dim" : "credit-bad") + '">' + (c.help_chars || 0) + "</td>" +
+        '<td class="' + (c.args_total ? "" : "credit-dim") + '">' +
+          c.args_documented + "/" + c.args_total + "</td>" +
+        "<td>" + c.options_documented + "/" + c.options_total + "</td>" +
+        '<td class="' + cls + '">' + channel + "</td>" +
+        '<td class="credit-dim">' + ((c.exit_codes || []).join(",") || "\u2014") + "</td>" +
+        '<td class="' + (hasExample ? "credit-ok" : "credit-dim") + '">' +
+          (hasExample ? "YES" : "\u2014") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  note.textContent = "Static AST read of isonome/cli.py plus README/PRD/tests: the command " +
+    "tree, per-parameter help coverage, stdout channel per command, exit-code literals, " +
+    "discoverability and extension surface. No import, no subprocess \u2014 numbers can " +
+    "falsify themselves when a command or doc line lands. The subprocess counterpart is " +
+    "examples/cli_surface_probe.py cells A..H (help lengths at COLUMNS=100, exit streams, " +
+    "live cache runs, completion protocol, startup latency).";
 }
 
 function renderArbitration(state) {

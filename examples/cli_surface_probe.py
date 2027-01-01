@@ -613,8 +613,11 @@ def docs_cell() -> dict[str, Any]:
     help_assertions = 0
     cli_test_defs = 0
     for path in (REPO / "tests").rglob("test_*.py"):
-        if path.name == "test_cli_surface_probe.py":
-            continue  # this probe's own pins are not evidence about the suite
+        if path.name.startswith("test_cli_surface"):
+            # this probe's own pins (and any consumer panel's tests, which pin
+            # the same numbers) are not evidence about the suite: a suite-wide
+            # count must not include the artefacts doing the counting
+            continue
         text = path.read_text(encoding="utf-8")
         help_assertions += text.count("--help")
         if path.name == "test_cli.py":

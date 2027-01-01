@@ -1388,6 +1388,40 @@ def _sdk_surface_state(refresh: bool = False) -> dict[str, Any]:
     return res
 
 
+# ── CLI surface · developer front door (topic 4.3, DEP-052..055) ──
+#
+# Research topic 4.3 measured the `isonome` command line as a contract: 8 leaf
+# commands / 9 args / 27 options, 7 args + 8 options undocumented, 0 examples,
+# 3 of 8 commands emit JSON on stdout with no --json flag, 5 failure kinds share
+# exit code 1, completion comes from one script for four shells and `python -m`
+# emits an invalid env-var name, and no plugin group exists while a stale
+# isonome.egg-info shadows the installed dist.  Iteration-060 resolved DEP-052
+# (an eager root `--version` callback, `__version__` == pyproject, an exit-code
+# epilog + docs URL, a README CLI section from the live tree).  The remaining
+# flags are DEP-053 (no declared machine channel), DEP-054 (help is not the
+# contract: undocumented params, no examples, a `ros2 | mqtt | serial | http`
+# choice set on a plain str) and DEP-055 (no entry-point group; egg-info
+# 0.1.0 still shadows 0.2.0 on repo-first sys.path).
+#
+# Static, read-only, cached per process root (dashboard/cli_surface.py).
+
+_CLI_SURFACE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _cli_surface_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static CLI-surface measurement of the project root."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _CLI_SURFACE_CACHE:
+        return _CLI_SURFACE_CACHE[key]
+    try:
+        from dashboard.cli_surface import analyze as analyze_cli
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from cli_surface import analyze as analyze_cli  # type: ignore[no-redef]
+    res = analyze_cli(_PROJECT_ROOT)
+    _CLI_SURFACE_CACHE[key] = res
+    return res
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2111,6 +2145,13 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         sdk_surface = None
 
+    # CLI surface (topic 4.3 / DEP-052..055): static command tree, help
+    # coverage, machine channel, discoverability, extension.  Read-only.
+    try:
+        cli_surface = _cli_surface_state()
+    except Exception:
+        cli_surface = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2308,6 +2349,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "authority": authority,
         "credit": credit,
         "sdk_surface": sdk_surface,
+        "cli_surface": cli_surface,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
