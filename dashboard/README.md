@@ -10,6 +10,10 @@ python -m dashboard.server --port 8420 --tick-interval 1.0
 
 # Fleet view off (single agent only)
 python -m dashboard.server --port 8420 --fleet-size 0
+
+# Attach a default band safety filter to the live agent so the BAND FILTER
+# section shows live counters (off by default, as in the framework)
+python -m dashboard.server --port 8420 --fleet-size 0 --attach-safety-filter
 ```
 
 The server always wraps a real `IsonomeAgent` and drives it with synthetic
@@ -40,11 +44,13 @@ Semicircular gauge showing RMS drift across all axes. Color-coded:
 The one safety property the open-loop equilibrium map actually has is
 boundedness, and it comes from the clamp in `TensionAxis.adjust`
 (`p ← clip(p + (1-d)·s·c)`), not from any restoring term: the map is a
-saturating integrator, `V = ½Σp²` has indefinite ΔV, and the event log has no
-CLIPPED member (`TensionEventType` carries FEEDBACK_APPLIED, DEFAULT_ADJUSTED,
-OSCILLATION_DETECTED, COOLDOWN_APPLIED, CONVERGENCE_SHIFTED, RESET). So a
-clamped step is invisible in the framework payload; the dashboard measures it
-itself.
+saturating integrator and `V = ½Σp²` has indefinite ΔV. When this panel was
+written the event log had no CLIPPED member; iter-044 added
+`TensionEventType.CLIPPED` + a read-only `EnvelopeAudit`, so the panel's
+`CLIPPED EVENT TYPE` cell is now a runtime check over the enum (it reads
+`PRESENT`) rather than the hard-coded absence it reported before. The
+dashboard still counts bindings itself so its numbers survive a disabled or
+evicted log.
 
 - **How it is measured**: `dashboard.server.SafetyEnvelopeProbe` wraps
   `EquilibriumEngine._step_axis` (the single feedback-step choke point
@@ -55,7 +61,8 @@ itself.
   such in the panel note.
 - **Summary row**: ticks observed, steps, bindings and clip rate, mean wall
   occupancy, axes on the wall now, DEP-018 damping state, max effective boost,
-  and `CLIPPED EVENT TYPE: ABSENT` (a runtime check over `TensionEventType`).
+  and `CLIPPED EVENT TYPE` (a runtime check over `TensionEventType`; reads
+  `PRESENT` since iter-044).
 - **Per-axis table**: position with the clamp walls marked (the mark turns red
   on the wall), clip rate, wall occupancy, configured base damping, stored
   `axis.damping`, effective damping, boost, and a `LATCH OK` / `LATCHED` cell.
@@ -75,7 +82,42 @@ itself.
   reports positions and the damping check, with `observed: false`, a
   `NO PROBE ATTACHED` warning and `--` for the rates.
 
-State block: `state["safety_envelope"]` in `GET /api/state`.
+#### Band filter section (DEP-020 P3 / iter-045)
+Iteration-045 added `TensionSafetyFilter` (band `|p - p*| <= band` intersected
+with `axis.clip`; `project` scales a step to the bound, `reject` drops the
+feedback), the engine counters `filter_steps` / `filter_interventions`,
+`TensionEventType.FILTERED` (delta = keep fraction) and persistence. The
+section is part of the same panel and reports the framework's own state — not a
+dashboard probe:
+
+- **Off by default**: an `IsonomeAgent` tick does not attach a filter, so the
+  live fixture reads `ATTACHED: NO`, badge `NOT ATTACHED`, and the note says
+  this is the normal reading. Use `--attach-safety-filter` on the server to
+  attach a band-0.8 `project` filter to the live agent, or
+  `engine.attach_safety_filter(TensionSafetyFilter(...))`.
+- **Summary row**: attached, band, mode, `filter_steps`,
+  `filter_interventions` and rate (the engine's own counters), axes out of band
+  now, axes on the band edge now, and `FILTERED EVENT TYPE` (runtime check over
+  the enum — `PRESENT`). A detached filter with counters left reads
+  `DETACHED (COUNTERS LEFT)`.
+- **Per-axis table**: position track with the band bounds marked (amber walls;
+  the mark turns red outside the band), band low/high, in-band, edge margin
+  `min(p - low, high - p)`, and whether `axis.clip` is the effective bound
+  (band wider than clip on `divergent_convergent` and `autonomy_safety` at
+  band 0.8).
+- **Bounds steps, not states**: an axis outside the band raises an
+  `OUTSIDE THE BAND` warning, not a violation — the filter only refuses further
+  outward steps. An axis on the bound raises `ON THE BAND EDGE`.
+- **Honest zeros**: the registered band-0.8 run at a `U(-0.5,0.5)` per-axis
+  load intervened on 13.33% of steps with an axis on the band edge on 68.4% of
+  ticks (a wall, not a restoring term) and 0 band violations; at amp 0.05 the
+  rate is 0.14% and the live ±0.15 gaussian fixture sits well inside the band,
+  so `0` here means "not binding at this load", not "inert".
+
+State block: `state["safety_envelope"]`, with the band filter at
+`state["safety_envelope"]["filter"]` (`attached`, `band`, `mode`, `steps`,
+`interventions`, `intervention_rate`, `filtered_event_type`,
+`axes_out_of_band`, `axes_on_band_edge`, `clip_limited_axes`, `axes`).
 
 ### 🏛 Pillar Activity
 Per-pillar cards showing axis counts, stress levels, oscillation warnings,
