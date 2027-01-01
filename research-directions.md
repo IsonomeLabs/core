@@ -32,12 +32,24 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-12. **Cache coherence between the calibration caches and the live calibrator** —
-    `UnifiedCalibrationCache` / `CalibrationCache` have TTL, eviction and
-    certification filters that the live `ConfidenceCalibrator` does not share.
-    When the calibrator is fed outcomes in-process, what does the cache still
-    report (and for how long)? Which consumer trusts the cache rather than the
-    calibrator, and does a restart (direction 9) reset one but not the other?
+13. **Two retention regimes in the calibrator: all-time bins vs a 200-prediction
+    window** — `compute_ece()` / `compute_bias()` read `_bins` (never decayed);
+    `_predictions` is a `deque(maxlen=200)`; `adjust_weights()` is driven by the
+    all-time `bias`. After 5 failures then 250 successes the window holds only
+    successes while ECE is 0.030392 over all 255 pairs (direction 12, cell H).
+    What is the retention *law* the calibrator should have (time- and
+    evidence-dependent stability, as in direction 5), and does swapping the
+    estimator change the delegation gate's regime transitions (DEP-030)? Needs
+    the direction-12 P1 clock fix first, or it will measure the monotonic bug.
+
+14. **Who owns a cached certification once it is stale?** — direction 12
+    established there is no link between the pipeline's cache and the loop's
+    calibrator (DEP-056). A write-once revision (R1) and an `age_s` field (R5)
+    are prerequisites, but the open question is institutional: on disagreement
+    between a snapshot's `success_rate` and the calibrator's measured accuracy,
+    does the framework refresh (re-run calibration), pin (refuse to promote
+    until reviewed), or only report? Needs a decision, not a probe; a direction
+    only if a monitor (anytime-valid, per Farran 2026) is built first.
 
 ## Completed Research (continued)
 
@@ -233,6 +245,46 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   rule, per-offer disposition ∈ applied/superseded/clipped/filtered/
   cooldown_damped), an explicit `rule=` argument defaulting to **sum**, and a
   tick-windowed disagreement detector. Registers DEP-048..051.
+
+### 12. Cache Coherence Between the Calibration Caches and the Live Calibrator — 2027-01-01
+- **Findings**: research/cache-coherence-calibration.md
+- **Probe**: examples/cache_coherence_probe.py (9 cells, read-only, ~4.5 s) · 43 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Summary**: There is no coherence problem because there is no connection. Three
+  cache classes (`core.CalibrationCache`, `praxis.CalibrationCache`,
+  `core.UnifiedCalibrationCache`) share one digest (`sha256("topology:task:vla")`)
+  and compute three incompatible answers to "certified" — explicit flag (core),
+  nothing at all (praxis: 0 `certified_only` sites, stores uncertified packages),
+  inferred from a flat `sim_metrics["success_rate"] >= 0.99` (unified). The
+  unified cache is instantiated **0 times outside tests**; the praxis cache is
+  the only wired store (2 put sites: CLI + pipeline; 1 get site: CLI), and no
+  agent/pillar/equilibrium module reads any cache. Feeding the calibrator 400
+  outcomes (measured accuracy 0.70, ECE 0.25) moves **0 bytes** of the cache:
+  the manifest still says `success_rate 0.994, certified true` — a gap of
+  **0.294**, permanently (praxis has no TTL, no age field, no stats, no
+  invalidator). The pipeline writes the cache **regardless of certification**
+  (threshold 2.0 → uncertified artifact cached and returned), and a second `put`
+  on the same key overwrites `0.994` with an uncertified `0.62` in the same
+  directory — no version, no history, no event (DEP-058). `unified` has a shadow
+  `CertifiedPolicyPackage` class: a praxis package passes the wrong isinstance
+  branch and `get()` raises `AttributeError: 'CertifiedPolicyPackage' object has
+  no attribute 'is_expired'`; and the unified inference reads
+  `sim_metrics["success_rate"]` which the pipeline never writes (its keys are
+  `lighting` and `validation`), so a pipeline-certified artifact is classified
+  uncertified and `certified_only=True` misses it (DEP-057). The TTL that exists
+  is clocked on `time.monotonic` **and persisted**: a same-boot entry expires
+  correctly, but an entry stamped on a longer-lived boot loads with a future
+  `cached_at` (age **−50 000 s**) and never expires; core on-read expiry counts
+  a miss, not an eviction (DEP-059). Restart asymmetries: the cache survives on
+  disk (1 key) while the calibrator resets to 0 predictions / ECE 0.0 unless its
+  `to_dict()` snapshot is carried (CognitionPillar does, the delegation gate does
+  not — DEP-034); so the stale claim survives and the evidence that it is stale
+  dies. Also: the calibrator has two retention regimes (all-time bins vs a
+  200-prediction window), and the mock validator certifies a 0.0 success rate
+  when `threshold == 0.0` (`>=` with no floor). Proposes a read-only
+  `CoherenceReport` (age_s, measured_at in epoch seconds, evidence count,
+  revision), rules R1–R8, and DEP-056..059; roadmap P0–P4, no control writes
+  before P3. 8 sources.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
