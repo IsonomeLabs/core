@@ -1261,6 +1261,45 @@
 .sv-latch-bad { color: var(--accent-red); font-weight: 600; }
 .sv-latch-ok { color: var(--accent-green); }
 
+/* ── Authority · delegation reach (topic 2.4 / DEP-038..040) ────── */
+.auth-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px 0;
+}
+.auth-flag {
+  display: inline-block;
+  padding: 1px 6px;
+  font-size: 9px;
+  letter-spacing: 0.05em;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.auth-flag.auth-flag-active { border-color: var(--accent-red); color: var(--accent-red); }
+.auth-flag.auth-flag-clear { border-color: var(--accent-green); color: var(--accent-green); }
+.auth-state-delegated { color: var(--accent-green); font-weight: 600; }
+.auth-state-blocked { color: var(--accent-red); }
+.auth-state-execute { color: var(--text-bright); }
+.auth-cell-track {
+  display: inline-block;
+  width: 70px;
+  height: 6px;
+  background: #0a0a0a;
+  border: 1px solid var(--border);
+  vertical-align: middle;
+  margin-right: 6px;
+  position: relative;
+}
+.auth-cell-fill {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  left: 1px;
+  background: var(--accent-green);
+  opacity: 0.75;
+}
+
 /* ── Safety Envelope: band filter section (DEP-020 P3 / iter-045) ── */
 .sf-subtitle {
   margin-top: 14px;
@@ -2317,6 +2356,34 @@
     </div>
     <div class="deleg-records" id="deleg-records"></div>
   </div>
+  <!-- Authority · Delegation Reach (topic 2.4 / DEP-038..040) -->
+  <div class="panel panel-wide" id="auth-panel">
+    <div class="panel-title">AUTHORITY · DELEGATION REACH
+      <span class="desc-badge" id="auth-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="auth-summary">
+      <span>TOOLS: <strong id="auth-tools">0</strong></span>
+      <span>RISK CLASSES: <strong id="auth-risks">0</strong></span>
+      <span>GRID CELLS: <strong id="auth-cells">0</strong></span>
+      <span title="phase-1 risk gate: an action is blocked when risk/4 > tau, tau = 0.5 + 0.5 * autonomy_safety">TAU: <strong id="auth-tau">--</strong></span>
+      <span>AUTONOMY: <strong id="auth-autonomy">--</strong></span>
+      <span>MODE: <strong id="auth-mode">--</strong></span>
+      <span title="(tool x risk) cells the gate can currently delegate, predicted from its own shadow check">REACHABLE: <strong id="auth-reachable">0</strong></span>
+      <span>RECORDS: <strong id="auth-records">0</strong></span>
+      <span title="records naming the tool the delegate was authorised to use (DEP-039)">WITH TOOL: <strong id="auth-records-tool">0</strong></span>
+      <span title="DelegationRecord fields that describe the grant: tool, params, sink, scope, expiry, depth, delegator, holder, capability">GRANT FIELDS: <strong id="auth-grant">0</strong>/<strong id="auth-fields">0</strong></span>
+      <span title="occurrences of the token 'depth' in delegation.py — attenuation/recursion bound">DEPTH TOKENS: <strong id="auth-depth">0</strong></span>
+    </div>
+    <div class="fleet-warning" id="auth-warning" style="display:none;"></div>
+    <div class="auth-flags" id="auth-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="auth-table">
+        <thead id="auth-thead"></thead>
+        <tbody id="auth-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="auth-note"></div>
+  </div>
   <!-- Fleet View Panel (read-only, direction 4 / DEP-011) -->
   <div class="panel panel-wide" id="fleet-panel">
     <div class="panel-title">FLEET VIEW <span class="fleet-mode-badge" id="fleet-mode">OBSERVATION ONLY</span></div>
@@ -2788,6 +2855,7 @@ function render(state) {
   renderCalibration(state);
   renderMetacognition(state);
   renderDelegation(state);
+  renderAuthority(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
 }
@@ -4968,6 +5036,154 @@ function delegModeClass(mode) {
     case "UNDERCONFIDENT": return "deleg-mode-warn";
     default: return "deleg-mode-unknown";
   }
+}
+
+const AUTH_RISK_NAMES = ["TRIVIAL", "LOW", "MODERATE", "HIGH", "CRITICAL"];
+
+function authStateClass(st) {
+  if (st === "DELEGATED") return "auth-state-delegated";
+  if (st === "BLOCKED_RISK_GATE") return "auth-state-blocked";
+  return "auth-state-execute";
+}
+
+function renderAuthority(state) {
+  const auth = state && state.authority;
+  const badge = document.getElementById("auth-badge");
+  const warn = document.getElementById("auth-warning");
+  const flagsEl = document.getElementById("auth-flags");
+  const note = document.getElementById("auth-note");
+  const thead = document.getElementById("auth-thead");
+  const tbody = document.getElementById("auth-tbody");
+  const put = (id, v) => { document.getElementById(id).textContent = v; };
+
+  if (!auth) {
+    badge.textContent = "NO DATA";
+    badge.className = "desc-badge";
+    for (const id of ["auth-tools", "auth-risks", "auth-cells", "auth-records",
+                      "auth-records-tool", "auth-grant", "auth-fields", "auth-depth"]) {
+      put(id, "0");
+    }
+    put("auth-tau", "--");
+    put("auth-autonomy", "--");
+    put("auth-mode", "--");
+    put("auth-reachable", "0");
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = "No authority block in this tick.";
+    return;
+  }
+
+  const flags = auth.flags || {};
+  const toolCount = auth.tool_count !== undefined ? auth.tool_count : (auth.roster || []).length;
+  put("auth-tools", toolCount);
+  put("auth-risks", auth.risk_classes !== undefined ? auth.risk_classes : 5);
+  put("auth-cells", auth.grid_cells !== undefined ? auth.grid_cells : 0);
+  put("auth-mode", auth.mode || "--");
+  put("auth-records", auth.records !== undefined ? auth.records : 0);
+  put("auth-records-tool", auth.records_with_tool !== undefined ? auth.records_with_tool : 0);
+  put("auth-grant", auth.grant_field_count !== undefined ? auth.grant_field_count : 0);
+  put("auth-fields", auth.record_fields !== undefined ? auth.record_fields : 0);
+  put("auth-depth", auth.depth_tokens !== undefined ? auth.depth_tokens : 0);
+
+  if (!auth.available) {
+    badge.textContent = "NO GATE";
+    badge.className = "desc-badge";
+    put("auth-tau", "--");
+    put("auth-autonomy", "--");
+    put("auth-reachable", "0");
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = "No DelegationGate on this agent — the reachable set cannot be probed; " +
+      "roster and record-field counts are static facts.";
+    return;
+  }
+
+  const gridCells = auth.grid_cells || 0;
+  const reachable = auth.reachable_risk_classes || [];
+  put("auth-tau", Number(auth.tau || 0).toFixed(2));
+  put("auth-autonomy", (Number(auth.autonomy_safety || 0) >= 0 ? "+" : "") +
+    Number(auth.autonomy_safety || 0).toFixed(2));
+  put("auth-reachable", (auth.reachable_cells || 0) + "/" + gridCells);
+
+  if (flags.dep038) {
+    badge.textContent = "EMPTY SET";
+    badge.className = "desc-badge desc-over";
+  } else if (flags.dep039) {
+    badge.textContent = "GRANTLESS";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = "GRANTED";
+    badge.className = "desc-badge";
+  }
+
+  // Flag chips: DEP-038 reachable set, DEP-039 grant description, DEP-040 scope.
+  const flagDefs = [
+    ["dep038", "DEP-038 \u00b7 EMPTY REACHABLE SET"],
+    ["dep039", "DEP-039 \u00b7 GRANTLESS RECORD"],
+    ["dep040", "DEP-040 \u00b7 UNSCOPED ADAPTATION"],
+  ];
+  flagsEl.innerHTML = flagDefs.map(function(pair) {
+    const active = !!flags[pair[0]];
+    return '<span class="auth-flag ' + (active ? "auth-flag-active" : "auth-flag-clear") + '">' +
+      (active ? "" : "CLEAR \u00b7 ") + pair[1] + "</span>";
+  }).join("");
+
+  // Warnings: the reachable set is two scalar gates in series.
+  const warnings = [];
+  if (flags.dep038) {
+    warnings.push("EMPTY REACHABLE SET (DEP-038): phase 1 blocks risk/4 > tau = " +
+      Number(auth.tau || 0).toFixed(2) + " and phase 1.7 delegates only risk >= threshold, " +
+      "so no (tool x risk) cell can be delegated at this profile.");
+  }
+  if (flags.dep039) {
+    warnings.push("GRANT NOT DESCRIBED (DEP-039): 0 of " + (auth.record_fields || 0) +
+      " DelegationRecord fields name tool, sink, expiry or depth (" +
+      (auth.decision_field_count || 0) + " describe the decision procedure).");
+  }
+  if (flags.dep040) {
+    warnings.push("UNSCOPED ADAPTATION (DEP-040): the threshold adapts on outcomes whose " +
+      "risk class / tool it never reads.");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  thead.innerHTML = "<tr>" +
+    "<th>Risk class</th>" +
+    "<th title=\\\"gate.check() decision on a shadow gate: DELEGATED, EXECUTE, or BLOCKED by the phase-1 risk gate\\\">Gate</th>" +
+    "<th title=\\\"cells in this risk row the gate can delegate: tool_count when the gate delegates this class, else 0\\\">Cells reachable</th>" +
+    "<th>Share of grid</th>" +
+    "</tr>";
+
+  const byRisk = auth.by_risk || {};
+  tbody.innerHTML = Object.keys(byRisk).map(function(k) {
+    const r = parseInt(k, 10);
+    const st = byRisk[k];
+    const isDeleg = st === "DELEGATED";
+    const cells = isDeleg ? toolCount : 0;
+    const pct = gridCells ? (cells / gridCells) * 100 : 0;
+    const label = r >= 0 && r < AUTH_RISK_NAMES.length ? AUTH_RISK_NAMES[r] : ("R" + k);
+    return "<tr>" +
+      "<td>" + escapeHtml(label) + ' <span style="font-size:8px;color:var(--text-dim)">r=' + escapeHtml(String(k)) + "</span></td>" +
+      '<td class="' + authStateClass(st) + '">' + escapeHtml(String(st).replace(/_/g, " ")) + "</td>" +
+      "<td>" + cells + "/" + toolCount + "</td>" +
+      "<td>" + '<span class="auth-cell-track"><span class="auth-cell-fill" style="width:' +
+        Math.max(0, Math.min(100, pct)).toFixed(1) + '%"></span></span>' + pct.toFixed(0) + "%</td>" +
+      "</tr>";
+  }).join("");
+
+  note.textContent = "Reachable set is the dashboard's prediction: gate.check() on a shallow shadow " +
+    "with records cleared, so the live gate's counters and records do not move. " +
+    "Measured counterpart: examples/authority_bitmask_probe.py cells F/G. " +
+    "Reachable risk classes: " + (reachable.length ? reachable.join(", ") : "none") + ".";
 }
 
 function renderDelegation(state) {

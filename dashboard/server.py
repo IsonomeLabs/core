@@ -51,6 +51,7 @@ SIM_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 from isonome.agent import IsonomeAgent
 from isonome.cognition.pillar import CognitionPillar
 from isonome.praxis.pillar import PraxisPillar
+from isonome.praxis.orchestrator import Action, ActionRisk
 from isonome.mneme.pillar import MnemePillar
 from isonome.equilibrium.velocity import TensionVelocityTracker
 from isonome.equilibrium.event_log import TensionEventLog, TensionEventType
@@ -950,6 +951,143 @@ def _filter_attribution(
     }
 
 
+# ── Authority: what a delegation can carry (topic 2.4, DEP-038..040) ─────
+#
+# The research (content/multi-agent/adaptive-bitmask-capability.md) measured
+# three things about the delegation channel that no panel showed:
+#
+#   DEP-038  the reachable set — which (tool, risk) cells can be delegated at
+#            all.  Two scalar gates sit in series: phase 1 blocks risk/4 > tau
+#            (tau = 0.5 + 0.5 * autonomy_safety) and phase 1.7 delegates only
+#            risk >= threshold, so at the default profile the set is EMPTY.
+#   DEP-039  the record describes the decision procedure, not the grant:
+#            12 fields, 0 naming the tool / sink / expiry / depth.
+#   DEP-040  the threshold adapts on outcomes whose scope it never reads
+#            (20 successes at a risk class the gate never delegates move it).
+#
+# Everything here is a read: the reachable set is computed by calling the
+# gate's own check() on a shallow shadow (record list replaced) so the live
+# gate's counters and records do not move; the roster and the grant-field
+# counts are static facts read once and cached.
+#
+# The reachable-set arithmetic is the dashboard's *prediction*; the framework's
+# probe (examples/authority_bitmask_probe.py cells F/G) is the measurement.
+# tests/dashboard/test_authority_viz.py pins them against each other.
+
+_AUTHORITY_CACHE: dict[str, Any] | None = None
+
+
+def _authority_static() -> dict[str, Any]:
+    """Static facts about the authority surface (roster + grant fields)."""
+    global _AUTHORITY_CACHE
+    if _AUTHORITY_CACHE is not None:
+        return _AUTHORITY_CACHE
+    import dataclasses as _dc
+    import re as _re
+
+    import isonome.cognition.reasoning as _reasoning
+    import isonome.praxis.delegation as _deleg
+
+    rsrc = Path(_reasoning.__file__).read_text()
+    start = rsrc.index("def _infer_tool")
+    end = rsrc.index("def _collapse_into_plans")
+    tools = sorted(set(_re.findall(r'return "([a-z_]+)"', rsrc[start:end])))
+
+    dsrc = Path(_deleg.__file__).read_text()
+    fields = [f.name for f in _dc.fields(_deleg.DelegationRecord)]
+    grant = [
+        f for f in fields
+        if _re.search(r"(tool|param|sink|scope|expir|depth|delegator|holder|capab|allow|object)", f)
+    ]
+    procedure = [
+        f for f in fields
+        if _re.search(r"(ece|bias|mode|reason|weak|escalat|decision)", f)
+    ]
+    adapt = dsrc[dsrc.index("def _adapt_threshold"): dsrc.index("def delegation_accuracy")]
+    _AUTHORITY_CACHE = {
+        "tools": tools,
+        "tool_count": len(tools),
+        "risk_classes": 5,
+        "grid_cells": len(tools) * 5,
+        "record_fields": len(fields),
+        "grant_fields": grant,
+        "grant_field_count": len(grant),
+        "decision_field_count": len(procedure),
+        "depth_tokens": len(_re.findall(r"\\bdepth\\b", dsrc)),
+        "adapt_reads_outcome_scope": any(
+            tok in adapt for tok in ("action_risk", "delegated_mode", "action_id", "tool")
+        ),
+    }
+    return _AUTHORITY_CACHE
+
+
+def _authority_state(agent: IsonomeAgent, gate: Any) -> dict[str, Any]:
+    """Read-only authority picture for one agent: reachable set + grant coverage."""
+    import copy as _copy
+
+    facts = _authority_static()
+    static_flags = {
+        "dep038": True,
+        "dep039": facts["grant_field_count"] == 0,
+        "dep040": not facts["adapt_reads_outcome_scope"],
+    }
+    out: dict[str, Any] = {
+        "available": False,
+        "roster": facts["tools"],
+        "flags": static_flags,
+        **facts,
+    }
+    if gate is None or not hasattr(gate, "check"):
+        return out
+    try:
+        engine = agent.engine
+        profile = {}
+        if engine is not None:
+            profile = dict(engine.get_behavior_profile())
+        autonomy = float(profile.get("autonomy_safety", 0.0))
+        tau = 0.5 + 0.5 * autonomy
+
+        shadow = _copy.copy(gate)
+        shadow._records = []
+        by_risk: dict[str, str] = {}
+        for r in range(5):
+            try:
+                action = Action(description="authority probe", tool_name="probe",
+                                risk=ActionRisk(r))
+                decision = shadow.check(action)
+                delegates = getattr(decision, "name", "") == "DELEGATE"
+            except Exception:
+                delegates = False
+            if (r / 4.0) > tau:
+                by_risk[str(r)] = "BLOCKED_RISK_GATE"
+            elif delegates:
+                by_risk[str(r)] = "DELEGATED"
+            else:
+                by_risk[str(r)] = "EXECUTE"
+
+        reachable = [int(r) for r, v in by_risk.items() if v == "DELEGATED"]
+        records = list(getattr(gate, "records", ()) or ())
+        out.update({
+            "available": True,
+            "autonomy_safety": round(autonomy, 4),
+            "tau": round(tau, 4),
+            "mode": gate.compute_mode().name if hasattr(gate, "compute_mode") else "UNKNOWN",
+            "by_risk": by_risk,
+            "reachable_risk_classes": reachable,
+            "reachable_cells": len(reachable) * facts["tool_count"],
+            "records": len(records),
+            "records_with_tool": sum(1 for rec in records if getattr(rec, "tool_name", "")),
+            "flags": {
+                "dep038": len(reachable) == 0,
+                "dep039": facts["grant_field_count"] == 0,
+                "dep040": not facts["adapt_reads_outcome_scope"],
+            },
+        })
+    except Exception:
+        pass
+    return out
+
+
 def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     """Extract all dashboard-relevant state from a live agent."""
     engine = agent.engine
@@ -1286,6 +1424,10 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         except Exception:
             delegation = None
 
+    # Authority surface (topic 2.4 / DEP-038..040): reachable delegation set,
+    # grant-field coverage, evidence-scope.  Read-only; see _authority_state.
+    authority = _authority_state(agent, gate)
+
     # Task type homeostasis
     tth = agent.task_type_homeostasis
     profiles = {}
@@ -1472,6 +1614,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "metacognition": metacognition,
         "meta_persistence": meta_persistence,
         "delegation": delegation,
+        "authority": authority,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
         "event_log": event_log_data,

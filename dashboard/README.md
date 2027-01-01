@@ -331,6 +331,50 @@ severity grading, plus the critical hairline fraction), and the most recent
 delegation records with timestamp, decision, risk, mode, weak dimensions and
 their per-dimension magnitude bars (iteration-036 `weak_dimension_scores`).
 
+### 🛡 Authority · Delegation Reach (topic 2.4 / DEP-038..040)
+
+What a delegation can actually carry. Research topic 2.4
+(`content/multi-agent/adaptive-bitmask-capability.md`) measured three things
+about the delegation channel that the DELEGATION GATE panel does not show:
+
+- **DEP-038 · the reachable set.** Two scalar gates sit in series: phase 1
+  blocks `risk/4 > tau` (`tau = 0.5 + 0.5 · autonomy_safety`) and phase 1.7
+  delegates only `risk >= threshold`. At the default profile the
+  (tool × risk) grid can be empty. The summary row reports `TOOLS`,
+  `RISK CLASSES`, `GRID CELLS`, `TAU`, `AUTONOMY`, `MODE` and `REACHABLE`
+  (cells the gate can delegate / grid cells); the table has one row per risk
+  class with the gate's decision (`EXECUTE`, `DELEGATED`,
+  `BLOCKED_RISK_GATE`), cells reachable in that row and its share of the
+  grid. The badge reads `EMPTY SET` when nothing is reachable, `GRANTLESS`
+  when the record has no grant fields, `GRANTED` otherwise.
+- **DEP-039 · the record describes the decision procedure.** Of the 12
+  `DelegationRecord` fields, 0 name the tool, params, sink, expiry, depth,
+  delegator or holder; 8 describe why the gate fired. The panel reports
+  `GRANT FIELDS: 0/12`, `RECORDS` / `WITH TOOL` (live records naming a
+  tool), and `DEPTH TOKENS` (`depth` occurrences in `delegation.py`).
+- **DEP-040 · unscoped adaptation.** `_adapt_threshold` never reads the
+  outcome's risk class or tool; 20 successes at a class the gate never
+  delegates still move the cutoff. Flag chip `DEP-040 · UNSCOPED ADAPTATION`.
+
+The reachable set is the dashboard's **prediction**: `_authority_state` calls
+`gate.check()` on a shallow shadow with its record list replaced, so the live
+gate's counters, records and threshold do not move. The framework probe
+(`examples/authority_bitmask_probe.py` cells F/G) is the measurement;
+`tests/dashboard/test_authority_viz.py` pins the two against each other on the
+zero-tick live agent, whose gate is the same OVERCONFIDENT / critical /
+threshold-1 configuration cell G constructs (reachable class LOW, 7 cells).
+The static facts (tool roster, record field count, adapt-scope scan) are read
+once from the package source and cached.
+
+State block: `state["authority"]` — `available`, `roster`, `tools`,
+`tool_count`, `risk_classes`, `grid_cells`, `record_fields`, `grant_fields`,
+`grant_field_count`, `decision_field_count`, `depth_tokens`,
+`adapt_reads_outcome_scope`, `autonomy_safety`, `tau`, `mode`, `by_risk`,
+`reachable_risk_classes`, `reachable_cells`, `records`, `records_with_tool`,
+`flags` (`dep038`, `dep039`, `dep040`). Without a gate the block still carries
+the static facts (`available: false`, `flags.dep038: true`) and the panel
+renders `NO GATE`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
