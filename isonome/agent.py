@@ -114,6 +114,9 @@ class IsonomeAgent:
         self._signals_sent: int = 0
         self._feedback_applied: int = 0
         self._tick_count: int = 0
+        # DEP-041: identity of the last execution report this agent credited.
+        # 0 = none consumed yet (and the id of a report with no identity).
+        self._last_consumed_report_id: int = 0
         self._task_queue: deque[Task] = deque()
 
         # Task-type adaptive homeostasis — learns tension default profiles
@@ -372,6 +375,13 @@ class IsonomeAgent:
         if report.actions_total == 0:
             return
 
+        # DEP-041: credit one outcome once. ``report_id`` is the orchestrator
+        # batch ordinal; 0 means "no identity" (hand-built report, legacy
+        # payload, or a stub without the field) and keeps the pre-fix
+        # behaviour — read and re-credit on every tick.
+        report_id = int(getattr(report, "report_id", 0) or 0)
+        if report_id != 0 and report_id == self._last_consumed_report_id:
+            return
         # ── Mechanism 1: Feed calibrator from execution outcomes ──
         calibrator = None
         if hasattr(cognition, "reasoning") and cognition.reasoning is not None:
@@ -443,6 +453,11 @@ class IsonomeAgent:
                 engine, task_type=self._current_task_type,
             )
 
+        # DEP-041: only now is this outcome fully credited (all three
+        # mechanisms ran) — stamp the identity so the next tick skips it.
+        if report_id != 0:
+            self._last_consumed_report_id = report_id
+
     # ── Serialization ──────────────────────────────────────────────
 
     def to_dict(self) -> dict[str, Any]:
@@ -478,6 +493,8 @@ class IsonomeAgent:
             "tick_count": self._tick_count,
             "signals_sent": self._signals_sent,
             "feedback_applied": self._feedback_applied,
+            # DEP-041: so a resume does not re-credit the last report.
+            "last_consumed_report_id": self._last_consumed_report_id,
         }
 
         # Serialize pillar states (each includes its own _pillar_config
@@ -588,6 +605,9 @@ class IsonomeAgent:
         agent._tick_count = int(data.get("tick_count", 0))
         agent._signals_sent = int(data.get("signals_sent", 0))
         agent._feedback_applied = int(data.get("feedback_applied", 0))
+        # DEP-041: payloads without the key consumed nothing yet (pre-fix
+        # writers re-credited the last report on restore).
+        agent._last_consumed_report_id = int(data.get("last_consumed_report_id", 0))
 
         # DEP-037: restore lifecycle. Payloads without the key (older writers)
         # keep the constructor default, ``created``.

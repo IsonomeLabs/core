@@ -7,10 +7,13 @@ at which tick, how many times, and against which prediction.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from examples.credit_assignment_probe import (
     clocks_cell,
+    identity_cell,
     label_cell,
     ledger_cell,
     ordering_cell,
@@ -49,6 +52,11 @@ def ledger() -> dict:
     return ledger_cell()
 
 
+@pytest.fixture(scope="module")
+def identity() -> dict:
+    return identity_cell()
+
+
 # ── A: ordering — the outcome and the set point move on different ticks ──
 
 
@@ -77,32 +85,44 @@ def test_calibrator_writes_on_the_exec_tick(ordering: dict) -> None:
 
 
 # ── B: replay — one outcome, K idle ticks ────────────────────────────────
+# DEP-041 (resolved): the report carries an identity, so one outcome is
+# credited once.  The pre-fix numbers (2 predictions + 1 task-type
+# observation per idle tick, 21x credit multiplier, clip at idle tick 55)
+# are pinned in tests/test_report_consumption.py legacy path, which drives a
+# report with ``report_id == 0``.
 
 
-def test_one_outcome_is_replayed_every_idle_tick(replay: dict) -> None:
-    assert replay["predictions_per_idle_tick"] == pytest.approx(2.0)
-    assert replay["tt_observations_per_idle_tick"] == pytest.approx(1.0)
-    assert replay["credit_multiplier"] == 21
-    assert replay["predictions_after_idle"] == 45
-    assert replay["tt_observations_after_idle"] == 21
+def test_one_outcome_is_credited_once_not_replayed(replay: dict) -> None:
+    assert replay["predictions_per_idle_tick"] == pytest.approx(0.0)
+    assert replay["tt_observations_per_idle_tick"] == pytest.approx(0.0)
+    assert replay["credit_multiplier"] == pytest.approx(1.0)
+    assert replay["channel_credit_multipliers"] == {
+        "default_adjustments": 1.0,
+        "calibrator_records": 1.0,
+        "task_type_observations": 1.0,
+    }
+    assert replay["predictions_after_idle"] == 5
+    assert replay["tt_observations_after_idle"] == 1
+    assert replay["report_id_after_exec"] == 1
 
 
-def test_set_points_drift_on_every_idle_tick(replay: dict) -> None:
+def test_set_points_hold_after_one_outcome(replay: dict) -> None:
     drift = replay["default_drift_total"]
-    assert drift["autonomy_safety"] == pytest.approx(0.18, abs=1e-6)
-    assert drift["verify_execute"] == pytest.approx(0.36, abs=1e-6)
-    assert drift["explore_exploit"] == pytest.approx(0.15, abs=1e-6)
+    assert drift["autonomy_safety"] == pytest.approx(0.0, abs=1e-6)
+    assert drift["verify_execute"] == pytest.approx(0.0, abs=1e-6)
+    assert drift["explore_exploit"] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_defaults_after_20_idle_ticks(replay: dict) -> None:
+    """The single execution-tick step: −0.400 → −0.391, 0 → 0.018, 0.1575."""
     d = replay["defaults_after_idle"]
-    assert d["autonomy_safety"] == pytest.approx(-0.211)
-    assert d["verify_execute"] == pytest.approx(0.378)
-    assert d["explore_exploit"] == pytest.approx(0.3075)
+    assert d["autonomy_safety"] == pytest.approx(-0.391)
+    assert d["verify_execute"] == pytest.approx(0.018)
+    assert d["explore_exploit"] == pytest.approx(0.1575)
 
 
-def test_one_success_drives_verify_execute_to_the_clip(replay: dict) -> None:
-    assert replay["idle_ticks_until_verify_execute_at_clip"] == 55
+def test_one_success_holds_verify_execute_short_of_the_clip(replay: dict) -> None:
+    assert replay["idle_ticks_until_verify_execute_at_clip"] is None
     assert replay["no_new_execution_during_replay"] is True
 
 
@@ -147,10 +167,15 @@ def test_the_honest_channel_has_no_production_emitter(label: dict) -> None:
 
 
 def test_cold_calibrator_never_learns_from_execution(label: dict) -> None:
-    """Execution only feeds a calibrator that already has predictions."""
+    """Execution only feeds a calibrator that already has predictions.
+
+    DEP-042 is still open: the gate ``total_predictions > 0`` means a cold
+    calibrator gets 0 predictions no matter how many batches run.  The default
+    no longer drifts because DEP-041 caps one outcome at one credit.
+    """
     cold = label["cold_start"]
     assert cold["calibrator_predictions_after_3_ticks"] == 0
-    assert cold["autonomy_default_after_3_ticks"] == pytest.approx(-0.373)
+    assert cold["autonomy_default_after_3_ticks"] == pytest.approx(-0.391)
 
 
 # ── D: clocks — feedback events, not ticks ───────────────────────────────
@@ -172,36 +197,81 @@ def test_cooldown_window_never_expires_on_silence(clocks: dict) -> None:
     assert c["multiplier_after_6_other_axis_events"] == pytest.approx(1.0)
 
 
-# ── E: task-type profile converges then un-converges on a moving target ──
+# ── E: task-type profile — one observation per outcome after DEP-041 ────
 
 
-def test_task_type_profile_converges_after_two_idle_ticks(tasktype: dict) -> None:
-    assert tasktype["observations_from_one_outcome"] == 41
-    assert tasktype["idle_tick_first_converged"] == 2
-    assert tasktype["idle_tick_unconverged_again"] == 13
+def test_task_type_profile_gets_one_observation_per_outcome(tasktype: dict) -> None:
+    assert tasktype["observations_from_one_outcome"] == 1
+    assert tasktype["observations_added_by_idle_ticks"] == 0
+    assert tasktype["idle_tick_first_converged"] is None
+    assert tasktype["idle_tick_unconverged_again"] is None
 
 
 def test_convergence_ratio_is_a_drift_meter(tasktype: dict) -> None:
+    """The ratio still tracks drift — it just has nothing to track now.
+
+    With one observation (DEP-041) the profile never leaves its starting
+    value, so the ratio is constant and the profile never converges.  The
+    drift-meter behaviour itself is pinned in
+    ``tests/test_report_consumption.py::test_convergence_ratio_rises_on_a_drifting_profile``
+    by feeding drifting defaults directly.
+    """
     rows = {r["tick"]: r for r in tasktype["rows"]}
-    assert rows[2]["convergence_ratio"] == pytest.approx(0.01139, abs=1e-5)
-    assert rows[2]["is_converged"] is True
-    assert rows[14]["convergence_ratio"] == pytest.approx(0.056949, abs=1e-5)
-    assert rows[14]["is_converged"] is False
-    assert rows[40]["convergence_ratio"] == pytest.approx(0.15566, abs=1e-4)
+    assert rows[2]["observations"] == 1
+    assert all(r["observations"] == 1 for r in tasktype["rows"])
+    # One observation has nothing to compare against: the ratio is +inf,
+    # i.e. "no drift measurable yet", and the profile never converges.
+    assert math.isinf(rows[40]["convergence_ratio"])
+    assert rows[40]["is_converged"] is False
 
 
 # ── F: ledger ────────────────────────────────────────────────────────────
 
 
-def test_ledger_shows_every_channel_repeating_each_tick(ledger: dict) -> None:
+def test_ledger_every_channel_is_idempotent(ledger: dict) -> None:
     ch = ledger["channels"]
     assert ch["default_adjustments"]["on_exec_tick"] == 3
-    assert ch["default_adjustments"]["per_idle_tick"] == pytest.approx(3.0)
-    assert ch["default_adjustments"]["after_idle"] == 63
+    assert ch["default_adjustments"]["per_idle_tick"] == pytest.approx(0.0)
+    assert ch["default_adjustments"]["after_idle"] == 3
     assert ch["calibrator_records"]["on_exec_tick"] == 2
-    assert ch["calibrator_records"]["per_idle_tick"] == pytest.approx(2.0)
-    assert ch["calibrator_records"]["after_idle"] == 42
+    assert ch["calibrator_records"]["per_idle_tick"] == pytest.approx(0.0)
+    assert ch["calibrator_records"]["after_idle"] == 2
     assert ch["task_type_observations"]["on_exec_tick"] == 1
-    assert ch["task_type_observations"]["per_idle_tick"] == pytest.approx(1.0)
-    assert ledger["idempotent_channels"] == 0
-    assert ledger["total_credit_multiplier"] == 21
+    assert ch["task_type_observations"]["per_idle_tick"] == pytest.approx(0.0)
+    assert ch["task_type_observations"]["after_idle"] == 1
+    assert ledger["idempotent_channels"] == 3
+    assert ledger["total_credit_multiplier"] == pytest.approx(1.0)
+
+
+# ── G: identity — one report, one credit ─────────────────────────────────
+
+
+def test_report_id_is_the_batch_ordinal(identity: dict) -> None:
+    assert identity["report_id_is_batch_ordinal"] is True
+    assert identity["report_ids"] == [1, 2]
+
+
+def test_second_batch_is_credited_again(identity: dict) -> None:
+    added = identity["second_batch_added"]
+    assert added["predictions"] == 2
+    assert added["tt_observations"] == 1
+    assert added["default_adjustments"] > 0
+
+
+def test_idle_ticks_credit_nothing(identity: dict) -> None:
+    assert identity["idle_replay_credits"] == {
+        "default_adjustments": 0, "predictions": 0, "tt_observations": 0,
+    }
+
+
+def test_restored_agent_does_not_recredit_the_last_report(identity: dict) -> None:
+    assert identity["resume_predictions_added"] == 0
+    assert identity["resume_tt_observations_added"] == 0
+    assert identity["restored_consumed_id"] == 2
+
+
+def test_report_without_identity_keeps_the_legacy_replay(identity: dict) -> None:
+    """``report_id == 0`` is "no identity" — the pre-fix path, by contract."""
+    assert identity["legacy_report_id_zero_predictions_after_1_tick"] == 5
+    assert identity["legacy_report_id_zero_predictions_after_6_ticks"] == 15
+    assert identity["legacy_replays"] is True

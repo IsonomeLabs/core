@@ -8,7 +8,7 @@ This probe asks the measurable question: *when one execution outcome lands in
 tick k, what credits it at which tick, how many times, and against which
 prediction?*
 
-Read-only.  Six cells:
+Read-only.  Seven cells:
 
   A ordering  — an execution in tick k: which tick moves the axis position,
                 which tick moves the set point, and what the snapshot
@@ -17,6 +17,7 @@ Read-only.  Six cells:
                 ExecutionReport is re-processed (calibrator records, set-point
                 shifts, task-type recordings), where the defaults end up and
                 how long until one success drives the set point to the clip.
+                After DEP-041 the credits are measured from counts and are 1×.
   C label     — the (predicted, actual) pairs the calibrator is given for a
                 batch: is the prediction the one the agent held *before* the
                 outcome, and what happened to the honest channel
@@ -29,6 +30,10 @@ Read-only.  Six cells:
                 flip back out of convergence.
   F ledger    — one outcome's credits per channel per tick, counted through
                 the tension event log.
+  G identity  — DEP-041: report ids are the batch ordinal, one report credits
+                once, a second batch credits again, a resume does not
+                re-credit, and a report with ``report_id == 0`` (no identity)
+                keeps the pre-fix replay.
 
 Usage:
     python examples/credit_assignment_probe.py --json
@@ -49,7 +54,7 @@ from isonome.cognition.reasoning import ConfidenceCalibrator
 from isonome.equilibrium import AdaptiveDampingController
 from isonome.equilibrium.cooldown import FeedbackCooldownManager
 from isonome.equilibrium.event_log import TensionEventType
-from isonome.praxis.orchestrator import Action, ActionRisk, RetryPolicy
+from isonome.praxis.orchestrator import Action, ActionRisk, ExecutionReport, RetryPolicy
 from isonome.praxis.pillar import PraxisPillar
 from isonome.types import Pillar, Signal, Task
 
@@ -173,9 +178,13 @@ def ordering_cell() -> dict[str, Any]:
 
 
 def replay_cell(idle_ticks: int = 20) -> dict[str, Any]:
-    agent, cognition, praxis = _agent(5)
+    agent, cognition, praxis = _agent(5, event_log=True)
     cal = cognition.reasoning.calibrator
     tt = agent.task_type_homeostasis
+    log = agent.engine.event_log
+
+    def _defaults_adjusted() -> int:
+        return log.count_by_type().get(TensionEventType.DEFAULT_ADJUSTED, 0)
 
     agent.submit_task(Task(description="analyze the logs and produce a report"))
     task_type = agent.current_task_type
@@ -187,6 +196,7 @@ def replay_cell(idle_ticks: int = 20) -> dict[str, Any]:
         "predictions": cal.total_predictions,
         "defaults": _defaults(agent),
         "tt_observations": prof.total_observations,
+        "default_adjustments": _defaults_adjusted(),
     }
     trajectory: list[dict[str, float]] = []
     for t in range(1, idle_ticks + 1):
@@ -205,6 +215,26 @@ def replay_cell(idle_ticks: int = 20) -> dict[str, Any]:
             ticks_to_clip = t
             break
 
+    # DEP-041: credits per channel after one outcome, measured (no formula).
+    # Every channel is credited on the execution tick; an idempotent channel
+    # adds nothing to idle ticks, so ``credit_multiplier`` is 1.0 when the
+    # consume check is in force and 1 + idle_ticks without it.
+    after_idle_credits = {
+        "default_adjustments": _defaults_adjusted(),
+        "calibrator_records": cal.total_predictions - 3,  # 3 seeded, not credits
+        "task_type_observations": prof.total_observations,
+    }
+    on_exec_credits = {
+        "default_adjustments": at_exec["default_adjustments"],
+        "calibrator_records": at_exec["predictions"] - 3,  # 3 seeded, not credits
+        "task_type_observations": at_exec["tt_observations"],
+    }
+    channel_multipliers = {
+        ch: (after_idle_credits[ch] / on_exec_credits[ch]
+             if on_exec_credits[ch] else 1.0)
+        for ch in after_idle_credits
+    }
+
     return {
         "task_type": task_type,
         "at_exec_tick": at_exec,
@@ -222,9 +252,13 @@ def replay_cell(idle_ticks: int = 20) -> dict[str, Any]:
             (prof.total_observations - at_exec["tt_observations"]) / idle_ticks
         ),
         "default_trajectory": trajectory,
-        "credit_multiplier": 1 + idle_ticks,
+        "credits_on_exec_tick": on_exec_credits,
+        "credits_after_idle": after_idle_credits,
+        "channel_credit_multipliers": channel_multipliers,
+        "credit_multiplier": max(channel_multipliers.values()),
         "idle_ticks_until_verify_execute_at_clip": ticks_to_clip,
         "no_new_execution_during_replay": praxis.last_report.actions_total == 5,
+        "report_id_after_exec": praxis.last_report.report_id,
     }
 
 
@@ -393,6 +427,7 @@ def tasktype_cell(idle_ticks: int = 40) -> dict[str, Any]:
     ttype = agent.current_task_type
     _fire(agent)
     agent.tick()
+    observations_at_exec = tt.get_profile(ttype).total_observations
 
     first_converged: int | None = None
     first_unconverged_again: int | None = None
@@ -416,7 +451,11 @@ def tasktype_cell(idle_ticks: int = 40) -> dict[str, Any]:
     return {
         "task_type": ttype,
         "observations_after_idle_ticks": prof.total_observations,
-        "observations_from_one_outcome": 1 + idle_ticks,
+        # DEP-041: measured, was the formula 1 + idle_ticks (41 with replay).
+        "observations_from_one_outcome": prof.total_observations,
+        "observations_added_by_idle_ticks": (
+            prof.total_observations - observations_at_exec
+        ),
         "idle_tick_first_converged": first_converged,
         "idle_tick_unconverged_again": first_unconverged_again,
         "rows": rows,
@@ -451,30 +490,124 @@ def ledger_cell(idle_ticks: int = 20) -> dict[str, Any]:
         agent.tick()
     after_idle = counts()
 
+    # Seed baseline: the probe records 3 predictions before any execution.
+    baseline = {"default_adjustments": 0, "predictions": 3, "tt_observations": 0}
+    channels = {
+        "default_adjustments": {
+            "on_exec_tick": after_exec["default_adjustments"] - baseline["default_adjustments"],
+            "after_idle": after_idle["default_adjustments"] - baseline["default_adjustments"],
+            "per_idle_tick": (after_idle["default_adjustments"]
+                              - after_exec["default_adjustments"]) / idle_ticks,
+        },
+        "calibrator_records": {
+            "on_exec_tick": after_exec["predictions"] - baseline["predictions"],
+            "after_idle": after_idle["predictions"] - baseline["predictions"],
+            "per_idle_tick": (after_idle["predictions"]
+                              - after_exec["predictions"]) / idle_ticks,
+        },
+        "task_type_observations": {
+            "on_exec_tick": after_exec["tt_observations"] - baseline["tt_observations"],
+            "after_idle": after_idle["tt_observations"] - baseline["tt_observations"],
+            "per_idle_tick": (after_idle["tt_observations"]
+                              - after_exec["tt_observations"]) / idle_ticks,
+        },
+    }
+    # DEP-041: both derived from the counts, not asserted.
+    idempotent = sum(1 for c in channels.values()
+                     if abs(c["per_idle_tick"]) < 1e-12 and c["on_exec_tick"] > 0)
+    multiplier = max(
+        (c["after_idle"] / c["on_exec_tick"]) for c in channels.values()
+        if c["on_exec_tick"]
+    )
+
     return {
         "idle_ticks": idle_ticks,
-        "channels": {
-            "default_adjustments": {
-                "on_exec_tick": after_exec["default_adjustments"],
-                "after_idle": after_idle["default_adjustments"],
-                "per_idle_tick": (after_idle["default_adjustments"]
-                                  - after_exec["default_adjustments"]) / idle_ticks,
-            },
-            "calibrator_records": {
-                "on_exec_tick": after_exec["predictions"] - 3,
-                "after_idle": after_idle["predictions"] - 3,
-                "per_idle_tick": (after_idle["predictions"]
-                                  - after_exec["predictions"]) / idle_ticks,
-            },
-            "task_type_observations": {
-                "on_exec_tick": after_exec["tt_observations"],
-                "after_idle": after_idle["tt_observations"],
-                "per_idle_tick": (after_idle["tt_observations"]
-                                  - after_exec["tt_observations"]) / idle_ticks,
-            },
-        },
-        "idempotent_channels": 0,
-        "total_credit_multiplier": 1 + idle_ticks,
+        "channels": channels,
+        "idempotent_channels": idempotent,
+        "total_credit_multiplier": round(multiplier, 6),
+    }
+
+
+# ── G: identity — one report, one credit (DEP-041) ───────────────────────
+
+
+def identity_cell() -> dict[str, Any]:
+    """The DEP-041 contract, measured.
+
+    ``report_id`` is the orchestrator batch ordinal.  One report credits once;
+    a second batch credits again; a restored agent does not re-credit the
+    report it already consumed; a report with ``report_id == 0`` (hand-built or
+    legacy, so no identity) keeps the pre-fix behaviour — re-credited on every
+    tick, which is what makes this cell a two-sided check rather than a
+    tautology.
+    """
+    agent, cognition, praxis = _agent(5, event_log=True)
+    tt = agent.task_type_homeostasis
+
+    def counts(a: IsonomeAgent, c: Any, t: Any, ttype: str) -> dict[str, int]:
+        return {
+            "default_adjustments": a.engine.event_log.count_by_type().get(
+                TensionEventType.DEFAULT_ADJUSTED, 0),
+            "predictions": c.reasoning.calibrator.total_predictions,
+            "tt_observations": t.get_profile(ttype).total_observations,
+        }
+
+    agent.submit_task(Task(description="analyze the logs and produce a report"))
+    _fire(agent)
+    agent.tick()
+    first_id = praxis.last_report.report_id
+    ttype = agent.current_task_type
+    after_first = counts(agent, cognition, tt, ttype)
+    for _ in range(20):
+        agent.tick()
+    after_idle = counts(agent, cognition, tt, ttype)
+
+    # a second batch: a new report id, credited once more
+    _fire(agent)
+    agent.tick()
+    second_id = praxis.last_report.report_id
+    after_second = counts(agent, cognition, tt, ttype)
+
+    # resume: the report is re-attached but its id is already consumed
+    restored = IsonomeAgent.from_dict(agent.to_dict())
+    restored.praxis._last_report = praxis.last_report
+    restored.tick()
+    after_resume = {
+        "predictions": restored.cognition.reasoning.calibrator.total_predictions,
+        "tt_observations": restored.task_type_homeostasis.get_profile(ttype).total_observations,
+        "restored_consumed_id": restored._last_consumed_report_id,
+    }
+
+    # legacy: a hand-built report with report_id == 0 has no identity
+    legacy, lcog, lpraxis = _agent(5, event_log=True)
+    hand = ExecutionReport(
+        actions_total=5, actions_completed=5, actions_failed=0, actions_blocked=0,
+        actions_retried=0, total_duration_ms=0.0, success_rate=1.0,
+        avg_validation_score=1.0, parallelism_level=1, gate_blocks=0,
+        tension_profile={},
+    )
+    lpraxis._last_report = hand
+    legacy.tick()
+    legacy_one = lcog.reasoning.calibrator.total_predictions
+    for _ in range(5):
+        legacy.tick()
+    legacy_six = lcog.reasoning.calibrator.total_predictions
+
+    return {
+        "report_ids": [first_id, second_id],
+        "report_id_is_batch_ordinal": [first_id, second_id] == [1, 2],
+        "credits_after_first_batch": after_first,
+        "credits_after_20_idle_ticks": after_idle,
+        "idle_replay_credits": {k: after_idle[k] - after_first[k] for k in after_first},
+        "credits_after_second_batch": after_second,
+        "second_batch_added": {k: after_second[k] - after_idle[k] for k in after_idle},
+        "resume_predictions_added": after_resume["predictions"] - after_second["predictions"],
+        "resume_tt_observations_added": (
+            after_resume["tt_observations"] - after_second["tt_observations"]),
+        "restored_consumed_id": after_resume["restored_consumed_id"],
+        "legacy_report_id_zero_predictions_after_1_tick": legacy_one,
+        "legacy_report_id_zero_predictions_after_6_ticks": legacy_six,
+        "legacy_replays": legacy_six > legacy_one,
     }
 
 
@@ -486,6 +619,7 @@ def run() -> dict[str, Any]:
         "D_clocks": clocks_cell(),
         "E_tasktype": tasktype_cell(),
         "F_ledger": ledger_cell(),
+        "G_identity": identity_cell(),
     }
 
 

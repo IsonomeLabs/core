@@ -156,6 +156,11 @@ class ExecutionReport:
     delegation_active: bool = False  # Whether delegation gate was active
     delegation_count: int = 0  # How many actions were delegated
     delegation_mode: str = ""  # Current DelegationMode name
+    # DEP-041: identity of this report so a consumer can tell a new outcome
+    # from the one it already credited. Monotone per orchestrator
+    # (``_batch_count``); 0 means "no identity" (hand-built or legacy) and
+    # consumers keep the pre-fix behaviour.
+    report_id: int = 0
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -593,6 +598,8 @@ class ActionOrchestrator:
             delegation_active=delegation_active,
             delegation_count=delegation_count,
             delegation_mode=delegation_mode_name,
+            # DEP-041: identity = the batch ordinal incremented above.
+            report_id=self._batch_count,
         )
 
     def _execute_single(
