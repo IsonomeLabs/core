@@ -74,12 +74,12 @@ Usage:
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
 from isonome.cognition.reasoning import ConfidenceCalibrator
+from isonome.utils.rankstats import average_ranks, spearman
 
 __all__ = [
     "DIMENSIONS",
@@ -101,40 +101,11 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
-def _average_ranks(values: list[float]) -> list[float]:
-    """Rank values ascending, assigning tied values their average rank."""
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    ranks = [0.0] * len(values)
-    i = 0
-    while i < len(order):
-        j = i
-        while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
-            j += 1
-        avg = (i + j) / 2.0 + 1.0  # ranks are 1-based
-        for k in range(i, j + 1):
-            ranks[order[k]] = avg
-        i = j + 1
-    return ranks
-
-
-def _pearson(xs: list[float], ys: list[float]) -> float | None:
-    n = len(xs)
-    if n < 2:
-        return None
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    dx = sum((x - mx) ** 2 for x in xs)
-    dy = sum((y - my) ** 2 for y in ys)
-    if dx <= 0.0 or dy <= 0.0:
-        return None
-    return num / math.sqrt(dx * dy)
-
-
-def _spearman(xs: list[float], ys: list[float]) -> float | None:
-    if len(xs) < 2:
-        return None
-    return _pearson(_average_ranks(xs), _average_ranks(ys))
+#: The rank helpers moved to ``isonome.utils.rankstats`` (one tie-averaged
+#: implementation shared with the analysis probes).  These aliases keep the
+#: private names this module's call sites use.
+_average_ranks = average_ranks
+_spearman = spearman
 
 
 @dataclass(frozen=True)
@@ -206,9 +177,7 @@ class MetacognitiveProfile:
             return None
         return max(measured, key=lambda k: measured[k])
 
-    def weak_dimensions(
-        self, threshold: float = 50.0
-    ) -> list[tuple[str, float]]:
+    def weak_dimensions(self, threshold: float = 50.0) -> list[tuple[str, float]]:
         """Measured dimensions under ``threshold`` with their scores.
 
         Weakest first.  This is the magnitude channel: ``below_threshold()``
@@ -398,9 +367,7 @@ class MetacognitiveProbe:
         if not positives or not negatives:
             return None
         ranks = _average_ranks([t.confidence for t in trials])
-        rank_sum_pos = sum(
-            r for r, t in zip(ranks, trials) if t.correct
-        )
+        rank_sum_pos = sum(r for r, t in zip(ranks, trials) if t.correct)
         n_pos, n_neg = len(positives), len(negatives)
         auc = (rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
         return _clamp(auc, 0.0, 1.0)
