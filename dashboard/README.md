@@ -114,10 +114,53 @@ dashboard probe:
   rate is 0.14% and the live ±0.15 gaussian fixture sits well inside the band,
   so `0` here means "not binding at this load", not "inert".
 
+#### Per-axis attribution (iter-046 attribution · iter-048 rank)
+
+Iteration-046 added `FilterResult.intervention_counts` and the engine counters
+`filter_projected` / `filter_rejected` / `filter_interventions_by_axis` (keys
+in first-hit order); iteration-048 measured how that per-axis authority relates
+to structure. The section renders that surface as-is — nothing is re-derived:
+
+- **Summary row**: `PROJECTED`, `REJECTED` (their sum is `interventions`), `AXES
+  HIT` (axes with at least one intervention / total), and `DAMPING ρ` — the
+  tie-averaged Spearman between `axis.damping` and the per-axis intervention
+  count, with the exact permutation p over the n! orderings (n = 8 → 40,320).
+- **Per-axis table**: a `Damping` column (`axis.damping`) and `Hits (share)`
+  (the engine's count and its fraction of all interventions). The engine counts
+  **axis-steps**, not per-axis steps — on the live fixture, which sends 1–3
+  random-axis feedbacks per tick, the true per-axis denominators are not even
+  equal — so counts and shares are exact while a per-axis *rate* is not
+  tracked. The block reports `avg_steps_per_axis = steps / n_axes` as the only
+  denominator that exists.
+- **The rho is withheld** (`None` + `damping_rho_reason`) and the cell reads
+  `withheld: …` on three conditions: no interventions (`no_interventions`),
+  any axis with zero hits (`zero_count_axes k/8 at 0` — a zero tie cluster is
+  not a ranking), or a count spread under `RHO_MIN_COUNT_SPREAD` (5%) of the
+  mean (`narrow_count_spread` — a saturated filter leaves a couple of hits
+  between top and bottom; a coherent +0.5 drive intervenes on 99.4% of steps
+  with counts 396–398 and still produces a spurious ρ of −0.887).
+- **Rank only, not a level**: the registered band-0.8 i.i.d. cell reads ρ
+  −0.976, exact p 0.0003 (per-axis 10.15% `autonomy_safety` → 15.56%
+  `sequential_parallel`, 1.53× spread), and the four-cell grid of iter-048
+  reads −0.952…−1.000, all p ≤ 0.0012. But the aggregate rate moved 13.33% →
+  11.45% with the band and 13.33% → 13.92% with the drive, so damping predicts
+  the order and not the level. `rho_is_rank_only: true` is in the payload and
+  the note says so.
+- **Which convention**: the rank is tie-averaged (`isonome.utils.rankstats`),
+  not input-order ranks — three axes share damping 0.40, and ranking them
+  3/4/5 by input order gives −0.9048 for the same counts (iter-046's quoted
+  −0.905 was that artifact; corrected to −0.9759). The dashboard imports the
+  shared implementation rather than re-implementing Spearman.
+
 State block: `state["safety_envelope"]`, with the band filter at
 `state["safety_envelope"]["filter"]` (`attached`, `band`, `mode`, `steps`,
 `interventions`, `intervention_rate`, `filtered_event_type`,
-`axes_out_of_band`, `axes_on_band_edge`, `clip_limited_axes`, `axes`).
+`axes_out_of_band`, `axes_on_band_edge`, `clip_limited_axes`, `axes`,
+`attribution`). The attribution block carries `projected`, `rejected`,
+`split_sums_to_interventions`, `axes_intervened`, `n_axes`,
+`avg_steps_per_axis`, `counts`, `first_hit_order`, `damping_rho`,
+`damping_rho_p`, `damping_rho_reason` and `rho_is_rank_only`; each axis row
+gains `damping`, `interventions` and `intervention_share`.
 
 ### 🏛 Pillar Activity
 Per-pillar cards showing axis counts, stress levels, oscillation warnings,

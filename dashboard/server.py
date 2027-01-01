@@ -59,6 +59,7 @@ from isonome.equilibrium.health import EquilibriumHealthScore
 from isonome.equilibrium.convergence import ConvergenceDetector
 from isonome.equilibrium.safety_filter import TensionSafetyFilter
 from isonome.types import Task
+from isonome.utils.rankstats import permutation_p, spearman
 
 
 # ── Agent State Extractor ────────────────────────────────────────
@@ -330,6 +331,10 @@ def _safety_envelope_state(agent: IsonomeAgent) -> dict[str, Any] | None:
 
 #: |position| within this of a band bound counts as sitting on the band edge.
 BAND_EDGE_EPS = 1e-6
+#: Minimum (max - min) count spread, as a fraction of the mean per-axis count,
+#: before the damping rank correlation is reported.  Below this the counts are a
+#: ceiling artifact (a saturated filter), not a ranking.
+RHO_MIN_COUNT_SPREAD = 0.05
 
 
 def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
@@ -345,6 +350,17 @@ def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
     ``axis.clip`` as ``band_bounds`` computes it, whether the current position
     is inside it, and how far the position sits from the nearer bound.
 
+    Per-axis attribution (iteration-046): the engine keeps the project/reject
+    split (``filter_projected`` / ``filter_rejected``, summing to
+    ``filter_interventions``) and ``filter_interventions_by_axis`` (keys in
+    first-hit order).  That surface is reported here as-is, together with the
+    tie-averaged Spearman rho between ``axis.damping`` and the per-axis
+    intervention count (exact permutation p over the n! orderings, n <= 8).
+    The rho is a *rank* statistic only: iteration-048 measured rho -0.952..-1.000
+    across four band/drive cells while the aggregate rate moved 13.33% -> 11.45%
+    with the band, so the ordering is not a rate predictor.  When any axis has
+    a zero count the rho is withheld (zero ties are not a ranking).
+
     Read-only: nothing here calls ``filter()`` or advances any counter.
     """
     engine = getattr(agent, "engine", None)
@@ -353,6 +369,10 @@ def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
     sf = getattr(engine, "safety_filter", None)
     steps = int(getattr(engine, "filter_steps", 0))
     interventions = int(getattr(engine, "filter_interventions", 0))
+    projected = int(getattr(engine, "filter_projected", 0))
+    rejected = int(getattr(engine, "filter_rejected", 0))
+    raw_by_axis = getattr(engine, "filter_interventions_by_axis", None) or {}
+    by_axis = {str(k): int(v) for k, v in raw_by_axis.items()}
     filtered_event = any("FILTER" in member.name for member in TensionEventType)
     rows: list[dict[str, Any]] = []
     out_of_band: list[str] = []
@@ -369,6 +389,7 @@ def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
             margin = min(pos - lo, hi - pos)
             in_band = lo <= pos <= hi
             edge = abs(margin) <= BAND_EDGE_EPS
+            count = by_axis.get(axis_id, 0)
             rows.append(
                 {
                     "axis_id": axis_id,
@@ -381,6 +402,11 @@ def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
                     "edge_margin": round(float(margin), 4),
                     "on_band_edge": bool(edge),
                     "clip_limited": bool(limited),
+                    "damping": round(float(axis.damping), 4),
+                    "interventions": count,
+                    "intervention_share": (
+                        round(count / interventions, 4) if interventions else None
+                    ),
                 }
             )
             if not in_band:
@@ -401,7 +427,81 @@ def _safety_filter_state(agent: IsonomeAgent) -> dict[str, Any] | None:
         "axes_out_of_band": out_of_band,
         "axes_on_band_edge": on_edge,
         "clip_limited_axes": clip_limited,
+        "attribution": _filter_attribution(
+            engine, steps=steps, interventions=interventions, projected=projected, rejected=rejected
+        ),
         "axes": rows,
+    }
+
+
+def _filter_attribution(
+    engine: Any,
+    *,
+    steps: int,
+    interventions: int,
+    projected: int,
+    rejected: int,
+) -> dict[str, Any]:
+    """Per-axis band-filter attribution (iteration-046) + damping rank check.
+
+    Labels kept honest: ``avg_steps_per_axis`` is ``steps / n_axes`` — the
+    engine counts axis-steps, not per-axis steps, so a per-axis *rate* is an
+    estimate (and on the live fixture, which sends 1-3 random-axis feedbacks
+    per tick, the true per-axis denominators are not even equal).  ``counts``
+    and ``share`` are exact.  ``damping_rho`` is the tie-averaged Spearman
+    between axis damping and per-axis count, with the exact permutation p; it
+    is withheld unless every axis has at least one intervention, because a
+    cluster of zeros is not a ranking, and when the count spread is under
+    ``RHO_MIN_COUNT_SPREAD`` of the mean (a saturated filter leaves a handful
+    of hits between top and bottom).  Rank transfers, level does not.
+    """
+    axes = getattr(engine, "_axes", {}) or {}
+    n_axes = len(axes)
+    by_axis = {
+        str(k): int(v)
+        for k, v in (getattr(engine, "filter_interventions_by_axis", None) or {}).items()
+    }
+    counts = [by_axis.get(str(axis_id), 0) for axis_id in axes]
+    dampings = [float(axes[axis_id].damping) for axis_id in axes]
+    hit_axes = [str(a) for a in by_axis if by_axis[str(a)] > 0]
+
+    rho: float | None = None
+    p_value: float | None = None
+    if interventions <= 0:
+        rho_reason = "no_interventions"
+    elif n_axes < 3:
+        rho_reason = "too_few_axes"
+    elif any(c == 0 for c in counts):
+        rho_reason = f"zero_count_axes ({sum(1 for c in counts if c == 0)}/{n_axes} at 0)"
+    else:
+        mean_count = sum(counts) / len(counts)
+        spread = max(counts) - min(counts)
+        if spread < RHO_MIN_COUNT_SPREAD * mean_count:
+            # A saturated filter (e.g. 99.4% of steps) leaves a handful of hits
+            # between the top and bottom count; the rho would be an artifact.
+            rho_reason = (
+                f"narrow_count_spread (max-min {spread} < {int(RHO_MIN_COUNT_SPREAD * 100)}% of mean {mean_count:.0f})"
+            )
+        else:
+            rho = spearman(dampings, counts)
+            if rho is not None:
+                p_value = permutation_p(dampings, counts)
+            rho_reason = None
+
+    return {
+        "source": "engine.filter_interventions_by_axis / filter_projected / filter_rejected (iteration-046)",
+        "projected": projected,
+        "rejected": rejected,
+        "split_sums_to_interventions": (projected + rejected) == interventions,
+        "axes_intervened": len(hit_axes),
+        "n_axes": n_axes,
+        "avg_steps_per_axis": round(steps / n_axes, 2) if n_axes else None,
+        "counts": by_axis,
+        "first_hit_order": list(by_axis.keys()),
+        "damping_rho": round(rho, 4) if rho is not None else None,
+        "damping_rho_p": round(p_value, 5) if p_value is not None else None,
+        "damping_rho_reason": rho_reason,
+        "rho_is_rank_only": True,
     }
 
 

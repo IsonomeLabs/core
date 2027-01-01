@@ -1271,6 +1271,8 @@
   opacity: 0.7;
 }
 .sf-on-edge { color: var(--accent-amber); font-weight: 600; }
+.sf-hit { color: var(--accent-cyan); }
+.sf-hit-zero { color: var(--text-dim); }
 
 /* ── Tension Event Log ───────────────────────────────── */
 .eventlog-summary {
@@ -2415,6 +2417,10 @@
     <span>MODE: <strong id="sf-mode">--</strong></span>
     <span>FILTER STEPS: <strong id="sf-steps">0</strong></span>
     <span>INTERVENTIONS: <strong id="sf-interventions">0</strong> (<strong id="sf-rate">--</strong>)</span>
+    <span>PROJECTED: <strong id="sf-projected">0</strong></span>
+    <span>REJECTED: <strong id="sf-rejected">0</strong></span>
+    <span>AXES HIT: <strong id="sf-axes-hit">--</strong></span>
+    <span title="Spearman rho between axis damping and per-axis intervention count, tie-averaged; exact permutation p. Rank only: the level is not damping-predictable.">DAMPING &rho;: <strong id="sf-rho">--</strong></span>
     <span>OUT OF BAND NOW: <strong id="sf-out">--</strong></span>
     <span>ON BAND EDGE: <strong id="sf-edge">--</strong></span>
     <span>FILTERED EVENT TYPE: <strong id="sf-filtered-event">--</strong></span>
@@ -3066,6 +3072,13 @@ function renderSafetyFilter(sf) {
     document.getElementById("sf-steps").textContent = sf && sf.steps ? String(sf.steps) : "0";
     document.getElementById("sf-interventions").textContent =
       sf && sf.interventions ? String(sf.interventions) : "0";
+    document.getElementById("sf-projected").textContent =
+      sf && sf.attribution ? String(sf.attribution.projected || 0) : "0";
+    document.getElementById("sf-rejected").textContent =
+      sf && sf.attribution ? String(sf.attribution.rejected || 0) : "0";
+    document.getElementById("sf-axes-hit").textContent = "--";
+    document.getElementById("sf-rho").textContent = "--";
+    document.getElementById("sf-rho").className = "";
     document.getElementById("sf-rate").textContent = "--";
     document.getElementById("sf-out").textContent = "--";
     document.getElementById("sf-edge").textContent = "--";
@@ -3099,6 +3112,31 @@ function renderSafetyFilter(sf) {
   document.getElementById("sf-steps").textContent = String(sf.steps || 0);
   document.getElementById("sf-interventions").textContent = String(sf.interventions || 0);
   document.getElementById("sf-rate").textContent = rate;
+
+  // Per-axis attribution (iteration-046): project/reject split, counts by axis,
+  // and the damping rank check (rank only — the level is not predictable).
+  const attr = sf.attribution || null;
+  document.getElementById("sf-projected").textContent =
+    attr ? String(attr.projected || 0) : "\u2014";
+  document.getElementById("sf-rejected").textContent =
+    attr ? String(attr.rejected || 0) : "\u2014";
+  const hitAxes = attr ? Number(attr.axes_intervened || 0) : null;
+  document.getElementById("sf-axes-hit").textContent =
+    attr ? hitAxes + "/" + Number(attr.n_axes || rows.length) : "--";
+  const rhoEl = document.getElementById("sf-rho");
+  if (attr && attr.damping_rho !== null && attr.damping_rho !== undefined) {
+    const rhoVal = Number(attr.damping_rho);
+    rhoEl.textContent = rhoVal.toFixed(3) +
+      (attr.damping_rho_p !== null && attr.damping_rho_p !== undefined
+        ? " (p " + Number(attr.damping_rho_p).toFixed(5) + ")"
+        : "");
+    rhoEl.className = rhoVal < -0.9 ? "sv-latch-ok" : "";
+  } else {
+    rhoEl.textContent = attr && attr.damping_rho_reason
+      ? "withheld: " + String(attr.damping_rho_reason)
+      : "--";
+    rhoEl.className = "";
+  }
   document.getElementById("sf-out").textContent = outOfBand.length + "/" + rows.length;
   document.getElementById("sf-edge").textContent = onEdge.length + "/" + rows.length;
 
@@ -3122,11 +3160,13 @@ function renderSafetyFilter(sf) {
 
   thead.innerHTML = "<tr>" +
     "<th>Axis</th><th>Position (band marked)</th>" +
-    "<th title=\"lower band bound, intersected with axis.clip\">Band low</th>" +
-    "<th title=\"upper band bound, intersected with axis.clip\">Band high</th>" +
+    "<th title=\\\"lower band bound, intersected with axis.clip\\\">Band low</th>" +
+    "<th title=\\\"upper band bound, intersected with axis.clip\\\">Band high</th>" +
     "<th>In band</th>" +
-    "<th title=\"min(p - low, high - p): >0 inside, <0 outside, ~0 on the bound\">Edge margin</th>" +
-    "<th title=\"un-intersected band would exceed axis.clip, so the clip is the effective bound\">Clip-limited</th>" +
+    "<th title=\\\"min(p - low, high - p): >0 inside, <0 outside, ~0 on the bound\\\">Edge margin</th>" +
+    "<th title=\\\"un-intersected band would exceed axis.clip, so the clip is the effective bound\\\">Clip-limited</th>" +
+    "<th title=\\\"axis.damping — the structural key the per-axis intervention rate is ranked by (iter-048: rho -0.952..-1.000 across four band/drive cells)\\\">Damping</th>" +
+    "<th title=\\\"engine.filter_interventions_by_axis count (iter-046) and its share of all interventions. The engine counts axis-steps, so per-axis denominators are not tracked: counts are exact, per-axis rates are not.\\\">Hits (share)</th>" +
     "</tr>";
 
   tbody.innerHTML = rows.map(function(row) {
@@ -3137,6 +3177,9 @@ function renderSafetyFilter(sf) {
     const inBand = !!row.in_band;
     const onEdge = !!row.on_band_edge;
     const margin = Number(row.edge_margin || 0);
+    const hits = Number(row.interventions || 0);
+    const share = row.intervention_share === null || row.intervention_share === undefined
+      ? "\u2014" : (Number(row.intervention_share) * 100).toFixed(1) + "%";
     return "<tr>" +
       "<td>" + escapeHtml(String(row.axis_id)) +
         ' <span style="font-size:8px;color:var(--text-dim)">' + escapeHtml(String(row.pillar || "")) + "</span></td>" +
@@ -3152,8 +3195,27 @@ function renderSafetyFilter(sf) {
       '<td class="' + (margin < 0 ? "sv-latch-bad" : (onEdge ? "sf-on-edge" : "")) + '">' +
         margin.toFixed(3) + "</td>" +
       "<td>" + (row.clip_limited ? "CLIP" : "\u2014") + "</td>" +
+      "<td>" + (row.damping === null || row.damping === undefined
+        ? "\u2014" : Number(row.damping).toFixed(2)) + "</td>" +
+      '<td class="' + (hits > 0 ? "sf-hit" : "sf-hit-zero") + '">' + hits + " (" + share + ")</td>" +
       "</tr>";
   }).join("");
+
+  const attrNote = attr
+    ? " Per-axis attribution is the engine's own (filter_interventions_by_axis, iter-046): " +
+      "projected + rejected = interventions (" + Number(attr.projected || 0) + " + " +
+      Number(attr.rejected || 0) + "). That aggregate is an average over eight different " +
+      "authorities — registered band-0.8 run: 10.15% (autonomy_safety) to 15.56% " +
+      "(sequential_parallel), 1.53x spread — ordered by axis damping (tie-averaged Spearman " +
+      "rho -0.976, exact permutation p 0.0003 over the 8! orderings; rho -0.952..-1.000 across " +
+      "four band/drive cells, all p <= 0.0012). RANK ONLY: the aggregate rate moved 13.33% -> " +
+      "11.45% at band 1.0, so damping does not predict the level. Counts are exact; the engine " +
+      "counts axis-steps, so per-axis denominators are not tracked (avg steps/axis " +
+      (attr.avg_steps_per_axis === null || attr.avg_steps_per_axis === undefined
+        ? "--" : String(attr.avg_steps_per_axis)) +
+      ") and the rho is withheld when any axis has zero hits or the count spread is under 5% of " +
+      "the mean (a saturated filter is a ceiling, not a ranking)."
+    : "";
 
   note.textContent =
     "TensionSafetyFilter counts are the engine's own (filter_steps / filter_interventions, the " +
@@ -3164,7 +3226,7 @@ function renderSafetyFilter(sf) {
     "Registered band-0.8 U(-0.5,0.5) measurement: 13.33% interventions, 68.4% boundary-ticks (a " +
     "wall, not a restoring term), 0 band violations, 0 CLIPPED steps; at amp 0.05 the rate is " +
     "0.14% and the live +-0.15 gaussian fixture sits well inside the band, so zeros here do not " +
-    "mean the filter is inert at load.";
+    "mean the filter is inert at load." + attrNote;
 }
 
 function renderSafetyEnvelope(state) {
