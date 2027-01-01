@@ -1867,6 +1867,32 @@
   margin-right: 2px;
 }
 
+/* ── Context Plane · AgentDescriptor (DEP-017 P1) ────── */
+.desc-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--accent-cyan);
+  color: var(--accent-cyan);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.desc-badge.desc-over { border-color: var(--accent-red); color: var(--accent-red); }
+.desc-headroom {
+  display: inline-block;
+  width: 56px;
+  height: 5px;
+  background: var(--grid);
+  position: relative;
+  vertical-align: middle;
+  margin-right: 5px;
+}
+.desc-headroom-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent-cyan); }
+.desc-headroom-fill.desc-tight { background: var(--accent-amber); }
+.desc-status-ok { color: var(--accent-green); }
+.desc-status-bad { color: var(--accent-red); }
+.desc-status-warn { color: var(--accent-amber); }
+
 /* ── Fleet View (read-only) ──────────────────────────── */
 .fleet-mode-badge {
   display: inline-block;
@@ -2175,6 +2201,30 @@
       </table>
     </div>
     <div class="fleet-note" id="fleet-note"></div>
+  </div>
+  <!-- Context Plane · AgentDescriptor (DEP-017 P1) -->
+  <div class="panel panel-wide" id="desc-panel">
+    <div class="panel-title">CONTEXT PLANE · AgentDescriptor
+      <span class="desc-badge" id="desc-badge">IDSC v1</span>
+    </div>
+    <div class="fleet-summary" id="desc-summary">
+      <span>WIRE TOTAL: <strong id="desc-total">0</strong> B</span>
+      <span>MAX RECORD: <strong id="desc-max">0</strong> B / <strong id="desc-ceiling">512</strong> B ceiling</span>
+      <span>SNAPSHOT JSON: <strong id="desc-snap">0</strong> B</span>
+      <span>SUMMARY JSON: <strong id="desc-summary-bytes">--</strong> B</span>
+      <span>COMPRESSION: <strong id="desc-ratio">--</strong></span>
+      <span>DECODE: <strong id="desc-rt">--</strong></span>
+      <span>EQUIVALENCE: <strong id="desc-eq">--</strong></span>
+      <span title="the contract carries slow_weights; FleetTensionView never applies them as axis_weights">SLOW WEIGHTS: <strong id="desc-weights">CARRIED, NOT APPLIED</strong></span>
+    </div>
+    <div class="fleet-warning" id="desc-warning" style="display:none;"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="desc-table">
+        <thead id="desc-thead"></thead>
+        <tbody id="desc-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="desc-note"></div>
   </div>
   <!-- Task Type Homeostasis Panel -->
   <div class="panel panel-wide">
@@ -3510,7 +3560,22 @@ function renderRetention(state) {
   else if (ret.engine_bound === true) badges.push(["ENGINE BOUND", ""]);
   if (ret.decay_stale) badges.push(["DECAY STALE " + fmtRetDuration(ret.decay_lag_s), "ret-bad"]);
   else badges.push(["DECAY LAG " + fmtRetDuration(ret.decay_lag_s), ""]);
-  badges.push([(ret.total_entries || 0) + " ENTRIES", ""]);
+  const drain = ret.consolidate_drain_entries === undefined
+    ? ret.total_entries || 0 : ret.consolidate_drain_entries;
+  badges.push(
+    [(ret.total_entries || 0) + " ENTRIES · CONSOLIDATE DRAINS " + drain,
+     drain > 500 ? "ret-warn" : ""]
+  );
+  if (ret.retention_law_validated === false) {
+    badges.push(["TTL LAW UNVALIDATED (DEP-014)", "ret-warn"]);
+  }
+  if (ret.episodic_headroom !== undefined) {
+    badges.push(
+      ["EPISODIC HEADROOM " + ret.episodic_headroom + "/" +
+        (ret.episodic_capacity || 1000),
+       ret.episodic_headroom < 100 ? "ret-bad" : ""]
+    );
+  }
   badges.push(["PRUNE < " + Number(ret.prune_threshold).toFixed(2), ""]);
   badgesEl.innerHTML = badges
     .map(([text, cls]) => `<span class="ret-badge ${cls}">${escapeHtml(String(text))}</span>`)
@@ -3531,12 +3596,12 @@ function renderRetention(state) {
       return `<div class="ret-tier">
         <div class="ret-tier-head">
           <span class="ret-tier-name">${name} · ${t.count}</span>
-          <span class="ret-tier-meta">mean strength ${pct}%</span>
+          <span class="ret-tier-meta" title="MemoryEntry.strength is an internal scalar, not P(recall): rehearse() plateaus at ~0.30 and the usable range is ~0.25-0.30 above the 0.05 prune (DEP-014)">mean strength ${pct}% &middot; internal scalar</span>
         </div>
         <div class="ret-bar"><div class="ret-bar-fill ${cls}" style="width:${pct}%"></div></div>
         <div class="ret-tier-sub">
           <span>median HL ${fmtRetDuration(t.median_half_life_s)}</span>
-          <span>median TTL ${fmtRetDuration(t.median_ttl_s)}</span>
+          <span title="forecast from base_half_life x 1.5^rehearsals — an exponential law the research rejected; unvalidated until DEP-014">median TTL ${fmtRetDuration(t.median_ttl_s)} (unvalidated)</span>
           <span>min TTL ${fmtRetDuration(t.min_ttl_s)}</span>
           <span>expiring ${t.expiring_soon || 0}</span>
         </div>
@@ -3554,8 +3619,8 @@ function renderRetention(state) {
       (w) => `<tr>
         <td>${escapeHtml(String(w.tier))}</td>
         <td>${escapeHtml(String(w.id))}</td>
-        <td>${(w.strength * 100).toFixed(0)}%</td>
-        <td>${fmtRetDuration(w.ttl_s)}</td>
+        <td title="internal scalar, not P(recall)">${(w.strength * 100).toFixed(0)}%</td>
+        <td title="unvalidated forecast (DEP-014)">${fmtRetDuration(w.ttl_s)}</td>
         <td>${fmtRetDuration(w.half_life_s)}</td>
         <td>${w.rehearsals}</td>
         <td>${Number(w.significance).toFixed(2)}</td>
@@ -4325,10 +4390,113 @@ async function fetchFleet() {
     const resp = await fetch("/api/fleet");
     if (!resp.ok) return;
     const data = await resp.json();
-    if (data && !data.error) renderFleet(data);
+    if (data && !data.error) {
+      renderFleet(data);
+      if (data.descriptors) renderDescriptors(data.descriptors);
+    }
   } catch (e) {
     // Fleet view is optional (server may run with --fleet-size 0).
   }
+}
+
+
+// ── Context Plane · AgentDescriptor (DEP-017 P1) ─────────────────
+function renderDescriptors(d) {
+  if (!d) return;
+  const badge = document.getElementById("desc-badge");
+  const ceiling = Number(d.ceiling_bytes || 512);
+  document.getElementById("desc-ceiling").textContent = ceiling;
+  document.getElementById("desc-total").textContent = d.total_bytes || 0;
+  document.getElementById("desc-max").textContent = d.max_bytes || 0;
+  document.getElementById("desc-snap").textContent = d.snapshot_bytes || 0;
+  document.getElementById("desc-summary-bytes").textContent =
+    d.summary_bytes === null || d.summary_bytes === undefined ? "--" : d.summary_bytes;
+  document.getElementById("desc-ratio").textContent =
+    d.ratio_vs_snapshot ? ("\u00d7" + Number(d.ratio_vs_snapshot).toFixed(2) + " vs snapshot") : "--";
+  const rtEl = document.getElementById("desc-rt");
+  rtEl.textContent = d.round_trip_ok ? "OK" : (d.published ? "FAIL" : "NO RECORD");
+  rtEl.className = d.round_trip_ok ? "desc-status-ok" : "desc-status-bad";
+  const eq = d.equivalence || {};
+  const eqEl = document.getElementById("desc-eq");
+  eqEl.textContent = eq.from_descriptors
+    ? ("from_descriptors \u00b7 agrees " + eq.agrees + "/" + eq.n_checks)
+    : "UNAVAILABLE";
+  eqEl.className = eq.from_descriptors && eq.agrees === eq.n_checks
+    ? "desc-status-ok"
+    : "desc-status-warn";
+  document.getElementById("desc-weights").textContent = d.applied_as_axis_weights
+    ? "APPLIED"
+    : "CARRIED, NOT APPLIED";
+  badge.textContent = (d.wire_format || "IDSC v1") + " \u00b7 " + ceiling + " B CEILING";
+  badge.className = (d.over_ceiling || []).length ? "desc-badge desc-over" : "desc-badge";
+
+  const warn = document.getElementById("desc-warning");
+  if ((d.over_ceiling || []).length) {
+    warn.style.display = "block";
+    warn.textContent = "OVER CEILING: " + d.over_ceiling.join(", ") +
+      " \u2014 the contract refuses to publish over " + ceiling + " B (it raises, it never truncates).";
+  } else if ((d.missing || []).length) {
+    warn.style.display = "block";
+    warn.textContent = "NOT PUBLISHED: " + d.missing.join(", ") +
+      " \u2014 no descriptor could be built (no equilibrium engine). Publishing nothing is not the same as publishing.";
+  } else if (d.equivalence && d.equivalence.from_descriptors &&
+             d.equivalence.agrees !== d.equivalence.n_checks) {
+    warn.style.display = "block";
+    const failed = Object.keys(d.equivalence.checks || {})
+      .filter(k => !d.equivalence.checks[k]);
+    warn.textContent = "DESCRIPTOR VIEW DISAGREES with the snapshot view on: " + failed.join(", ") +
+      ". The two paths must compute the same aggregate from the same agents.";
+  } else {
+    warn.style.display = "none";
+  }
+
+  const thead = document.getElementById("desc-thead");
+  thead.innerHTML = "<tr>" +
+    "<th>Agent</th><th>Published</th><th>Ticks</th><th>Axes</th><th>Flags</th>" +
+    "<th>ID B</th><th title=\"time since the agent last ticked (state.last_active) \u2014 not time since last consolidation\">Publish age</th>" +
+    "<th>Wire B</th><th>Headroom</th><th title=\"same descriptor rebuilt with the fleet slow-mode weight table carried as slow_weights\">+weights B</th>" +
+    "<th>Snapshot B</th><th>Ratio</th><th>Decode</th><th>Re-encode</th>" +
+    "</tr>";
+
+  const tbody = document.getElementById("desc-tbody");
+  tbody.innerHTML = (d.agents || []).map(row => {
+    if (!row.published) {
+      return "<tr><td>" + escapeHtml(String(row.name)) + "</td>" +
+        '<td colspan="12"><span class="desc-status-bad">NOT PUBLISHED</span> ' +
+        escapeHtml(String(row.error || "")) + "</td>" +
+        '<td><span class="desc-status-bad">FAIL</span></td><td>\u2014</td></tr>';
+    }
+    const headroom = Number(row.headroom || 0);
+    const fillPct = Math.max(0, Math.min(100, 100 * headroom / ceiling));
+    const tight = headroom < 64;
+    const ratio = row.ratio_vs_snapshot ? ("\u00d7" + Number(row.ratio_vs_snapshot).toFixed(2)) : "--";
+    return "<tr>" +
+      "<td>" + escapeHtml(String(row.name)) + "</td>" +
+      '<td><span class="fleet-status-badge fleet-status-ok">OK</span></td>' +
+      "<td>" + (row.tick || 0) + "</td>" +
+      "<td>" + (row.n_axes || 0) + "</td>" +
+      "<td>" + ((row.flags || []).length ? escapeHtml((row.flags || []).join(",")) : "\u2014") + "</td>" +
+      "<td>" + (row.id_bytes || 0) + "</td>" +
+      "<td>" + Number(row.publish_age_s || 0).toFixed(2) + "s</td>" +
+      "<td>" + Number(row.bytes || 0) + "</td>" +
+      '<td><span class="desc-headroom" title="' + headroom + ' B left under the ' + ceiling + ' B ceiling">' +
+        '<span class="desc-headroom-fill' + (tight ? " desc-tight" : "") +
+        '" style="width:' + fillPct.toFixed(0) + '%"></span></span>' + headroom + "</td>" +
+      "<td>" + (row.bytes_with_weights === null || row.bytes_with_weights === undefined
+        ? "\u2014" : Number(row.bytes_with_weights)) + "</td>" +
+      "<td>" + (row.snapshot_bytes === null || row.snapshot_bytes === undefined
+        ? "\u2014" : Number(row.snapshot_bytes)) + "</td>" +
+      "<td>" + ratio + "</td>" +
+      '<td><span class="' + (row.decode_ok ? "desc-status-ok" : "desc-status-bad") + '">' +
+        (row.decode_ok ? "OK" : "FAIL") + "</span></td>" +
+      '<td><span class="' + (row.reencode_identical ? "desc-status-ok" : "desc-status-warn") + '">' +
+        (row.reencode_identical ? "IDENTICAL" : "DIFFERS") + "</span></td>" +
+      "</tr>";
+  }).join("");
+
+  document.getElementById("desc-note").textContent = (d.note || "") +
+    (d.ratio_vs_summary ? " \u00b7 " + d.n_agents + " descriptors are \u00d7" +
+      Number(d.ratio_vs_summary).toFixed(2) + " smaller than FleetTensionView.summary() JSON" : "");
 }
 
 function fleetShortAxis(axisId) {

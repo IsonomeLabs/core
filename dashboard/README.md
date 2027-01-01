@@ -100,13 +100,65 @@ severity grading, plus the critical hairline fraction), and the most recent
 delegation records with timestamp, decision, risk, mode, weak dimensions and
 their per-dimension magnitude bars (iteration-036 `weak_dimension_scores`).
 
+### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
+
+Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
+(iteration-042): the bounded record the fleet control plane is allowed to read.
+The panel does not publish and never feeds anything back — `coupling_w` stays
+`0.0` and no agent is mutated.
+
+- **Wire sizes**: per-agent `to_bytes()` size, headroom under the 512 B ceiling
+  (amber under 64 B), and the size of the same record rebuilt with the fleet's
+  slow-mode weight table carried as `slow_weights` (`+weights B`).
+- **Ceiling contract**: `OVER CEILING` warning names any agent whose record
+  exceeded the ceiling — the contract raises rather than truncating, so this
+  should only ever fire on a contract violation; `NOT PUBLISHED` names an agent
+  whose descriptor could not be built (no equilibrium engine). Publishing
+  nothing is not the same as publishing.
+- **Decode**: every record is actually parsed back with `from_bytes()` — the
+  row shows `OK` only if the decoded descriptor equals the original field for
+  field, and `Re-encode` shows `IDENTICAL` only if the re-encoded bytes are
+  byte-identical (axes are serialised sorted by id, so this also pins axis
+  ordering).
+- **Equivalence**: `FleetTensionView.from_descriptors` and
+  `FleetTensionView.from_agents` are both built over the same agents with the
+  same axis weights and compared on six quantities — mean stress, worst stress,
+  weighted deviation, max medium saturation Ω, worst agent id, and per-axis Ω.
+  The badge reads `from_descriptors · agrees 6/6`; any disagreement names the
+  failing quantities.
+- **Honest labels**: `Publish age` is the descriptor's `anchor_age_s`, which
+  `AgentDescriptor.from_agent` derives from `state.last_active` — time since the
+  agent last ticked, *not* time since last consolidation (use the MEMORY
+  RETENTION panel's `DECAY LAG` for that). `SLOW WEIGHTS` always reads
+  `CARRIED, NOT APPLIED`: the contract carries `slow_weights` but
+  `FleetTensionView` takes its weights from the caller only.
+- **Compression**: wire total against `TensionSnapshot` JSON (`model_dump_json`)
+  and `FleetTensionView.summary()` JSON, reported as a ratio (measured: 1,029 B
+  for a 3-agent fleet vs ~5.1 KB snapshots and ~7.3 KB summary).
+
+The block lives at `state["descriptors"]` in `GET /api/fleet`;
+`extract_fleet_state(..., include_descriptors=False)` skips it (the tick loop
+does this — it only needs the settlement rows).
+
+#### Retention panel additions from the same feedback
+
+- `TTL LAW UNVALIDATED (DEP-014)` badge: the median/min TTL columns are a
+  forecast from `base_half_life × 1.5^rehearsals`, an exponential law the
+  direction-5 research rejected; they are marked `(unvalidated)` in place.
+- `mean strength` is labelled `internal scalar`, not P(recall) — `rehearse()`
+  plateaus at ~0.30 and the usable range is ~0.25–0.30 above the 0.05 prune.
+- `N ENTRIES · CONSOLIDATE DRAINS N` and `EPISODIC HEADROOM N/1000`: one
+  `consolidate()` sweeps all three tiers, so its deferred work is the whole
+  store, and a store that crosses `EPISODIC_CAPACITY` drains synchronously
+  inside one tick (DEP-017).
+
 ## API Endpoints
 
 | Endpoint | Description |
 |----------|-------------|
 | `GET /` | Dashboard HTML |
 | `GET /api/state` | Full agent state as JSON (includes `meta_persistence`, severity-graded `delegation`, and `mneme.retention`) |
-| `GET /api/fleet` | Read-only fleet view over the `--fleet-size` agents (`mode: observation_only`, `coupling_w: 0.0`) |
+| `GET /api/fleet` | Read-only fleet view over the `--fleet-size` agents (`mode: observation_only`, `coupling_w: 0.0`); includes `framework` (FleetTensionView) and `descriptors` (AgentDescriptor wire/ceiling/equivalence) |
 
 ### 🛰 Fleet View (read-only)
 

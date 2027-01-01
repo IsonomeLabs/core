@@ -165,6 +165,7 @@ def _mneme_retention(
 
     weakest.sort(key=lambda w: (w["ttl_s"], w["strength"]))
     legacy = all_entries - anchored_entries
+    episodic_capacity = int(getattr(mm, "EPISODIC_CAPACITY", 1000))
     return {
         "prune_threshold": threshold,
         "computed_at": round(now, 3),
@@ -177,6 +178,16 @@ def _mneme_retention(
         "decay_stale": bool(all_entries > 0 and stalest_lag > DECAY_STALE_SECONDS),
         "decay_lag_ratio": round(max_pending_loss, 5),
         "expiring_soon_threshold_s": EXPIRING_SOON_SECONDS,
+        # One consolidate() sweeps every tier (phase 1 forgets over working,
+        # episodic and semantic), so its cost is the whole store.  With
+        # EPISODIC_CAPACITY=1000 the call that crosses the capacity boundary
+        # prunes synchronously inside the tick (DEP-017 measurements).
+        "consolidate_drain_entries": all_entries,
+        "episodic_capacity": episodic_capacity,
+        "episodic_headroom": max(0, episodic_capacity - tiers["episodic"]["count"]),
+        # DEP-014 is open: the TTL column assumes an exponential half-life
+        # (base * 1.5**rehearsals); the research rejects that family.
+        "retention_law_validated": False,
         "tiers": tiers,
         "weakest": weakest[:5],
     }
@@ -932,10 +943,265 @@ def _fleet_row(agent: IsonomeAgent) -> dict[str, Any]:
     }
 
 
+
+def extract_descriptor_state(
+    agents: list[IsonomeAgent],
+    *,
+    axis_weights: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Context-plane publication view: one AgentDescriptor per agent (DEP-017 P1).
+
+    Pure read: builds a bounded ``AgentDescriptor`` per agent, serialises it,
+    and checks the contract from the outside — wire size against the 512 B
+    ceiling, an actual ``from_bytes`` decode, and equivalence of
+    ``FleetTensionView.from_descriptors`` against ``FleetTensionView.from_agents``
+    on the same agents and the same axis weights.  The dashboard only *reads*
+    the contract: nothing here publishes, no agent state is mutated and
+    ``coupling_w`` stays 0.0.
+
+    Honest labels: ``publish_age_s`` is the descriptor's ``anchor_age_s``,
+    which ``AgentDescriptor.from_agent`` derives from ``state.last_active`` —
+    the age since the agent last ticked, not the age of a maintenance action.
+    ``bytes_with_weights`` is the same descriptor re-built with the fleet's
+    slow-mode weight table carried as ``slow_weights`` (a uniform 1/n probe
+    table when the caller supplies none, so the ceiling cost of the field is
+    always visible); the contract carries them but ``FleetTensionView`` never
+    applies them as ``axis_weights``.
+    """
+    from isonome.equilibrium.descriptor import (
+        DESCRIPTOR_MAX_BYTES,
+        DESCRIPTOR_VERSION,
+        AgentDescriptor,
+    )
+
+    weights = dict(axis_weights or {})
+    rows: list[dict[str, Any]] = []
+    descriptors: list[AgentDescriptor] = []
+    missing: list[str] = []
+    over_ceiling: list[str] = []
+    total_bytes = 0
+    total_snapshot_bytes = 0
+    max_bytes = 0
+    min_headroom = DESCRIPTOR_MAX_BYTES
+    all_decode_ok = True
+    all_reencode_ok = True
+
+    for agent in agents:
+        name = agent.identity.name
+        agent_id = str(agent.identity.id)
+        try:
+            descriptor = AgentDescriptor.from_agent(agent)
+            payload = descriptor.to_bytes()
+        except ValueError as exc:
+            missing.append(name)
+            rows.append(
+                {
+                    "name": name,
+                    "agent_id": agent_id,
+                    "published": False,
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        descriptors.append(descriptor)
+        try:
+            decoded = AgentDescriptor.from_bytes(payload)
+            decode_ok = bool(decoded == descriptor)
+            reencode_ok = bool(decoded.to_bytes() == payload)
+        except ValueError as exc:  # pragma: no cover - contract violation
+            decode_ok = False
+            reencode_ok = False
+            rows_error = str(exc)
+        else:
+            rows_error = None
+
+        snapshot_bytes = None
+        try:
+            snap = agent.engine.snapshot(agent_id=agent_id, trigger="dashboard")
+            snapshot_bytes = len(snap.model_dump_json())
+        except Exception:  # noqa: BLE001 - snapshot size is a diagnostic only
+            snapshot_bytes = None
+
+        probe_weights = dict(weights) or {
+            axis_id: 1.0 / max(1, len(descriptor.positions))
+            for axis_id in descriptor.positions
+        }
+        bytes_with_weights = None
+        try:
+            bytes_with_weights = len(
+                AgentDescriptor.from_agent(agent, slow_weights=probe_weights).to_bytes()
+            )
+        except ValueError:
+            bytes_with_weights = None
+
+        n_bytes = len(payload)
+        total_bytes += n_bytes
+        if snapshot_bytes is not None:
+            total_snapshot_bytes += snapshot_bytes
+        max_bytes = max(max_bytes, n_bytes)
+        min_headroom = min(min_headroom, DESCRIPTOR_MAX_BYTES - n_bytes)
+        all_decode_ok = all_decode_ok and decode_ok
+        all_reencode_ok = all_reencode_ok and reencode_ok
+        if n_bytes > DESCRIPTOR_MAX_BYTES:  # pragma: no cover - to_bytes raises
+            over_ceiling.append(name)
+
+        rows.append(
+            {
+                "name": name,
+                "agent_id": descriptor.agent_id,
+                "published": True,
+                "tick": descriptor.tick,
+                "n_axes": len(descriptor.positions),
+                "n_pillars": len(descriptor.pillars or {}),
+                "flags": sorted(descriptor.flags),
+                "has_slow_weights": descriptor.slow_weights is not None,
+                "bytes": n_bytes,
+                "headroom": DESCRIPTOR_MAX_BYTES - n_bytes,
+                "bytes_with_weights": bytes_with_weights,
+                "snapshot_bytes": snapshot_bytes,
+                "ratio_vs_snapshot": (
+                    round(snapshot_bytes / n_bytes, 2)
+                    if snapshot_bytes and n_bytes
+                    else None
+                ),
+                "id_bytes": len(descriptor.agent_id.encode("utf-8")),
+                "publish_age_s": round(float(descriptor.anchor_age_s), 3),
+                "decode_ok": decode_ok,
+                "reencode_identical": reencode_ok,
+                "axis_ids_sorted": list(descriptor.axis_ids)
+                == sorted(descriptor.positions),
+                "error": rows_error,
+            }
+        )
+
+    equivalence: dict[str, Any] = {
+        "from_descriptors": bool(descriptors),
+        "checks": {},
+        "agrees": 0,
+        "n_checks": 0,
+    }
+    summary_bytes = None
+    total_snapshot_json = total_snapshot_bytes
+    if descriptors:
+        try:
+            view_snap = FleetTensionView.from_agents(
+                agents,
+                coupling_w=FLEET_COUPLING_W,
+                envelope=FLEET_ENVELOPE,
+                axis_weights=weights,
+            ).summary()
+            view_desc = FleetTensionView.from_descriptors(
+                descriptors,
+                coupling_w=FLEET_COUPLING_W,
+                envelope=FLEET_ENVELOPE,
+                axis_weights=weights,
+            ).summary()
+            summary_bytes = len(json.dumps(view_snap, default=str))
+
+            def _worst(summary: dict[str, Any]) -> str | None:
+                per_agent = summary["stress"]["per_agent"]
+                if not per_agent:
+                    return None
+                return max(per_agent, key=lambda k: per_agent[k])
+
+            snap_omega = max(
+                (float(v.get("medium_saturation", 0.0)) for v in view_snap["per_axis"].values()),
+                default=0.0,
+            )
+            desc_omega = max(
+                (float(v.get("medium_saturation", 0.0)) for v in view_desc["per_axis"].values()),
+                default=0.0,
+            )
+            snap_axes = view_snap["per_axis"]
+            desc_axes = view_desc["per_axis"]
+            per_axis_ok = set(snap_axes) == set(desc_axes) and all(
+                abs(
+                    float(snap_axes[a].get("medium_saturation", 0.0))
+                    - float(desc_axes[a].get("medium_saturation", 0.0))
+                )
+                <= 1e-9
+                for a in snap_axes
+            )
+            checks = {
+                "mean_stress": abs(
+                    float(view_snap["stress"]["mean_stress"])
+                    - float(view_desc["stress"]["mean_stress"])
+                )
+                <= 1e-9,
+                "worst_stress": abs(
+                    float(view_snap["stress"]["worst_stress"])
+                    - float(view_desc["stress"]["worst_stress"])
+                )
+                <= 1e-9,
+                "weighted_deviation": abs(
+                    float(view_snap["weighted_deviation"])
+                    - float(view_desc["weighted_deviation"])
+                )
+                <= 1e-9,
+                "max_medium_saturation": abs(snap_omega - desc_omega) <= 1e-9,
+                "worst_agent": _worst(view_snap) == _worst(view_desc),
+                "per_axis_omega": per_axis_ok,
+            }
+            equivalence = {
+                "from_descriptors": True,
+                "checks": checks,
+                "agrees": sum(1 for v in checks.values() if v),
+                "n_checks": len(checks),
+            }
+        except Exception as exc:  # noqa: BLE001 - surfaced in the panel
+            equivalence = {
+                "from_descriptors": False,
+                "checks": {},
+                "agrees": 0,
+                "n_checks": 0,
+                "error": str(exc),
+            }
+
+    return {
+        "source": "isonome.equilibrium.descriptor.AgentDescriptor",
+        "wire_format": f"IDSC v{DESCRIPTOR_VERSION}",
+        "version": DESCRIPTOR_VERSION,
+        "ceiling_bytes": DESCRIPTOR_MAX_BYTES,
+        "applied_as_axis_weights": False,
+        "note": (
+            "bounded publication contract (DEP-017 P1): the control plane may "
+            "read only this record. to_bytes() raises over the ceiling rather "
+            "than truncating; slow_weights are carried, never applied as "
+            "axis_weights. publish_age_s is time since the agent last ticked "
+            "(from state.last_active), not time since last consolidation"
+        ),
+        "n_agents": len(rows),
+        "published": len(descriptors),
+        "missing": missing,
+        "over_ceiling": over_ceiling,
+        "total_bytes": total_bytes,
+        "max_bytes": max_bytes,
+        "min_headroom": min_headroom if descriptors else None,
+        "snapshot_bytes": total_snapshot_json if total_snapshot_json else None,
+        "summary_bytes": summary_bytes,
+        "ratio_vs_snapshot": (
+            round(total_snapshot_json / total_bytes, 2)
+            if total_bytes and total_snapshot_json
+            else None
+        ),
+        "ratio_vs_summary": (
+            round(summary_bytes / total_bytes, 2)
+            if total_bytes and summary_bytes
+            else None
+        ),
+        "round_trip_ok": bool(descriptors) and all_decode_ok and all_reencode_ok,
+        "equivalence": equivalence,
+        "agents": rows,
+    }
+
+
 def extract_fleet_state(
     agents: list[IsonomeAgent],
     history: dict[str, list[float]] | None = None,
     settling: dict[str, dict[str, Any]] | None = None,
+    *,
+    include_descriptors: bool = True,
 ) -> dict[str, Any]:
     """Aggregate a read-only fleet view over several real agents.
 
@@ -1092,6 +1358,14 @@ def extract_fleet_state(
         },
     }
 
+    descriptors_block = (
+        extract_descriptor_state(
+            agents, axis_weights={a: per_axis[a]["slow_weight"] for a in axis_ids}
+        )
+        if include_descriptors
+        else None
+    )
+
     return {
         "mode": "observation_only",
         "coupling_w": FLEET_COUPLING_W,
@@ -1121,6 +1395,7 @@ def extract_fleet_state(
         "hidden_gap": hidden_gap,
         "mean_hides_worst": mean_hides_worst,
         "framework": framework,
+        "descriptors": descriptors_block,
         "stuck_agents": stuck,
         "n_stuck": len(stuck),
         "settled_agents": [r["name"] for r in rows if r["stress"] < FLEET_STUCK_STRESS],
@@ -1165,7 +1440,9 @@ class Fleet:
         with self._lock:
             for member in self.members:
                 member.tick()
-            state = extract_fleet_state([m.agent for m in self.members])
+            state = extract_fleet_state(
+                [m.agent for m in self.members], include_descriptors=False
+            )
             for row in state["agents"]:
                 name = row["name"]
                 if row["stress"] < FLEET_STUCK_STRESS:
