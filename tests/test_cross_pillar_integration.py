@@ -654,10 +654,11 @@ class TestDelegationOutcomeFeedbackLoop:
         assert new_ece != pytest.approx(initial_ece)
 
     def test_high_accuracy_tightens_threshold(self, calibrator, gate):
-        """When most delegated actions succeed, the threshold should tighten."""
+        """High accuracy raises the risk cutoff (fewer delegations, DEP-030)."""
         from isonome.praxis.delegation import DelegationOutcome, DelegationMode
 
-        initial_threshold = gate.ece_threshold
+        initial_threshold = gate.overconfident_risk_threshold
+        initial_ece = gate.ece_threshold
 
         # Record many successful outcomes (accuracy > 0.8)
         for _ in range(10):
@@ -671,13 +672,15 @@ class TestDelegationOutcomeFeedbackLoop:
                 ece_at_delegation=0.2,
             ))
 
-        assert gate.ece_threshold < initial_threshold
+        assert gate.overconfident_risk_threshold > initial_threshold
+        assert gate.ece_threshold == initial_ece  # the regime boundary is fixed
 
     def test_low_accuracy_loosens_threshold(self, calibrator, gate):
-        """When most delegated actions fail, the threshold should loosen."""
+        """Low accuracy lowers the risk cutoff (more delegations, DEP-030)."""
         from isonome.praxis.delegation import DelegationOutcome, DelegationMode
 
-        initial_threshold = gate.ece_threshold
+        initial_threshold = gate.overconfident_risk_threshold
+        initial_ece = gate.ece_threshold
 
         # Record many failed outcomes (accuracy < 0.5)
         for _ in range(10):
@@ -691,7 +694,8 @@ class TestDelegationOutcomeFeedbackLoop:
                 ece_at_delegation=0.2,
             ))
 
-        assert gate.ece_threshold > initial_threshold
+        assert gate.overconfident_risk_threshold < initial_threshold
+        assert gate.ece_threshold == initial_ece
 
     def test_feedback_disabled_does_not_affect_calibrator(self, calibrator, gate):
         """When feedback_to_calibrator=False, calibrator should not be updated."""
@@ -728,12 +732,12 @@ class TestDelegationOutcomeFeedbackLoop:
                 ece_at_delegation=0.2,
             ))
 
-        adapted_threshold = gate.ece_threshold
+        adapted_threshold = gate.overconfident_risk_threshold
         data = gate.to_dict()
 
         # Restore with a fresh calibrator (simulating cross-session)
         restored = _Gate.from_dict(data, calibrator=ConfidenceCalibrator())
-        assert restored.ece_threshold == pytest.approx(adapted_threshold)
+        assert restored.overconfident_risk_threshold == pytest.approx(adapted_threshold)
         assert len(restored._outcomes) == 5
         assert restored._total_successful_delegations == 4
         assert restored._total_failed_delegations == 1

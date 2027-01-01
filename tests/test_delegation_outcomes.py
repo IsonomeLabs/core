@@ -307,10 +307,16 @@ class TestDelegationAccuracy:
 
 
 class TestThresholdAdaptation:
-    """Tests for dynamic ECE threshold adaptation based on delegation accuracy."""
+    """Adaptive threshold movement from delegation accuracy (DEP-030, iter-053).
+
+    ``_adapt_threshold`` moves the *decision knob* —
+    ``overconfident_risk_threshold``, compared as ``risk_value >= threshold``
+    — and never the ECE regime boundary ``ece_threshold``.  High accuracy
+    raises the risk cutoff (fewer delegations); low accuracy lowers it.
+    """
 
     def test_no_adaptation_with_few_outcomes(self):
-        """With < 3 outcomes, threshold should not adapt."""
+        """With < 3 outcomes, neither threshold should move."""
         gate = DelegationGate(
             calibrator=RecordingOverconfidentCalibrator(),
             ece_threshold=0.15,
@@ -319,14 +325,14 @@ class TestThresholdAdaptation:
         gate.record_outcome(_make_outcome(actual_success=True))
         gate.record_outcome(_make_outcome(actual_success=True))
         assert gate.ece_threshold == 0.15
+        assert gate.overconfident_risk_threshold == 2.0
         assert gate._threshold_adaptations == 0
 
-    def test_tighten_threshold_high_accuracy(self):
-        """High delegation accuracy (>0.8) should tighten (decrease) the threshold.
+    def test_high_accuracy_raises_the_risk_threshold(self):
+        """High accuracy (>0.8) tightens the gate: the risk cutoff goes UP.
 
-        When most delegated actions succeed, the system is being too
-        cautious and should delegate less. Lowering the threshold means
-        fewer actions exceed it, so fewer are delegated.
+        The decision is ``risk_value >= threshold``, so raising the cutoff
+        delegates fewer actions.  The ECE regime boundary does not move.
         """
         gate = DelegationGate(
             calibrator=RecordingOverconfidentCalibrator(),
@@ -334,78 +340,69 @@ class TestThresholdAdaptation:
             adaptation_rate=0.02,
             outcome_window=50,
         )
-        initial = gate.ece_threshold
-        # Record 4 successful outcomes (accuracy = 1.0 > 0.8)
+        initial = gate.overconfident_risk_threshold
         for _ in range(4):
             gate.record_outcome(_make_outcome(actual_success=True))
-        assert gate.ece_threshold < initial
+        assert gate.overconfident_risk_threshold > initial
+        assert gate.ece_threshold == 0.15
         assert gate._threshold_adaptations >= 1
 
-    def test_loosen_threshold_low_accuracy(self):
-        """Low delegation accuracy (<0.5) should loosen (increase) the threshold.
-
-        When most delegated actions fail, the system needs to delegate
-        more aggressively. Raising the threshold means more actions
-        exceed it, so more are delegated.
-        """
+    def test_low_accuracy_lowers_the_risk_threshold(self):
+        """Low accuracy (<0.5) loosens the gate: the risk cutoff goes DOWN."""
         gate = DelegationGate(
             calibrator=RecordingOverconfidentCalibrator(),
             ece_threshold=0.15,
             adaptation_rate=0.02,
             outcome_window=50,
         )
-        initial = gate.ece_threshold
-        # Record 4 failed outcomes (accuracy = 0.0 < 0.5)
+        initial = gate.overconfident_risk_threshold
         for _ in range(4):
             gate.record_outcome(_make_outcome(actual_success=False))
-        assert gate.ece_threshold > initial
+        assert gate.overconfident_risk_threshold < initial
+        assert gate.ece_threshold == 0.15
         assert gate._threshold_adaptations >= 1
 
     def test_no_adaptation_moderate_accuracy(self):
-        """Moderate accuracy (0.5 ≤ acc ≤ 0.8) should not change the threshold.
-
-        The sweet spot — delegation is working reasonably well.
-        """
+        """Moderate accuracy (0.5 ≤ acc ≤ 0.8) should not change either."""
         gate = DelegationGate(
             calibrator=RecordingOverconfidentCalibrator(),
             ece_threshold=0.15,
             adaptation_rate=0.02,
             outcome_window=50,
         )
-        initial = gate.ece_threshold
-        # 2 success, 2 failure → accuracy = 0.5 (boundary, in range)
-        gate.record_outcome(_make_outcome(actual_success=True))
-        gate.record_outcome(_make_outcome(actual_success=True))
-        gate.record_outcome(_make_outcome(actual_success=False))
-        gate.record_outcome(_make_outcome(actual_success=False))
-        assert gate.ece_threshold == initial
+        for success in (True, True, False, False):
+            gate.record_outcome(_make_outcome(actual_success=success))
+        assert gate.overconfident_risk_threshold == 2.0
+        assert gate.ece_threshold == 0.15
         assert gate._threshold_adaptations == 0
 
-    def test_threshold_has_floor(self):
-        """Threshold should never drop below 0.05."""
+    def test_risk_threshold_has_floor(self):
+        """The risk threshold should never drop below LOW (1.0)."""
         gate = DelegationGate(
             calibrator=RecordingOverconfidentCalibrator(),
-            ece_threshold=0.051,  # Just above floor
             adaptation_rate=0.5,  # Very aggressive rate
             outcome_window=50,
         )
-        # Record many successes to push threshold down
-        for _ in range(10):
-            gate.record_outcome(_make_outcome(actual_success=True))
-        assert gate.ece_threshold >= 0.05
-
-    def test_threshold_has_ceiling(self):
-        """Threshold should never exceed 0.5."""
-        gate = DelegationGate(
-            calibrator=RecordingOverconfidentCalibrator(),
-            ece_threshold=0.49,  # Just below ceiling
-            adaptation_rate=0.5,  # Very aggressive rate
-            outcome_window=50,
-        )
-        # Record many failures to push threshold up
-        for _ in range(10):
+        for _ in range(20):
             gate.record_outcome(_make_outcome(actual_success=False))
-        assert gate.ece_threshold <= 0.5
+        assert gate.overconfident_risk_threshold == pytest.approx(1.0)
+        # 20 outcomes, but the first two are under the len(recent) < 3 guard
+        assert gate._threshold_adaptations == 18
+
+    def test_risk_threshold_has_ceiling(self):
+        """The risk threshold should never exceed CRITICAL (4.0) — the gate
+        narrows to CRITICAL-only and never closes completely."""
+        gate = DelegationGate(
+            calibrator=RecordingOverconfidentCalibrator(),
+            overconfident_risk_threshold=3.9,
+            adaptation_rate=0.5,  # Very aggressive rate
+            outcome_window=50,
+        )
+        for _ in range(20):
+            gate.record_outcome(_make_outcome(actual_success=True))
+        assert gate.overconfident_risk_threshold == pytest.approx(4.0)
+        # 20 outcomes, but the first two are under the len(recent) < 3 guard
+        assert gate._threshold_adaptations == 18
 
     def test_adaptation_rate_property(self):
         """adaptation_rate should be accessible."""
@@ -420,27 +417,44 @@ class TestThresholdAdaptation:
             adaptation_rate=0.02,
             outcome_window=50,
         )
-        initial = gate.ece_threshold
-        # Record one batch of successful outcomes
+        initial = gate.overconfident_risk_threshold
         for _ in range(4):
             gate.record_outcome(_make_outcome(actual_success=True))
-        # Change should be small: threshold * (1 - 0.02) per adaptation
-        change = abs(gate.ece_threshold - initial)
+        change = abs(gate.overconfident_risk_threshold - initial)
         assert change < initial * 0.1  # Less than 10% change
 
-    def test_reset_threshold(self):
-        """reset_threshold() should restore the initial ECE threshold."""
+    def test_reset_threshold_restores_both(self):
+        """reset_threshold() restores the ECE boundary and the adapted risk
+        threshold."""
         gate = DelegationGate(
             calibrator=RecordingOverconfidentCalibrator(),
             ece_threshold=0.15,
         )
-        # Push threshold away from initial
+        gate.ece_threshold = 0.30  # moved by hand; outcomes never move it
         for _ in range(10):
             gate.record_outcome(_make_outcome(actual_success=True))
-        assert gate.ece_threshold != 0.15
-        # Reset
+        assert gate.overconfident_risk_threshold != 2.0
         gate.reset_threshold()
         assert gate.ece_threshold == 0.15
+        assert gate.overconfident_risk_threshold == 2.0
+
+    def test_ece_threshold_is_never_moved_by_outcomes(self):
+        """Only the calibrator's ECE moves a gate between regimes."""
+        gate = DelegationGate(
+            calibrator=RecordingOverconfidentCalibrator(),
+            ece_threshold=0.15,
+        )
+        mode_before = gate.compute_calibration_mode()
+        for _ in range(30):
+            gate.record_outcome(_make_outcome(actual_success=True))
+        for _ in range(30):
+            gate.record_outcome(_make_outcome(actual_success=False))
+        assert gate.ece_threshold == 0.15
+        assert (
+            gate.compute_calibration_mode()
+            == mode_before
+            == DelegationMode.OVERCONFIDENT
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════
