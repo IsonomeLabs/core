@@ -37,6 +37,11 @@ from isonome.praxis.orchestrator import (
     ExecutionResult,
     RetryPolicy,
 )
+from isonome.praxis.dispatch import (
+    TOOL_NOT_FOUND_CODE,
+    ToolDispatcher,
+    UnknownToolError,
+)
 from isonome.praxis.calibration_cache import (
     CacheKey,
     CalibrationCache,
@@ -73,10 +78,13 @@ __all__ = [
     "ExecutionResult",
     "PraxisPillar",
     "RetryPolicy",
+    "TOOL_NOT_FOUND_CODE",
     "ToolAnnotations",
     "ToolArgs",
     "ToolCatalog",
+    "ToolDispatcher",
     "ToolSpec",
+    "UnknownToolError",
     "VLABase",
     "MockVLABackend",
     "OpenVLA",

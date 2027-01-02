@@ -25,7 +25,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from types import MappingProxyType
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from uuid import UUID, uuid4
 
 from isonome.types import TensionID
@@ -34,6 +34,7 @@ from isonome.praxis.delegation import (
     DelegationGate,
     DelegationMode,
 )
+from isonome.praxis.dispatch import ToolDispatcher, UnknownToolError
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,13 @@ class ExecutionResult:
     validation_score: float = 0.0
     attempt: int = 0
     timestamp: float = field(default_factory=time.time)
+    # DEP-063: a wire error code when the failure is a routing error
+    # (0 = ordinary execution failure).  -32602 = unknown tool; see
+    # isonome.praxis.dispatch.UnknownToolError.
+    error_code: int = 0
+    # DEP-063: False when retrying cannot help (an unknown tool name has no
+    # handler now and will have none on the next attempt).
+    retryable: bool = True
 
 
 @dataclass
@@ -161,6 +169,8 @@ class ExecutionReport:
     # (``_batch_count``); 0 means "no identity" (hand-built or legacy) and
     # consumers keep the pre-fix behaviour.
     report_id: int = 0
+    # DEP-063: actions that failed because no handler served their tool_name
+    unknown_tool_failures: int = 0
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -339,8 +349,9 @@ class ActionOrchestrator:
 
     def execute_batch(
         self,
-        executor_fn: Callable[[Action], Any],
+        executor_fn: Callable[[Action], Any] | None = None,
         *,
+        handlers: Mapping[str, Callable[[Action], Any]] | None = None,
         validator_fn: Callable[[Action, Any], tuple[bool, float]] | None = None,
         approve_fn: Callable[[Action], bool] | None = None,
     ) -> ExecutionReport:
@@ -355,12 +366,22 @@ class ActionOrchestrator:
 
         Args:
             executor_fn: Called with an Action, returns the action's output.
+                With ``handlers`` it is the fallback for names no handler
+                serves; without ``handlers`` it serves every action (the
+                pre-DEP-063 behaviour, unchanged).
+            handlers: Optional ``{tool_name: callable(Action) -> Any}``
+                (DEP-063).  When given, ``action.tool_name`` selects the
+                callable; a name with no handler and no ``executor_fn``
+                fails as ``-32602 unknown tool`` and is not retried.
             validator_fn: Optional. Called with (Action, output) → (passed, score).
             approve_fn: Optional. Called for gated actions → True if approved.
 
         Returns:
             ExecutionReport with aggregate statistics.
         """
+        if executor_fn is None and handlers is None:
+            raise ValueError("execute_batch requires executor_fn or handlers")
+        dispatcher = ToolDispatcher(handlers or {}, fallback=executor_fn)
         self._batch_count += 1
         profile = self._get_tension_profile()
         t_start = time.time()
@@ -482,6 +503,7 @@ class ActionOrchestrator:
         completed_this_batch = 0
         failed_this_batch = 0
         retried_this_batch = 0
+        unknown_tool_failures = 0
 
         # Build level groups of QUEUED actions
         level_groups: dict[int, list[UUID]] = defaultdict(list)
@@ -521,7 +543,7 @@ class ActionOrchestrator:
 
                 # Execute with retry
                 result = self._execute_single(
-                    action, executor_fn, validator_fn, omega, policy
+                    action, dispatcher, validator_fn, omega, policy
                 )
 
                 self._states[aid] = (
@@ -529,6 +551,8 @@ class ActionOrchestrator:
                 )
                 self._results[aid].append(result)
                 self._total_executed += 1
+                if result.error_code == UnknownToolError.code:
+                    unknown_tool_failures += 1
 
                 # Count retries (attempt > 0 means at least one failure was recovered from)
                 if result.attempt > 0:
@@ -556,7 +580,7 @@ class ActionOrchestrator:
                 else:
                     failed_this_batch += 1
                     self._total_failed += 1
-                    if result.attempt < policy.max_retries:
+                    if result.retryable and result.attempt < policy.max_retries:
                         # Re-queue for retry
                         self._states[aid] = ActionState.QUEUED
                         queue.append(aid)
@@ -568,6 +592,7 @@ class ActionOrchestrator:
                     "tool_name": action.tool_name,
                     "success": result.success,
                     "error": result.error,
+                    "error_code": result.error_code,
                     "attempt": result.attempt,
                     "duration_ms": result.duration_ms,
                     "validation_score": result.validation_score,
@@ -600,17 +625,23 @@ class ActionOrchestrator:
             delegation_mode=delegation_mode_name,
             # DEP-041: identity = the batch ordinal incremented above.
             report_id=self._batch_count,
+            # DEP-063: how many actions had no handler for their tool_name.
+            unknown_tool_failures=unknown_tool_failures,
         )
 
     def _execute_single(
         self,
         action: Action,
-        executor_fn: Callable[[Action], Any],
+        dispatcher: ToolDispatcher,
         validator_fn: Callable[[Action, Any], tuple[bool, float]] | None,
         omega: float,
         policy: RetryPolicy,
     ) -> ExecutionResult:
         """Execute one action with retry and validation.
+
+        The handler is resolved once, before the first attempt: an unknown
+        ``tool_name`` is a routing error (``-32602``), not a transient one, so
+        it fails immediately, is not retried and does not sleep.
 
         Validation depth (omega) controls:
         - omega < 0.2: No validation (execute_fast)
@@ -619,6 +650,20 @@ class ActionOrchestrator:
         """
         last_error = ""
         output = None
+
+        t_resolve = time.time()
+        try:
+            executor_fn = dispatcher.resolve(action)
+        except UnknownToolError as exc:
+            return ExecutionResult(
+                action_id=action.id,
+                success=False,
+                error=str(exc),
+                duration_ms=(time.time() - t_resolve) * 1000,
+                attempt=0,
+                error_code=exc.code,
+                retryable=False,
+            )
 
         for attempt in range(policy.max_retries + 1):
             t0 = time.time()

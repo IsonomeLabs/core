@@ -13,19 +13,23 @@ What iteration-067 added (roadmap P0, the declaration only):
     annotation hints per tool, a sha256 digest over the canonical wire dict,
     and a ``tools/list`` view sorted by name.
 
-What it deliberately did **not** add — the panel reports each as an open
-follow-up, not as a regression:
+DEP-063 P1 (iteration-068) adds the dispatcher in a second module,
+``isonome/praxis/dispatch.py``: ``ToolDispatcher`` maps ``tool_name`` to a
+callable, ``execute_batch(handlers=...)`` routes through it, and an unknown
+name fails as ``-32602`` (not retried).  The legacy ``executor_fn`` stays the
+fallback, so every pre-DEP-063 caller is unchanged.  ``tools.py`` itself is
+still declaration-only.
 
-  - no dispatch / handler map (DEP-063): ``tools.py`` names no handler and
-    ``execute_batch`` still takes ONE ``executor_fn`` for every action;
-  - no argument validation (DEP-063): nothing calls the schema;
+What neither change added — the panel reports each as an open follow-up, not
+as a regression:
+
+  - no argument validation (DEP-068): the schema is generated, never read;
   - ``Action`` is still 12 fields with a bare ``tool_name: str`` and no
-    schema field.
+    schema field (DEP-064 derives risk from annotations, not yet wired).
 
-``flags["dep062"]`` fires when any contract statement stops holding.
-``flags["p0_only"]`` is the scope boundary and is expected True: it says the
-surface declares and validates nothing.  A tools module that suddenly grows a
-handler without a contract statement would flip it, which is the point.
+``flags["dep062"]`` / ``flags["dep063"]`` fire when their statements stop
+holding.  ``flags["p0_only"]`` is the old scope boundary and is now expected
+False: a dispatcher exists.
 
 The contract (iteration-067):
 
@@ -47,6 +51,7 @@ import pathlib
 from typing import Any
 
 TOOLS_SOURCE = "isonome/praxis/tools.py"
+DISPATCH_SOURCE = "isonome/praxis/dispatch.py"
 ORCHESTRATOR_SOURCE = "isonome/praxis/orchestrator.py"
 REASONING_SOURCE = "isonome/cognition/reasoning.py"
 
@@ -91,6 +96,19 @@ DISPATCH_NAMES = {
     "invoke",
     "call_tool",
 }
+#: the DEP-062 statements (declaration) and the DEP-063 statement (dispatch)
+DEP062_KEYS = (
+    "seven_names_declared",
+    "row_shape_is_wire_shaped",
+    "annotations_classify_every_tool",
+    "digests_stable_and_distinct",
+    "unknown_tool_is_none",
+    "declaration_module_is_declaration_only",
+    "listing_is_cheap",
+)
+DEP063_KEYS = ("dispatch_routes_by_tool_name",)
+#: dispatch.py is package code: it may import isonome.praxis.tools
+DISPATCH_ALLOWED_IMPORTS = ALLOWED_IMPORTS | {"isonome"}
 ACTION_FIELD_COUNT = 12
 CONTEXT_TAX_TOKENS_CEILING = 2000
 SCHEMA_CHARS_CEILING = 800
@@ -198,6 +216,7 @@ def _static(root: pathlib.Path) -> tuple[dict[str, Any], bool]:
 
     orch = _parse(root / ORCHESTRATOR_SOURCE)
     reason = _parse(root / REASONING_SOURCE)
+    disp = _parse(root / DISPATCH_SOURCE)
 
     classes = {
         node.name: sorted(
@@ -232,8 +251,37 @@ def _static(root: pathlib.Path) -> tuple[dict[str, Any], bool]:
         "action_tool_name_annotated": _action_tool_name_is_str(orch),
         "execute_batch_params": eb_params,
         "execute_batch_has_handlers_param": any("handler" in p for p in eb_params),
+        "dispatch": _dispatch_static(disp),
     }
     return facts, True
+
+
+def _dispatch_static(disp: ast.Module | None) -> dict[str, Any]:
+    """AST read of the dispatcher module (DEP-063 P1)."""
+    if disp is None:
+        return {"available": False}
+    imports = _module_imports(disp)
+    classes = sorted(
+        node.name for node in disp.body if isinstance(node, ast.ClassDef)
+    )
+    return {
+        "available": True,
+        "source": DISPATCH_SOURCE,
+        "classes": classes,
+        "class_methods": {
+            node.name: sorted(
+                stmt.name for stmt in node.body if isinstance(stmt, ast.FunctionDef)
+            )
+            for node in disp.body
+            if isinstance(node, ast.ClassDef)
+        },
+        "imports": sorted(imports),
+        "imports_allowed_only": sorted(imports)
+        == sorted(imports & DISPATCH_ALLOWED_IMPORTS),
+        "imports_mcp": "mcp" in imports,
+        "has_dispatcher": _class(disp, "ToolDispatcher") is not None,
+        "has_unknown_tool_error": _class(disp, "UnknownToolError") is not None,
+    }
 
 
 def _action_tool_name_is_str(orch: ast.Module | None) -> bool:
@@ -269,6 +317,161 @@ def _action_probe() -> dict[str, Any]:
         ),
         "tool_name_is_str": isinstance(action.tool_name, str),
         "tool_name_hint": type(action.tool_name).__name__,
+    }
+
+
+def _dispatch_probe() -> dict[str, Any]:
+    """DEP-063 P1: tool_name selects the handler; unknown is -32602."""
+    from isonome.praxis.dispatch import (
+        TOOL_NOT_FOUND_CODE,
+        ToolDispatcher,
+        UnknownToolError,
+    )
+    from isonome.praxis.orchestrator import Action, ActionOrchestrator
+    from isonome.praxis.pillar import PraxisPillar
+    from isonome.types import AgentIdentity, AgentState
+
+    calls: list[str] = []
+
+    def fetch(action: Action) -> str:
+        calls.append("fetch")
+        return "F"
+
+    def write(action: Action) -> str:
+        calls.append("write")
+        return "W"
+
+    dispatcher = ToolDispatcher({"fetch": fetch, "write": write})
+    routed = {
+        name: dispatcher.dispatch(Action(description="probe", tool_name=name))
+        for name in ("fetch", "write")
+    }
+    unknown: dict[str, Any] = {}
+    try:
+        dispatcher.handler_for("delete_database")
+    except UnknownToolError as exc:
+        unknown = {
+            "code": exc.code,
+            "tool_name": exc.tool_name,
+            "known": list(exc.known),
+            "error_keys": sorted(exc.to_error()),
+        }
+
+    # two actions, two handlers, one batch
+    orch = ActionOrchestrator()
+    orch.register_batch(
+        [
+            Action(description="read the notes", tool_name="fetch"),
+            Action(description="write the notes", tool_name="write"),
+        ]
+    )
+    seen: list[str] = []
+
+    def hf(action: Action) -> str:
+        seen.append("fetch")
+        return "F"
+
+    def hw(action: Action) -> str:
+        seen.append("write")
+        return "W"
+
+    report = orch.execute_batch(handlers={"fetch": hf, "write": hw})
+    handlers_seen = sorted(seen)
+
+    # an unknown tool through execute_batch
+    orch_u = ActionOrchestrator()
+    orch_u.register_action(
+        Action(description="delete the database", tool_name="delete_database")
+    )
+    report_u = orch_u.execute_batch(handlers={"fetch": hf})
+    entry = orch_u.execution_log[-1]
+
+    # the legacy path: one executor_fn for every action, unchanged
+    orch_l = ActionOrchestrator()
+    orch_l.register_batch(
+        [
+            Action(description="a", tool_name="fetch"),
+            Action(description="b", tool_name="write"),
+        ]
+    )
+    legacy_seen: list[str] = []
+    report_l = orch_l.execute_batch(
+        lambda a: legacy_seen.append(a.tool_name) or "ok"
+    )
+
+    # handlers + executor_fn: the executor is the fallback
+    orch_f = ActionOrchestrator()
+    orch_f.register_batch(
+        [
+            Action(description="a", tool_name="fetch"),
+            Action(description="b", tool_name="custom"),
+        ]
+    )
+    fallback_seen: list[str] = []
+    report_f = orch_f.execute_batch(
+        lambda a: fallback_seen.append(a.tool_name) or "fb",
+        handlers={"fetch": hf},
+    )
+
+    # the production path: PraxisPillar(handlers=...)
+    pillar = PraxisPillar(name="probe-dispatch", handlers={"fetch": lambda a: "F"})
+    pillar.initialize(AgentState(identity=AgentIdentity(name="probe-dispatch")))
+    pillar.orchestrator.register_action(
+        Action(description="read the notes", tool_name="fetch")
+    )
+    pillar_report = pillar.execute_pending()
+
+    # neither executor_fn nor handlers is a usage error, not a silent no-op
+    requires = False
+    try:
+        ActionOrchestrator().execute_batch()
+    except ValueError:
+        requires = True
+
+    # scope: the schema is not consulted — a malformed params still reaches the
+    # handler (argument validation is DEP-068, not this change)
+    orch_p = ActionOrchestrator()
+    orch_p.register_action(
+        Action(description="r", tool_name="fetch", params={"nonsense": 1})
+    )
+    params_seen: list[dict[str, Any]] = []
+    report_p = orch_p.execute_batch(
+        handlers={"fetch": lambda a: params_seen.append(dict(a.params)) or "R"}
+    )
+
+    return {
+        "distinct_handlers_routed": len(set(routed.values())),
+        "routed_outputs": routed,
+        "dispatch_calls": len(calls),
+        "handler_names": list(dispatcher.names()),
+        "unknown_tool_error_code": unknown.get("code"),
+        "unknown_tool_error_tool_name": unknown.get("tool_name"),
+        "unknown_tool_known": unknown.get("known"),
+        "unknown_tool_error_keys": unknown.get("error_keys", []),
+        "code_constant": TOOL_NOT_FOUND_CODE,
+        "handlers_batch_completed": report.actions_completed,
+        "handlers_batch_seen": handlers_seen,
+        "handlers_batch_distinct": len(set(handlers_seen)),
+        "handlers_batch_unknown_failures": report.unknown_tool_failures,
+        "unknown_failures": report_u.unknown_tool_failures,
+        "unknown_failed": report_u.actions_failed,
+        "unknown_attempt": entry["attempt"],
+        "unknown_error_code": entry["error_code"],
+        "unknown_retried": report_u.actions_retried,
+        "legacy_completed": report_l.actions_completed,
+        "legacy_seen": sorted(legacy_seen),
+        "legacy_one_executor": len(legacy_seen) == 2,
+        "fallback_completed": report_f.actions_completed,
+        "fallback_seen": sorted(fallback_seen),
+        "pillar_handlers_completed": (
+            pillar_report.actions_completed if pillar_report is not None else 0
+        ),
+        "requires_executor_or_handlers": requires,
+        "no_argument_validation": bool(
+            report_p.actions_completed == 1
+            and params_seen
+            and "nonsense" in params_seen[0]
+        ),
     }
 
 
@@ -419,6 +622,7 @@ def _measure() -> dict[str, Any]:
             "names_match": [r["name"] for r in pillar_rows] == names,
         },
         "action": _action_probe(),
+        "dispatch": _dispatch_probe(),
     }
 
 
@@ -430,6 +634,8 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
     listing = measured.get("listing", {})
     action = measured.get("action", {})
     pillar = measured.get("pillar", {})
+    dispatched = measured.get("dispatch", {}) or {}
+    dispatch_mod = static.get("dispatch", {}) or {}
     annotations = tools.get("annotations_by_tool", {}) or {}
 
     vocab_ok = sorted(static.get("infer_tool_literals", [])) == sorted(
@@ -483,8 +689,8 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
             and lookup.get("duplicate_register_raises")
             and lookup.get("invalid_name_rejected")
         ),
-        # declaration only: no dispatcher in the module, Action unchanged, one executor
-        "declaration_only_no_dispatch": bool(
+        # tools.py stays declaration-only; the dispatcher lives in dispatch.py
+        "declaration_module_is_declaration_only": bool(
             static.get("dispatch_identifiers") == []
             and static.get("imports_allowed_only")
             and static.get("imports_mcp") is False
@@ -494,7 +700,30 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
             and static.get("action_field_count") == ACTION_FIELD_COUNT
             and static.get("action_has_schema_field") is False
             and static.get("action_tool_name_annotated")
-            and static.get("execute_batch_has_handlers_param") is False
+            and dispatch_mod.get("imports_mcp") is False
+            and dispatch_mod.get("imports_allowed_only")
+        ),
+        # DEP-063: tool_name selects the handler; unknown name is -32602, not retried
+        "dispatch_routes_by_tool_name": bool(
+            static.get("execute_batch_has_handlers_param")
+            and dispatch_mod.get("has_dispatcher")
+            and dispatch_mod.get("has_unknown_tool_error")
+            and dispatched.get("distinct_handlers_routed") == 2
+            and dispatched.get("dispatch_calls") == 2
+            and dispatched.get("handler_names") == ["fetch", "write"]
+            and dispatched.get("handlers_batch_completed") == 2
+            and dispatched.get("handlers_batch_distinct") == 2
+            and dispatched.get("unknown_tool_error_code") == -32602
+            and dispatched.get("unknown_error_code") == -32602
+            and dispatched.get("unknown_failures") == 1
+            and dispatched.get("unknown_attempt") == 0
+            and dispatched.get("unknown_retried") == 0
+            and dispatched.get("legacy_completed") == 2
+            and dispatched.get("legacy_seen") == ["fetch", "write"]
+            and dispatched.get("legacy_one_executor")
+            and dispatched.get("fallback_completed") == 2
+            and dispatched.get("pillar_handlers_completed") == 1
+            and dispatched.get("requires_executor_or_handlers")
         ),
         # the listing is cheap enough to sell against the attention budget
         "listing_is_cheap": bool(
@@ -518,7 +747,7 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
             "available": False,
             "root": str(root),
             "sources": {"tools": TOOLS_SOURCE, "orchestrator": ORCHESTRATOR_SOURCE},
-            "flags": {"dep062": True, "p0_only": True},
+            "flags": {"dep062": True, "dep063": True, "p0_only": True},
         }
     try:
         measured = _measure()
@@ -535,9 +764,16 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
         vocab["infer_tool_literals"] = static.get("infer_tool_literals", [])
 
     contract = _contract(static, measured) if measured else {}
+    dep062_keys = tuple(k for k in DEP062_KEYS if k in (contract or {}))
+    dep063_keys = tuple(k for k in DEP063_KEYS if k in (contract or {}))
     flags = {
-        "dep062": bool(error) or not contract or not all(contract.values()),
-        # scope boundary, expected: 0 dispatch identifiers, one executor, no schema on Action
+        "dep062": bool(error)
+        or not contract
+        or not all(contract.get(k, False) for k in (dep062_keys or DEP062_KEYS)),
+        "dep063": bool(error)
+        or not contract
+        or not all(contract.get(k, False) for k in (dep063_keys or DEP063_KEYS)),
+        # the old scope boundary (declaration only): now expected False
         "p0_only": bool(
             static.get("dispatch_identifiers") == []
             and static.get("execute_batch_has_handlers_param") is False
@@ -550,6 +786,7 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
         "measured_by": "ast+twin",
         "sources": {
             "tools": TOOLS_SOURCE,
+            "dispatch": DISPATCH_SOURCE,
             "orchestrator": ORCHESTRATOR_SOURCE,
             "reasoning": REASONING_SOURCE,
         },
@@ -561,7 +798,7 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
         "error": error,
         "flags": flags,
         "open_items": [
-            "DEP-063 · dispatcher + argument validation",
+            "DEP-068 · argument validation against inputSchema",
             "DEP-064 · annotations → action risk",
             "DEP-065 · per-tool grant",
             "DEP-066 · LLM tool slots",

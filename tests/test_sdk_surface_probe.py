@@ -68,10 +68,12 @@ class TestCellANamespace:
         # 107 -> 108 with praxis/tools.py (DEP-062 P0): ToolSpec, ToolArgs,
         # ToolAnnotations, ToolCatalog are the 4 new classes and
         # default_tool_specs / default_tool_catalog / tools_list the 3 functions.
-        assert a["python_files"] == 108
-        assert a["public_classes"] == 239
+        # 108 -> 109 with praxis/dispatch.py (DEP-063 P1): ToolDispatcher and
+        # UnknownToolError are the 2 new classes, no new functions.
+        assert a["python_files"] == 109
+        assert a["public_classes"] == 241
         assert a["public_functions"] == 32
-        assert a["docstring_coverage"] == pytest.approx(0.8745, abs=1e-4)
+        assert a["docstring_coverage"] == pytest.approx(0.8755, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [
@@ -262,8 +264,8 @@ class TestCellHWheel:
         assert w["examples_shipped"] == 0
         assert w["tests_shipped"] == 0
         assert w["dashboard_shipped"] == 0
-        # +1: isonome/praxis/tools.py (DEP-062 P0)
-        assert w["file_count"] == 112
+        # +1: isonome/praxis/tools.py (DEP-062 P0); +1: praxis/dispatch.py (DEP-063 P1)
+        assert w["file_count"] == 113
         assert any("isonome = isonome.cli:app" in ln for ln in w["entry_points"])
         assert w["has_py_typed"] is False
         joined = "\n".join(w["requires_dist"])

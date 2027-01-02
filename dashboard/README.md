@@ -740,7 +740,7 @@ twin stream, and the live rows read both calibrators the demo agent wires.
   `static`, `live` (`reasoning`, `gate`, `same_calibrator`), `flags`,
   `contract`, `contract_held`, `contract_total`.
 
-### 🧰 Tool Surface · Declaration (DEP-062 P0 · iteration-067)
+### 🧰 Tool Surface · Declaration + Dispatch (DEP-062 P0 · DEP-063 P1 · iteration-067/068)
 
 `isonome/praxis/tools.py` is the tool **declaration**: seven `ToolSpec`s
 (`analyze execute fetch report search validate write`), one shared typed
@@ -764,32 +764,45 @@ twin of `examples/mcp_surface_probe.py` cell `I` plus an AST read of
   tools); `BUDGET USE` `0.0118 of 128000 tokens` (the attention system's
   capacity).
 - **Scope row**: `ACTION` `12 fields · schema field absent · tool_name: str`;
-  `DISPATCH` `0 dispatch ids · one executor_fn (self, executor_fn, validator_fn,
-  approve_fn)` — `tools.py` names no handler and `execute_batch` still takes a
-  single executor for every action; `IMPORTS` stdlib + `pydantic` only, no
-  `mcp`; `LIVE PRAXIS` `7 rows · match` from the demo agent's pillar this tick.
-- **Contract** (`contract`, seven statements, `CONTRACT` `7/7`): seven names
+  `DISPATCH` `0 dispatch ids in tools.py · handlers param · 2 callables routed ·
+  unknown -32602 (self, executor_fn, handlers, validator_fn, approve_fn)` —
+  `tools.py` stays declaration-only and the dispatcher lives in
+  `praxis/dispatch.py`; `IMPORTS` stdlib + `pydantic` only, no `mcp`;
+  `LIVE PRAXIS` `7 rows · match` from the demo agent's pillar this tick.
+- **Dispatch (DEP-063 P1, iteration-068)**: `praxis/dispatch.py` `ToolDispatcher`
+  maps `tool_name` → callable (`handler_for` → handler, then optional `fallback`,
+  then `UnknownToolError` with `code -32602`); `UnknownToolError.to_error()` is the
+  JSON-RPC `{code, message, data}` object. `execute_batch(executor_fn=None, *,
+  handlers=None, …)` builds the dispatcher once per batch; an unknown name fails at
+  `attempt 0` with `error_code -32602` and `retryable False` (never re-queued, no
+  sleep), counted in `ExecutionReport.unknown_tool_failures`. The legacy call shape
+  is the same dispatcher with an empty handler map and `executor_fn` as fallback,
+  so it is unchanged.
+- **Contract** (`contract`, eight statements, `CONTRACT` `8/8`): the seven DEP-062
+  statements (below) plus `dispatch_routes_by_tool_name` — seven names
   declared (= `_infer_tool` literals, all reachable, pillar serves 7); row is
   the wire shape; every tool annotated; digests distinct/stable/round-trip;
   unknown name is `None` (not a default), `delete_database` not listed,
-  duplicates and bad names raise; declaration-only (0 dispatch ids, `Action`
-  unchanged, one executor); listing is cheap (≤2000 tokens, ≤800 schema chars,
-  <2% of the budget). `flags["dep062"]` fires when any statement breaks (badge
-  `DECLARATION REGRESSION`, red). `flags["p0_only"]` is the **scope boundary**
-  and is expected `True` — it says the surface declares and validates nothing —
-  rendered as `P0 ONLY` in the badge and `OPEN · DECLARATION ONLY · 5
-  FOLLOW-UPS` in the flags row. `flags["p0_only"]` flips False if a dispatcher
-  appears without a contract statement, which is the point.
-- **Open follow-ups** (`open_items`, reported, not failed): DEP-063 dispatcher
-  + argument validation, DEP-064 annotations → action risk, DEP-065 per-tool
-  grant, DEP-066 LLM tool slots, DEP-067 `AWAITING_INPUT`.
+  duplicates and bad names raise; declaration-only (0 dispatch ids in
+  `tools.py`, `Action` unchanged); listing is cheap (≤2000 tokens, ≤800 schema
+  chars, <2% of the budget). `flags["dep062"]` / `flags["dep063"]` fire when any
+  statement breaks (badge `SURFACE REGRESSION`, red). `flags["p0_only"]` is the
+  old declaration-only scope boundary: expected **`False`** now that a dispatcher
+  exists — the badge reads `8/8 HELD · P0+P1`, and the flags row
+  `CLOSED · A DISPATCHER EXISTS · 5 FOLLOW-UPS`. It would only flip `True` if the
+  dispatcher disappeared again without a statement to explain it.
+- **Open follow-ups** (`open_items`, reported, not failed): DEP-068 argument
+  validation against `inputSchema`, DEP-064 annotations → action risk, DEP-065
+  per-tool grant, DEP-066 LLM tool slots, DEP-067 `AWAITING_INPUT`.
 - **Tables**: the seven tools with their `read_only` / `destructive` /
   `idempotent` verdicts, digest prefix (8 hex) and required args; then one row
   per contract statement (statement, `static + twin`, `PASS` / `FAIL`).
-- **Honest scope**: the twin rebuilds the seven specs and a `tools/list`
-  envelope each call and is cached per root (`_TOOL_SURFACE_CACHE`). It proves
-  the declaration is *self-consistent* and *priced*, not that anything consumes
-  it — `tools_list()` returns dicts and never calls. `state["tool_surface"]` is
+- **Honest scope**: the twin rebuilds the seven specs, a `tools/list`
+  envelope and a two-name dispatch each call and is cached per root
+  (`_TOOL_SURFACE_CACHE`). It proves the declaration is *self-consistent*,
+  *priced* and *routable* — not that the schema is enforced: the dispatcher
+  routes on `tool_name` and never reads `inputSchema` (DEP-068), and nothing in
+  the package calls `tools_list()`. `state["tool_surface"]` is
   the payload: `static` (full `analyze()` result), `live` (`praxis`:
   `tool_count`, `names`, `names_match`, `catalog_size`), `flags`, `contract`,
   `contract_held`, `contract_total`, `open_items`.

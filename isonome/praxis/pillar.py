@@ -16,10 +16,11 @@ execution results to Mneme for learning.
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from isonome.base import BasePillar
 from isonome.praxis.delegation import DelegationGate
+from isonome.praxis.dispatch import ToolDispatcher
 from isonome.praxis.orchestrator import (
     Action,
     ActionOrchestrator,
@@ -69,6 +70,7 @@ class PraxisPillar(BasePillar):
         name: str | None = None,
         *,
         executor_fn: Callable[[Action], Any] | None = None,
+        handlers: Mapping[str, Callable[[Action], Any]] | None = None,
         validator_fn: Callable[[Action, Any], tuple[bool, float]] | None = None,
         approve_fn: Callable[[Action], bool] | None = None,
         max_parallel: int = 8,
@@ -85,6 +87,13 @@ class PraxisPillar(BasePillar):
         Args:
             name: Pillar display name.
             executor_fn: Called for each action — actually executes the tool.
+                With ``handlers`` it is the fallback for names no handler
+                serves.
+            handlers: Optional ``{tool_name: callable(Action) -> Any}``
+                (DEP-063).  When given, an action's ``tool_name`` selects the
+                callable; a name with no handler and no ``executor_fn`` fails
+                as ``-32602 unknown tool``.  Names should be declared in
+                ``tool_catalog`` to be listable.
             validator_fn: Optional post-execution validation.
             approve_fn: Optional callback to approve safety-gated actions.
             max_parallel: Maximum concurrent executions.
@@ -105,7 +114,15 @@ class PraxisPillar(BasePillar):
             momentum_approaching_multiplier=momentum_approaching_multiplier,
             momentum_stress_modulation_enabled=momentum_stress_modulation_enabled,
         )
+        if executor_fn is None and handlers is None:
+            pass  # neither wired: execute_pending() returns None
+        else:
+            # fail fast on a non-callable handler or an empty key
+            ToolDispatcher(handlers or {}, fallback=executor_fn)
         self._executor_fn = executor_fn
+        self._handlers: dict[str, Callable[[Action], Any]] | None = (
+            dict(handlers) if handlers else None
+        )
         self._validator_fn = validator_fn
         self._approve_fn = approve_fn
         self._max_parallel = max_parallel
@@ -307,12 +324,15 @@ class PraxisPillar(BasePillar):
         After execution, emits feedback to the equilibrium engine
         based on success/failure rates.
         """
-        if self._executor_fn is None:
-            logger.warning(f"{self.name}: no executor_fn configured, cannot execute")
+        if self._executor_fn is None and self._handlers is None:
+            logger.warning(
+                f"{self.name}: no executor_fn or handlers configured, cannot execute"
+            )
             return
 
         self._last_report = self.orchestrator.execute_batch(
             executor_fn=self._executor_fn,
+            handlers=self._handlers,
             validator_fn=self._validator_fn,
             approve_fn=self._approve_fn,
         )
@@ -463,7 +483,9 @@ class PraxisPillar(BasePillar):
 
     def execute_pending(self) -> ExecutionReport | None:
         """Execute all pending actions and return the report."""
-        if self.orchestrator is None or self._executor_fn is None:
+        if self.orchestrator is None or (
+            self._executor_fn is None and self._handlers is None
+        ):
             return None
         self._run_execution_batch()
         return self._last_report
@@ -503,6 +525,7 @@ class PraxisPillar(BasePillar):
             "name": self.name,
             "max_parallel": self._max_parallel,
             "has_executor_fn": self._executor_fn is not None,
+            "has_handlers": bool(self._handlers),
             "has_validator_fn": self._validator_fn is not None,
             "has_approve_fn": self._approve_fn is not None,
             "has_calibrator_reference": calibrator_wired,

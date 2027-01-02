@@ -6323,8 +6323,13 @@ function renderToolSurface(state) {
          (action.has_schema_field ? "PRESENT" : "absent") +
          " \u00b7 tool_name: " + (action.tool_name_is_str ? "str" : "typed")));
   const ep = s.execute_batch_params || [];
-  put("ts-dispatch", ((s.dispatch_identifiers || []).length) + " dispatch ids \u00b7 " +
-      (s.execute_batch_has_handlers_param ? "HANDLER MAP" : "one executor_fn") +
+  const dm = s.dispatch || {};
+  const dispatched = meas.dispatch || {};
+  put("ts-dispatch", ((s.dispatch_identifiers || []).length) + " dispatch ids in tools.py \u00b7 " +
+      (s.execute_batch_has_handlers_param ? "handlers param" : "one executor_fn") +
+      " \u00b7 " + (dispatched.distinct_handlers_routed === undefined ? "--"
+        : dispatched.distinct_handlers_routed + " callables routed") +
+      (dispatched.unknown_tool_error_code ? " \u00b7 unknown " + dispatched.unknown_tool_error_code : "") +
       (ep.length ? " (" + ep.join(", ") + ")" : ""));
   put("ts-imports", (s.imports || []).join(", ") || "--");
   if (liveP) {
@@ -6334,12 +6339,12 @@ function renderToolSurface(state) {
   }
   put("ts-contract", (ts.contract_held || 0) + "/" + (ts.contract_total || 0));
 
-  if (flags.dep062) {
-    badge.textContent = "DECLARATION REGRESSION";
+  if (flags.dep062 || flags.dep063) {
+    badge.textContent = "SURFACE REGRESSION";
     badge.className = "desc-badge desc-over";
   } else {
     badge.textContent = (ts.contract_held || 0) + "/" + (ts.contract_total || 0) + " HELD" +
-      (flags.p0_only ? " \u00b7 P0 ONLY" : "");
+      (flags.p0_only ? " \u00b7 P0 ONLY" : " \u00b7 P0+P1");
     badge.className = "desc-badge";
   }
 
@@ -6347,9 +6352,11 @@ function renderToolSurface(state) {
   flagsEl.innerHTML =
     '<span class="credit-flag ' + (flags.dep062 ? "credit-flag-active" : "credit-flag-clear") + '">' +
     (flags.dep062 ? "" : "CLEAR \u00b7 ") + "DEP-062 \u00b7 SEVEN TOOLS DECLARED</span>" +
+    '<span class="credit-flag ' + (flags.dep063 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep063 ? "" : "CLEAR \u00b7 ") + "DEP-063 \u00b7 DISPATCH BY TOOL_NAME</span>" +
     '<span class="credit-flag ' + (flags.p0_only ? "credit-flag-active" : "credit-flag-clear") + '">' +
     (flags.p0_only ? "OPEN \u00b7 DECLARATION ONLY \u00b7 " + openItems.length + " FOLLOW-UPS" :
-      "CLOSED \u00b7 A DISPATCHER EXISTS") + "</span>";
+      "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 " + openItems.length + " FOLLOW-UPS") + "</span>";
 
   thead.innerHTML = "<tr>" +
     '<th title="declared tool name (DEFAULT_TOOL_NAMES, sorted)">Tool</th>' +
@@ -6385,7 +6392,8 @@ function renderToolSurface(state) {
     annotations_classify_every_tool: "ANNOTATIONS \u00b7 5 read-only+idempotent, write mutating, execute the only destructive one",
     digests_stable_and_distinct: "DIGESTS \u00b7 7 distinct sha256, stable across a rebuild, round-trip equal, changes with the description",
     unknown_tool_is_none: "LOOKUP \u00b7 unknown name is None (not a default); delete_database not listed; duplicates and bad names raise",
-    declaration_only_no_dispatch: "SCOPE \u00b7 0 dispatch ids in tools.py, stdlib+pydantic only, Action 12 fields with no schema, one executor_fn",
+    declaration_module_is_declaration_only: "SCOPE \u00b7 0 dispatch ids in tools.py, stdlib+pydantic only, dispatch.py stdlib-only, Action 12 fields with no schema",
+    dispatch_routes_by_tool_name: "DISPATCH \u00b7 tool_name selects the handler (2 names, 2 callables); unknown \u2192 -32602, not retried; executor_fn still the fallback; pillar wired; schema unread (DEP-068)",
     listing_is_cheap: "TAX \u00b7 the tools/list envelope is " + (listing.estimated_tokens === undefined ? "?" : listing.estimated_tokens) +
       " tokens (" + (listing.tokens_per_tool === undefined ? "?" : listing.tokens_per_tool) + "/tool), schema " +
       (tools.schema_chars === undefined ? "?" : tools.schema_chars) + " chars",
@@ -6411,11 +6419,11 @@ function renderToolSurface(state) {
 
   const warnings = [];
   if (root.error) warnings.push("TWIN FAILED: " + root.error);
-  if (flags.dep062) {
+  if (flags.dep062 || flags.dep063) {
     const failed = keys.filter((k) => !contract[k]);
-    warnings.push("TOOL DECLARATION (DEP-062): " + failed.length + " of " + keys.length +
+    warnings.push("TOOL SURFACE (DEP-062 / DEP-063): " + failed.length + " of " + keys.length +
       " statement(s) no longer hold \u2014 " + failed.join(", ") +
-      ". tools/list may no longer describe the seven names the planner can emit.");
+      ". tools/list may no longer describe the seven names the planner can emit, or a tool call may no longer route by name.");
   }
   if (warnings.length) {
     warn.style.display = "block";
@@ -6425,10 +6433,12 @@ function renderToolSurface(state) {
     warn.textContent = "";
   }
 
-  note.textContent = "Static twin of examples/mcp_surface_probe.py cell I plus an AST read of " +
-    "isonome/praxis/tools.py, praxis/orchestrator.py (Action, execute_batch) and " +
-    "cognition/reasoning.py (_infer_tool literals). The declaration exists; nothing consumes " +
-    "it yet. Open follow-ups reported, not failed: " +
+  note.textContent = "Static twin of examples/mcp_surface_probe.py cell I (declaration) and cell B " +
+    "(dispatch) plus an AST read of isonome/praxis/tools.py, praxis/dispatch.py, " +
+    "praxis/orchestrator.py (Action, execute_batch) and cognition/reasoning.py " +
+    "(_infer_tool literals). DEP-062 declares the seven tools; DEP-063 routes a tool_name to a " +
+    "handler and fails an unknown one as -32602. The schema is generated and not yet read. " +
+    "Open follow-ups reported, not failed: " +
     (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 

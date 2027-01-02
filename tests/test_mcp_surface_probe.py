@@ -95,6 +95,8 @@ class TestCellAToolSurface:
     def test_the_declaration_is_an_addition_and_nothing_else_grew_one(self, a):
         assert a["wired_modules"] == [
             "isonome/praxis/__init__.py",
+            "isonome/praxis/dispatch.py",
+            "isonome/praxis/orchestrator.py",
             "isonome/praxis/pillar.py",
             "isonome/praxis/tools.py",
         ]
@@ -113,6 +115,8 @@ class TestCellAToolSurface:
     def test_no_tool_classes_outside_the_declaration(self, a):
         assert a["tool_classes_legacy"] == []
         assert a["tool_classes"] == [
+            "dispatch.ToolDispatcher",
+            "dispatch.UnknownToolError",
             "tools.ToolAnnotations",
             "tools.ToolArgs",
             "tools.ToolCatalog",
@@ -123,19 +127,26 @@ class TestCellAToolSurface:
 class TestCellBDispatch:
     """tool_name is a label that no dispatcher reads."""
 
-    def test_three_references_in_the_orchestrator(self, b):
-        assert b["tool_name_reference_count"] == 3
+    def test_references_are_in_the_orchestrator_and_the_dispatcher(self, b):
+        assert b["tool_name_reference_count"] == 6
         assert all(
-            site.startswith("isonome/praxis/orchestrator.py:")
+            site.startswith(
+                ("isonome/praxis/orchestrator.py:", "isonome/praxis/dispatch.py:")
+            )
             for site in b["tool_name_reference_sites"]
         )
 
     def test_no_branch_or_lookup_on_tool_name(self, b):
         assert b["tool_name_branch_or_lookup_sites"] == 0
 
-    def test_execute_batch_takes_one_executor(self, b):
+    def test_execute_batch_takes_executor_and_handlers(self, b):
         assert b["executor_parameters"] == ["executor_fn"]
-        assert b["handler_map_parameters"] == []
+        assert b["handler_map_parameters"] == ["handlers"]
+        names = [p["name"] for p in b["execute_batch_parameters"]]
+        assert names == ["self", "executor_fn", "handlers", "validator_fn", "approve_fn"]
+        kinds = {p["name"]: p["kind"] for p in b["execute_batch_parameters"]}
+        assert kinds["handlers"] == "KEYWORD_ONLY"
+        assert kinds["executor_fn"] == "POSITIONAL_OR_KEYWORD"
 
     def test_action_has_no_awaiting_input_state(self, b):
         assert b["action_state_count"] == 9
@@ -147,6 +158,34 @@ class TestCellBDispatch:
         assert sorted(b["runtime_log_tool_names"]) == ["delete_database", "fetch"]
         assert b["runtime_log_successes"] == [True, True]
         assert b["runtime_distinct_handlers"] == 1
+
+    # ── DEP-063 P1: the handler-map arm ──────────────────────────────
+
+    def test_handler_map_routes_two_names_to_two_callables(self, b):
+        assert b["handler_map_routes"] == {"fetch": "F", "write": "W"}
+        assert b["handler_map_outputs_distinct"] is True
+        assert b["dispatcher_dispatch_calls"] == 2
+        assert b["dispatcher_handler_names"] == ["fetch", "write"]
+
+    def test_unknown_tool_is_32602(self, b):
+        assert b["unknown_tool_error_code"] == -32602
+        assert b["unknown_tool_error_tool_name"] == "delete_database"
+        assert b["unknown_tool_error_known"] == ["fetch", "write"]
+
+    def test_execute_batch_handlers_two_tools_two_callables(self, b):
+        assert b["execute_batch_handlers_completed"] == 2
+        assert b["execute_batch_handlers_seen"] == ["fetch", "write"]
+        assert b["execute_batch_handlers_distinct"] == 2
+
+    def test_execute_batch_unknown_tool_fails_once_without_retry(self, b):
+        assert b["execute_batch_unknown_tool_failed"] == 1
+        assert b["execute_batch_unknown_tool_counted"] == 1
+        assert b["execute_batch_unknown_tool_attempt"] == 0
+        assert b["execute_batch_unknown_tool_error_code"] == -32602
+        assert b["execute_batch_unknown_tool_retried"] == 0
+
+    def test_executor_fn_is_the_fallback_when_handlers_are_given(self, b):
+        assert b["execute_batch_fallback_completed"] == 2
 
 
 class TestCellCVocabulary:
@@ -202,10 +241,11 @@ class TestCellDWire:
         assert d["protocol_token_hits_in_code"] == {}
         assert d["protocol_tokens_total_in_code"] == 0
         assert d["protocol_token_modules"] == [
+            "isonome/praxis/dispatch.py",
             "isonome/praxis/pillar.py",
             "isonome/praxis/tools.py",
         ]
-        assert d["protocol_tokens_total"] == 14
+        assert d["protocol_tokens_total"] == 22
 
     def test_no_protocol_dependency(self, d):
         assert d["protocol_deps"] == []

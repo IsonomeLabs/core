@@ -61,6 +61,7 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[1]
 ISO = REPO / "isonome"
 TOOLS_MODULE = ISO / "praxis" / "tools.py"
+DISPATCH_MODULE = ISO / "praxis" / "dispatch.py"
 
 # Names that would exist in a package that registers tools.
 REGISTRY_NAMES = (
@@ -181,12 +182,17 @@ def _schema_call_sites(paths: list[tuple[Path, ast.Module]]) -> int:
 
 
 def _wired_modules(trees: list[tuple[Path, ast.Module]]) -> set[Path]:
-    """Modules that are the declaration or its wiring — the DEP-062 P0 surface."""
-    wired: set[Path] = {TOOLS_MODULE}
+    """Modules that are the tool surface or its wiring.
+
+    DEP-062 P0 was the declaration (``tools.py``); DEP-063 P1 adds the
+    dispatcher (``dispatch.py``) and the orchestrator that calls it, so the
+    surface is now both modules plus every module that imports either.
+    """
+    wired: set[Path] = {TOOLS_MODULE, DISPATCH_MODULE}
     for path, tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(
-                "praxis.tools"
+                ("praxis.tools", "praxis.dispatch")
             ):
                 wired.add(path)
     return wired
@@ -264,7 +270,13 @@ def tool_surface_cell() -> dict[str, Any]:
 
 # ── Cell B ─────────────────────────────────────────────────────────────
 def dispatch_cell() -> dict[str, Any]:
-    """Whether tool_name ever selects a handler."""
+    """Whether tool_name ever selects a handler.
+
+    Two arms: the *legacy* arm (the pre-DEP-063 call shape — one
+    ``executor_fn`` for every action, still supported unchanged) and the
+    *handler-map* arm added by DEP-063 P1 (``execute_batch(handlers=...)``:
+    ``tool_name`` selects the callable, an unknown name is ``-32602``).
+    """
     from isonome.equilibrium import EquilibriumEngine
     from isonome.praxis.orchestrator import Action, ActionOrchestrator, ActionState
 
@@ -317,6 +329,72 @@ def dispatch_cell() -> dict[str, Any]:
     report = orch.execute_batch(executor)
     log_tail = list(orch.execution_log[-len(actions) :])
 
+    # ── DEP-063: the handler map, measured the same way ──────────────
+    from isonome.praxis.dispatch import ToolDispatcher, UnknownToolError
+
+    disp_calls: list[str] = []
+
+    def h_fetch(action: Action) -> str:
+        disp_calls.append("fetch")
+        return "F"
+
+    def h_write(action: Action) -> str:
+        disp_calls.append("write")
+        return "W"
+
+    dispatcher = ToolDispatcher({"fetch": h_fetch, "write": h_write})
+    routed: dict[str, str] = {}
+    for a in (
+        Action(description="read the notes", tool_name="fetch"),
+        Action(description="write the notes", tool_name="write"),
+    ):
+        routed[a.tool_name] = dispatcher.dispatch(a)
+    try:
+        dispatcher.handler_for("delete_database")
+        unknown: dict[str, Any] = {}
+    except UnknownToolError as exc:
+        unknown = {
+            "code": exc.code,
+            "tool_name": exc.tool_name,
+            "known": list(exc.known),
+            "message": str(exc),
+        }
+
+    # two actions, two handlers, through execute_batch
+    orch_h = ActionOrchestrator(engine=EquilibriumEngine())
+    orch_h.register_batch([
+        Action(description="read the notes", tool_name="fetch"),
+        Action(description="write the notes", tool_name="write"),
+    ])
+    seen_h: list[str] = []
+
+    def hf(action: Action) -> str:
+        seen_h.append("fetch")
+        return f"fetch:{action.description}"
+
+    def hw(action: Action) -> str:
+        seen_h.append("write")
+        return f"write:{action.description}"
+
+    report_h = orch_h.execute_batch(handlers={"fetch": hf, "write": hw})
+    handlers_seen = sorted(seen_h)
+
+    # an unknown tool through execute_batch (handlers only, no fallback)
+    orch_u = ActionOrchestrator(engine=EquilibriumEngine())
+    orch_u.register_batch([
+        Action(description="delete the database", tool_name="delete_database")
+    ])
+    report_u = orch_u.execute_batch(handlers={"fetch": hf})
+    unknown_entry = orch_u.execution_log[-1]
+
+    # handlers + executor_fn: the legacy executor is the fallback
+    orch_f = ActionOrchestrator(engine=EquilibriumEngine())
+    orch_f.register_batch([
+        Action(description="read the notes", tool_name="fetch"),
+        Action(description="custom step", tool_name="custom"),
+    ])
+    report_f = orch_f.execute_batch(lambda a: f"fallback:{a.tool_name}", handlers={"fetch": hf})
+
     return {
         "tool_name_reference_count": len(tool_name_refs),
         "tool_name_reference_sites": tool_name_refs,
@@ -329,6 +407,23 @@ def dispatch_cell() -> dict[str, Any]:
         "runtime_log_tool_names": [e["tool_name"] for e in log_tail],
         "runtime_log_successes": [e["success"] for e in log_tail],
         "runtime_distinct_handlers": 1 if seen else 0,
+        # DEP-063 P1: the same two names through a handler map
+        "handler_map_routes": routed,
+        "handler_map_outputs_distinct": len(set(routed.values())) == len(routed),
+        "dispatcher_handler_names": list(dispatcher.names()),
+        "dispatcher_dispatch_calls": len(disp_calls),
+        "unknown_tool_error_code": unknown.get("code"),
+        "unknown_tool_error_tool_name": unknown.get("tool_name"),
+        "unknown_tool_error_known": unknown.get("known"),
+        "execute_batch_handlers_completed": report_h.actions_completed,
+        "execute_batch_handlers_seen": handlers_seen,
+        "execute_batch_handlers_distinct": len(set(handlers_seen)),
+        "execute_batch_unknown_tool_failed": report_u.actions_failed,
+        "execute_batch_unknown_tool_counted": report_u.unknown_tool_failures,
+        "execute_batch_unknown_tool_attempt": unknown_entry["attempt"],
+        "execute_batch_unknown_tool_error_code": unknown_entry.get("error_code"),
+        "execute_batch_unknown_tool_retried": report_u.actions_retried,
+        "execute_batch_fallback_completed": report_f.actions_completed,
         # MCP's Multi Round-Trip Requests return resultType "input_required"
         # and let the client retry with answers; an action has no such state.
         "action_state_members": [s.name for s in ActionState],

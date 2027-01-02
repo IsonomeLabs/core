@@ -220,11 +220,12 @@ class TestInstallClosure:
 class TestOtherSurfaces:
     def test_namespace_counts_match_the_probe(self, sdk):
         ns = sdk["namespace"]
-        assert ns["python_files"] == 108
-        assert ns["public_classes"] == 239
-        # 32 = 29 (DEP-058) + the 3 declaration builders in praxis/tools.py
+        assert ns["python_files"] == 109
+        assert ns["public_classes"] == 241
+        # 32 = 29 (DEP-058) + the 3 declaration builders in praxis/tools.py;
+        # dispatch.py adds no public function
         assert ns["public_functions"] == 32
-        assert ns["docstring_coverage"] == pytest.approx(0.8745, abs=1e-4)
+        assert ns["docstring_coverage"] == pytest.approx(0.8755, abs=1e-4)
         assert ns["top_level_exports"] == ["SERIALIZATION_SCHEMA_VERSION"]
         assert ns["top_level_has_all"] is False
 
@@ -396,10 +397,10 @@ class TestRender:
 
     def test_namespace_row(self, live_payload):
         out = _render(live_payload)
-        assert out["files"] == "108"
-        assert out["classes"] == "239"
+        assert out["files"] == "109"
+        assert out["classes"] == "241"
         assert out["funcs"] == "32"
-        assert out["doc"] == "87%"
+        assert out["doc"] == "88%"
         assert out["exports"] == "SERIALIZATION_SCHEMA_VERSION"
         assert out["subpkgs"] == "12"
         assert out["scripts"] == "isonome"

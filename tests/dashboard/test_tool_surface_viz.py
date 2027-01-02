@@ -7,9 +7,10 @@ live agent's praxis pillar serves.
 
   DEP-062  P0 RESOLVED (iteration-067): seven ToolSpecs, one typed input
            schema, annotations, digests, a sorted ``tools/list``.
-  DEP-063..067 OPEN: no dispatcher/validation, no risk derivation, no per-tool
-           grant, no LLM tool slots, no AWAITING_INPUT — reported as open
-           follow-ups, not as contract failures.
+  DEP-063  P1 RESOLVED (iteration-068): handlers= on execute_batch, a
+           ToolDispatcher in dispatch.py, unknown tool = -32602 (not retried);
+           the legacy executor_fn is the fallback.  The schema is still unread
+           (DEP-068), so DEP-064..067 + DEP-068 stay open follow-ups.
 """
 
 from __future__ import annotations
@@ -272,14 +273,73 @@ class TestStaticFacts:
         assert st["imports_allowed_only"] is True
         assert "pydantic" in st["imports"]
 
-    def test_action_and_execute_batch_are_unchanged(self, block):
+    def test_dispatch_module_is_routing_only(self, block):
+        dm = block["static"]["dispatch"]
+        assert dm["available"] is True
+        assert dm["classes"] == ["ToolDispatcher", "UnknownToolError"]
+        assert dm["imports_mcp"] is False
+        assert dm["imports_allowed_only"] is True
+        assert dm["has_dispatcher"] is True
+        assert dm["has_unknown_tool_error"] is True
+        assert {"resolve", "dispatch", "handler_for", "names", "covers"} <= set(
+            dm["class_methods"]["ToolDispatcher"]
+        )
+        assert "to_error" in dm["class_methods"]["UnknownToolError"]
+        # no pydantic here: the dispatcher routes, it does not validate
+        assert "pydantic" not in dm["imports"]
+
+    def test_action_is_unchanged_and_execute_batch_takes_handlers(self, block):
         st = block["static"]
         assert st["action_field_count"] == 12
         assert st["action_has_schema_field"] is False
         assert st["action_tool_name_annotated"] is True
-        assert st["execute_batch_has_handlers_param"] is False
+        assert st["execute_batch_has_handlers_param"] is True
         assert st["execute_batch_params"][0] == "self"
-        assert "executor_fn" in st["execute_batch_params"]
+        assert st["execute_batch_params"] == [
+            "self",
+            "executor_fn",
+            "handlers",
+            "validator_fn",
+            "approve_fn",
+        ]
+
+    def test_dispatch_probe_routes_two_names_to_two_callables(self, block):
+        dp = block["measured"]["dispatch"]
+        assert dp["distinct_handlers_routed"] == 2
+        assert dp["routed_outputs"] == {"fetch": "F", "write": "W"}
+        assert dp["dispatch_calls"] == 2
+        assert dp["handler_names"] == ["fetch", "write"]
+        assert dp["handlers_batch_completed"] == 2
+        assert dp["handlers_batch_seen"] == ["fetch", "write"]
+        assert dp["handlers_batch_distinct"] == 2
+        assert dp["handlers_batch_unknown_failures"] == 0
+
+    def test_dispatch_probe_unknown_tool_is_32602_and_not_retried(self, block):
+        dp = block["measured"]["dispatch"]
+        assert dp["unknown_tool_error_code"] == -32602
+        assert dp["code_constant"] == -32602
+        assert dp["unknown_tool_error_tool_name"] == "delete_database"
+        assert dp["unknown_tool_known"] == ["fetch", "write"]
+        assert dp["unknown_tool_error_keys"] == ["code", "data", "message"]
+        assert dp["unknown_failures"] == 1
+        assert dp["unknown_failed"] == 1
+        assert dp["unknown_attempt"] == 0
+        assert dp["unknown_error_code"] == -32602
+        assert dp["unknown_retried"] == 0
+
+    def test_dispatch_probe_keeps_the_legacy_and_fallback_paths(self, block):
+        dp = block["measured"]["dispatch"]
+        assert dp["legacy_completed"] == 2
+        assert dp["legacy_seen"] == ["fetch", "write"]
+        assert dp["legacy_one_executor"] is True
+        assert dp["fallback_completed"] == 2
+        assert dp["fallback_seen"] == ["custom"]
+        assert dp["pillar_handlers_completed"] == 1
+        assert dp["requires_executor_or_handlers"] is True
+
+    def test_dispatch_probe_does_not_validate_arguments(self, block):
+        # the schema is generated and unread: DEP-068 is still open
+        assert block["measured"]["dispatch"]["no_argument_validation"] is True
 
     def test_infer_tool_literals_are_the_seven_names(self, block):
         assert block["static"]["infer_tool_literals"] == [
@@ -303,26 +363,52 @@ class TestStaticFacts:
 
 class TestContract:
     def test_all_statements_hold(self, block):
-        assert block["contract_total"] == 7
-        assert block["contract_held"] == 7
+        assert block["contract_total"] == 8
+        assert block["contract_held"] == 8
         assert all(block["contract"].values()), block["contract"]
 
-    def test_dep062_clear_and_p0_only(self, block):
+    def test_dep062_and_dep063_clear_and_dispatch_landed(self, block):
         assert block["flags"]["dep062"] is False
-        assert block["flags"]["p0_only"] is True
+        assert block["flags"]["dep063"] is False
+        assert block["flags"]["p0_only"] is False
+        assert block["open_items"][0].startswith("DEP-068")
         assert len(block["open_items"]) == 5
 
     def test_a_hand_typed_action_fails_the_scope_statement(self, block):
         measured = json.loads(json.dumps(block["measured"]))
         measured["action"]["has_schema_field"] = True
         contract = _contract(block["static"], measured)
-        assert contract["declaration_only_no_dispatch"] is False
+        assert contract["declaration_module_is_declaration_only"] is False
 
     def test_a_dispatcher_in_tools_fails_the_scope_statement(self, block):
         static = json.loads(json.dumps(block["static"]))
         static["dispatch_identifiers"] = ["dispatch"]
         contract = _contract(static, block["measured"])
-        assert contract["declaration_only_no_dispatch"] is False
+        assert contract["declaration_module_is_declaration_only"] is False
+
+    def test_a_missing_handlers_param_fails_the_dispatch_statement(self, block):
+        static = json.loads(json.dumps(block["static"]))
+        static["execute_batch_has_handlers_param"] = False
+        contract = _contract(static, block["measured"])
+        assert contract["dispatch_routes_by_tool_name"] is False
+
+    def test_an_unhandled_unknown_tool_fails_the_dispatch_statement(self, block):
+        measured = json.loads(json.dumps(block["measured"]))
+        measured["dispatch"]["unknown_failures"] = 0
+        contract = _contract(block["static"], measured)
+        assert contract["dispatch_routes_by_tool_name"] is False
+
+    def test_a_retried_unknown_tool_fails_the_dispatch_statement(self, block):
+        measured = json.loads(json.dumps(block["measured"]))
+        measured["dispatch"]["unknown_retried"] = 1
+        contract = _contract(block["static"], measured)
+        assert contract["dispatch_routes_by_tool_name"] is False
+
+    def test_a_second_caller_only_handler_fails_the_dispatch_statement(self, block):
+        measured = json.loads(json.dumps(block["measured"]))
+        measured["dispatch"]["distinct_handlers_routed"] = 1
+        contract = _contract(block["static"], measured)
+        assert contract["dispatch_routes_by_tool_name"] is False
 
     def test_an_undeclared_name_fails_the_vocabulary_statement(self, block):
         static = json.loads(json.dumps(block["static"]))
@@ -378,9 +464,10 @@ class TestServerWiring:
         state = extract_agent_state(la.agent)
         ts = state["tool_surface"]
         assert ts["available"] is True
-        assert ts["contract_held"] == ts["contract_total"] == 7
+        assert ts["contract_held"] == ts["contract_total"] == 8
         assert ts["flags"]["dep062"] is False
-        assert ts["flags"]["p0_only"] is True
+        assert ts["flags"]["dep063"] is False
+        assert ts["flags"]["p0_only"] is False
 
     def test_static_block_is_cached(self):
         _TOOL_SURFACE_CACHE.clear()
@@ -477,8 +564,8 @@ def rendered(tmp_path_factory, block):
 
 @pytest.mark.skipif(not _node_available(), reason="node is not installed")
 class TestRender:
-    def test_badge_reads_held_and_p0_only(self, rendered):
-        assert rendered["badge"] == "7/7 HELD \u00b7 P0 ONLY"
+    def test_badge_reads_held_and_p0_p1(self, rendered):
+        assert rendered["badge"] == "8/8 HELD \u00b7 P0+P1"
         assert rendered["badgeClass"] == "desc-badge"
 
     def test_static_cells_render(self, rendered):
@@ -510,16 +597,21 @@ class TestRender:
             rendered["action"]
             == "12 fields \u00b7 schema field absent \u00b7 tool_name: str"
         )
-        assert rendered["dispatch"].startswith("0 dispatch ids \u00b7 one executor_fn")
+        assert rendered["dispatch"].startswith(
+            "0 dispatch ids in tools.py \u00b7 handlers param \u00b7 2 callables routed"
+        )
+        assert "unknown -32602" in rendered["dispatch"]
+        assert "handlers, executor_fn" not in rendered["dispatch"]
         assert "pydantic" in rendered["imports"]
 
     def test_live_cell_reads_the_pillar(self, rendered):
         assert rendered["live"] == "7 rows \u00b7 match"
-        assert rendered["contract"] == "7/7"
+        assert rendered["contract"] == "8/8"
 
-    def test_flags_name_dep062_clear_and_p0_open(self, rendered):
+    def test_flags_name_dep062_and_dep063_clear(self, rendered):
         assert "CLEAR \u00b7 DEP-062 \u00b7 SEVEN TOOLS DECLARED" in rendered["flags"]
-        assert "OPEN \u00b7 DECLARATION ONLY \u00b7 5 FOLLOW-UPS" in rendered["flags"]
+        assert "CLEAR \u00b7 DEP-063 \u00b7 DISPATCH BY TOOL_NAME" in rendered["flags"]
+        assert "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 5 FOLLOW-UPS" in rendered["flags"]
         assert rendered["warningDisplay"] == "none"
 
     def test_tools_table_has_seven_rows(self, rendered):
@@ -528,14 +620,16 @@ class TestRender:
         assert rendered["tbody"].count("credit-bad") == 1
         assert rendered["tbody"].count("credit-ok") == 10
 
-    def test_contract_table_has_seven_passing_rows(self, rendered):
-        assert rendered["ctbody"].count("<tr>") == 7
-        assert rendered["ctbody"].count("PASS") == 7
+    def test_contract_table_has_eight_passing_rows(self, rendered):
+        assert rendered["ctbody"].count("<tr>") == 8
+        assert rendered["ctbody"].count("PASS") == 8
         assert "FAIL" not in rendered["ctbody"]
 
-    def test_note_names_cell_I_and_the_open_follow_ups(self, rendered):
+    def test_note_names_cells_I_and_B_and_the_open_follow_ups(self, rendered):
         assert "cell I" in rendered["note"]
+        assert "cell B" in rendered["note"]
         assert "DEP-063" in rendered["note"]
+        assert "DEP-068" in rendered["note"]
         assert "DEP-067" in rendered["note"]
 
 
@@ -547,9 +641,10 @@ class TestRenderRegression:
         la = LiveAgent()
         payload = extract_agent_state(la.agent)
         broken = json.loads(json.dumps(block))
-        broken["contract"]["declaration_only_no_dispatch"] = False
-        broken["contract_held"] = 6
-        broken["flags"]["dep062"] = True
+        broken["contract"]["dispatch_routes_by_tool_name"] = False
+        broken["contract_held"] = 7
+        broken["flags"]["dep062"] = False
+        broken["flags"]["dep063"] = True
         payload["tool_surface"] = {
             "available": True,
             "static": broken,
@@ -572,8 +667,8 @@ class TestRenderRegression:
         )
         assert proc.returncode == 0, proc.stderr
         out = json.loads(proc.stdout)
-        assert out["badge"] == "DECLARATION REGRESSION"
-        assert "TOOL DECLARATION (DEP-062)" in out["warning"]
+        assert out["badge"] == "SURFACE REGRESSION"
+        assert "TOOL SURFACE (DEP-062 / DEP-063)" in out["warning"]
         assert out["ctbody"].count("FAIL") == 1
 
     def test_missing_block_renders_no_data(self, tmp_path):
