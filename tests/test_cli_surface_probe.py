@@ -103,9 +103,10 @@ class TestTree:
         assert "init:name" in a["arguments_missing_help"]
         assert "cache lookup:topology_hash" in a["arguments_missing_help"]
 
-    def test_29_options_eight_without_help(self, a):
+    def test_31_options_eight_without_help(self, a):
         # +2 in DEP-058: cache lookup --revision and --include-uncertified
-        assert a["options_total"] == 29
+        # +2 in DEP-070: cache lookup --max-age and --allow-stale
+        assert a["options_total"] == 31
         assert len(a["options_missing_help"]) == 8
         assert sorted(a["options_missing_help"]) == [
             "cache list:cache_root",
@@ -118,13 +119,13 @@ class TestTree:
             "sim:config",
         ]
 
-    def test_19_options_have_a_short_flag_and_23_a_default(self, a):
+    def test_19_options_have_a_short_flag_and_24_a_default(self, a):
         assert a["options_with_short"] == 19
-        assert a["options_with_default"] == 23
+        assert a["options_with_default"] == 24
 
-    def test_one_required_option_two_boolean_flags(self, a):
+    def test_one_required_option_three_boolean_flags(self, a):
         assert a["options_required"] == 1
-        assert a["flags_total"] == 2
+        assert a["flags_total"] == 3
 
     def test_no_command_shows_an_example(self, a):
         assert a["commands_with_examples"] == 0
@@ -143,6 +144,7 @@ class TestTree:
     def test_boolean_flags_have_no_negated_form(self, a):
         assert a["flags_named_boolean_negation"] == [
             ["--include-uncertified"],
+            ["--allow-stale"],
             ["--near-match"],
         ]
 
@@ -152,14 +154,14 @@ class TestHelp:
         assert b["root_help_chars"] == 2627
         assert b["root_help_rc"] == 0
 
-    def test_total_command_help_is_1088_chars(self, b):
-        assert b["total_help_chars"] == 1088
+    def test_total_command_help_is_1481_chars(self, b):
+        assert b["total_help_chars"] == 1481
 
     @pytest.mark.parametrize(
         "path,chars,params,with_help",
         [
             ("cache list", 35, 2, 1),
-            ("cache lookup", 68, 9, 5),
+            ("cache lookup", 461, 11, 7),
             ("cache put", 58, 7, 3),
             ("calibrate", 49, 8, 5),
             ("deploy", 353, 5, 5),

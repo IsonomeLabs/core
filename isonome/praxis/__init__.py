@@ -49,6 +49,7 @@ from isonome.praxis.dispatch import (
     validate_tool_args,
 )
 from isonome.praxis.calibration_cache import (
+    CacheEntryAge,
     CacheKey,
     CalibrationCache,
     CertifiedPolicyPackage,
@@ -71,6 +72,7 @@ __all__ = [
     "ActionOrchestrator",
     "ActionRisk",
     "ActionState",
+    "CacheEntryAge",
     "CacheKey",
     "CalibrationCache",
     "CertifiedPolicyPackage",

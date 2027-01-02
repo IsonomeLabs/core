@@ -20,7 +20,10 @@ The probe is read-only.  Four cells:
   (Ville bound), the repeated-fixed-test failure mode it replaces, and
   detection delay against a 200-outcome window comparator;
 * D — owner: the write path (who can refresh), the read path (who can pin,
-  and with what fields), and the report path (what a lookup prints).
+  and with what fields), and the report path (what a lookup prints).  Since
+  DEP-070 the pin channel is measured through the real CLI on a temp cache:
+  fresh under ``--max-age``, backdated 24 h (refuse / ``--allow-stale``),
+  and with no bound.
 
 Run: ``python examples/stale_cert_probe.py`` (~6 s, read-only).
 """
@@ -529,6 +532,88 @@ def _refresh_cost() -> dict[str, Any]:
     }
 
 
+def _cli_lookup(*args: str) -> tuple[int, dict[str, Any] | None, str]:
+    """Run the real ``isonome cache lookup`` and parse its JSON payload.
+
+    Returns ``(exit_code, payload_or_None, output_text)``.  A refusal without
+    ``--json`` prints one ``error:`` line on stderr (no JSON), so
+    ``payload`` is then ``None`` and ``output_text`` carries the message.
+    """
+    from typer.testing import CliRunner
+
+    from isonome.cli import app as cli_app
+
+    result = CliRunner().invoke(cli_app, ["cache", "lookup", *args])
+    text = result.output
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    return result.exit_code, payload, text.strip()
+
+
+def _pin_channel() -> dict[str, Any]:
+    """Measure the read-path pin channel (DEP-070) through the real CLI.
+
+    One entry is written to a temp cache and read four times: fresh under
+    ``--max-age 3600`` (must pass), then backdated 24 h and read under
+    ``--max-age 3600`` (default: refuse), with ``--allow-stale`` (must pass),
+    and with no bound (must pass).  The clock is injected into ``now`` so the
+    age is exact.
+    """
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    cache, _ = _cache(tmp)
+    root = cache.root
+    base = ["--cache-root", str(root), KEY.topology_hash, KEY.task_type, KEY.vla_version]
+    now = time.time()
+
+    fresh_rc, fresh, fresh_text = _cli_lookup(*base, "--max-age", "3600")
+    fresh_keys = sorted(fresh.keys()) if fresh else []
+
+    meta_path = cache._entry_dir(KEY, "public") / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["created_at"] = now - 86400.0
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    stale_rc, stale_payload, stale_text = _cli_lookup(*base, "--max-age", "3600")
+    allow_rc, allow_payload, _allow_text = _cli_lookup(
+        *base, "--max-age", "3600", "--allow-stale"
+    )
+    unbounded_rc, unbounded_payload, _unbounded_text = _cli_lookup(*base)
+
+    age = cache.entry_age(KEY, now=now, max_age=3600)
+    return {
+        "age_24h_s": 86400.0,
+        "payload_keys": fresh_keys,
+        "payload_has_age_s": "age_s" in fresh_keys,
+        "payload_has_stale": "stale" in fresh_keys,
+        "fresh_max_age_rc": fresh_rc,
+        "fresh_exact_match": bool(fresh and fresh.get("exact_match") is not None),
+        "fresh_stale": None if not fresh else fresh.get("stale"),
+        "stale_max_age_rc": stale_rc,
+        "stale_refusal_is_error_line": stale_text.startswith("error:"),
+        "stale_refusal_names_revision": "revision 1" in stale_text,
+        "stale_refusal_names_age": "age 86400s" in stale_text,
+        "stale_refusal_names_bound": "--max-age 3600s" in stale_text,
+        "stale_refusal_suggests_override": "--allow-stale" in stale_text,
+        "allow_stale_rc": allow_rc,
+        "allow_stale_exact_match": bool(
+            allow_payload and allow_payload.get("exact_match") is not None
+        ),
+        "allow_stale_stale_flag": None if not allow_payload else allow_payload.get("stale"),
+        "unbounded_rc": unbounded_rc,
+        "unbounded_stale_flag": None
+        if not unbounded_payload
+        else unbounded_payload.get("stale"),
+        "entry_age_s": None if age is None else round(age.age_s or 0.0, 6),
+        "entry_age_reason": None if age is None else age.reason,
+        "get_refuses_stale": cache.get(KEY, now=now, max_age=3600) is None,
+        "get_passes_fresh": cache.get(KEY, now=now, max_age=86400.0 * 2) is not None,
+        "is_stale_24h": cache.is_stale(KEY, now=now, max_age=3600),
+        "is_stale_unbounded": cache.is_stale(KEY, now=now),
+    }
+
+
 def owner_cell() -> dict[str, Any]:
     tmp = pathlib.Path(tempfile.mkdtemp())
     cache, _ = _cache(tmp)
@@ -541,12 +626,8 @@ def owner_cell() -> dict[str, Any]:
     lookup_options = [o for o in _option_names("cache_lookup") if o.startswith("--")]
     get_params = list(inspect.signature(CalibrationCache.get).parameters)
     put_params = list(inspect.signature(CalibrationCache.put).parameters)
-    payload_keys = set(got.to_dict().keys()) | {
-        "exact_match",
-        "near_matches",
-        "revision",
-        "revisions",
-    }
+    pin_channel = _pin_channel()
+    payload_keys = set(got.to_dict().keys()) | set(pin_channel["payload_keys"])
     cache_importers = _importers("praxis.calibration_cache")
     calibrator_and_cache = sorted(
         set(_importers("praxis.calibration_cache"))
@@ -589,7 +670,9 @@ def owner_cell() -> dict[str, Any]:
             "lookup_options": lookup_options,
             "lookup_has_max_age": any("age" in o for o in lookup_options),
             "lookup_has_json_flag": any("json" in o for o in lookup_options),
+            "lookup_has_allow_stale": any("stale" in o for o in lookup_options),
         },
+        "pin_channel": pin_channel,
         "report": {
             "get_call_sites": _get_sites(),
             "lookup_payload_keys": sorted(payload_keys),
@@ -599,7 +682,8 @@ def owner_cell() -> dict[str, Any]:
             "payload_has_created_at": "created_at" in payload_keys,
             "meta_has_created_at": "created_at" in meta,
             "payload_has_evidence": "sim_metrics" in payload_keys,
-            "cli_refusal_condition": "uncertified only (is_certified_package false)",
+            "cli_refusal_condition": "uncertified, or stale under --max-age "
+            "(--allow-stale / --include-uncertified override)",
         },
         "joint": {
             "modules_importing_both_cache_and_calibrator": calibrator_and_cache,

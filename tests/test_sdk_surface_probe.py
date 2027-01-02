@@ -77,9 +77,12 @@ class TestCellANamespace:
         # new public function in orchestrator.py (no new class or file;
         # DESTRUCTIVE_RISK_FLOOR / READ_ONLY_RISK_CEILING are constants).
         assert a["python_files"] == 109
-        assert a["public_classes"] == 242
+        # DEP-070 (iteration-073): CacheEntryAge is the 1 new class in
+        # praxis/calibration_cache.py (3 methods, no new public function, no
+        # new file).
+        assert a["public_classes"] == 243
         assert a["public_functions"] == 34
-        assert a["docstring_coverage"] == pytest.approx(0.8768, abs=1e-4)
+        assert a["docstring_coverage"] == pytest.approx(0.8773, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [

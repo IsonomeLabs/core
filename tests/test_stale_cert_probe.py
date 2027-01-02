@@ -13,8 +13,11 @@ can actually do in the framework.  These tests pin:
 * the monitor: Ville-bound null calibration, the repeated-fixed-test trap it
   replaces, detection delay vs a 200-outcome window comparator, and the point
   claim (0.994) vs certifier contract (0.99) distinction;
-* the owner: 2 put sites (issuer + CLI), 1 get site (CLI), no pin field, no
-  `--max-age`/`--json`, no module importing both the cache and the calibrator.
+* the owner: 2 put sites (issuer + CLI), 1 get site (CLI), no stored pin
+  field, and — since DEP-070 — a read-path pin channel (`get(now=, max_age=)`,
+  `age_s` in the payload, `--max-age` / `--allow-stale`) measured
+  through the real CLI on a 24 h-backdated entry; no module importing both the
+  cache and the calibrator.
 """
 
 from __future__ import annotations
@@ -245,7 +248,7 @@ class TestOwner:
     def test_only_the_issuer_and_the_cli_can_write(self, owner: dict) -> None:
         refresh = owner["refresh"]
         assert refresh["put_call_sites"] == [
-            "isonome/cli.py:644",
+            "isonome/cli.py:686",
             "isonome/praxis/calibration/pipeline.py:391",
         ]
         assert refresh["put_call_site_count"] == 2
@@ -272,34 +275,83 @@ class TestOwner:
         assert refresh["refresh_cost_s"] > 0.05
         assert refresh["refresh_cost_s"] < 30.0
 
-    def test_there_is_no_pin_bit_and_no_read_time_predicate(self, owner: dict) -> None:
+    def test_no_stored_pin_field_and_the_read_path_takes_a_clock(
+        self, owner: dict
+    ) -> None:
         pin = owner["pin"]
-        assert pin["get_signature"] == ["self", "key", "namespace", "revision"]
-        assert pin["get_accepts_now_or_max_age"] is False
+        # DEP-070: the clock is a read-time argument, not a stored field
+        assert pin["get_signature"] == [
+            "self",
+            "key",
+            "namespace",
+            "revision",
+            "now",
+            "max_age",
+        ]
+        assert pin["get_accepts_now_or_max_age"] is True
         assert pin["owner_field_matches"] == []
         assert pin["snapshot_fields_that_could_hold_a_pin"] == []
 
-    def test_the_lookup_has_no_age_or_json_flag(self, owner: dict) -> None:
+    def test_the_lookup_has_age_stale_and_json_flags(self, owner: dict) -> None:
         pin = owner["pin"]
         assert pin["lookup_options"] == [
             "--namespace",
             "--revision",
             "--include-uncertified",
+            "--max-age",
+            "--allow-stale",
             "--near-match/--no-near-match",
             "--epsilon",
             "--cache-root",
         ]
-        assert pin["lookup_has_max_age"] is False
+        assert pin["lookup_has_max_age"] is True
+        assert pin["lookup_has_allow_stale"] is True
+        # the machine-readable channel (--json) is DEP-053, not this item
         assert pin["lookup_has_json_flag"] is False
 
-    def test_the_report_has_evidence_but_no_age(self, owner: dict) -> None:
+    def test_the_report_has_evidence_and_age_but_not_created_at(
+        self, owner: dict
+    ) -> None:
         report = owner["report"]
-        assert report["get_call_sites"] == ["isonome/cli.py:567"]
+        assert report["get_call_sites"] == ["isonome/cli.py:585"]
         assert report["payload_has_evidence"] is True
-        assert report["payload_has_age"] is False
+        assert report["payload_has_age"] is True
         assert report["payload_has_created_at"] is False
         assert report["meta_has_created_at"] is True
-        assert "uncertified only" in report["cli_refusal_condition"]
+        assert "stale under --max-age" in report["cli_refusal_condition"]
+
+    def test_the_pin_channel_refuses_24h_and_allows_the_override(
+        self, owner: dict
+    ) -> None:
+        pc = owner["pin_channel"]
+        assert pc["age_24h_s"] == 86400.0
+        # fresh under a bound: passes, payload carries age_s and stale
+        assert pc["fresh_max_age_rc"] == 0
+        assert pc["fresh_exact_match"] is True
+        assert pc["fresh_stale"] is False
+        assert pc["payload_has_age_s"] is True
+        assert pc["payload_has_stale"] is True
+        # 24 h past created_at under --max-age 3600: refused, message names both
+        assert pc["stale_max_age_rc"] == 4
+        assert pc["stale_refusal_is_error_line"] is True
+        assert pc["stale_refusal_names_revision"] is True
+        assert pc["stale_refusal_names_age"] is True
+        assert pc["stale_refusal_names_bound"] is True
+        assert pc["stale_refusal_suggests_override"] is True
+        # the override reads it, and says it is stale
+        assert pc["allow_stale_rc"] == 0
+        assert pc["allow_stale_exact_match"] is True
+        assert pc["allow_stale_stale_flag"] is True
+        # no bound: the pre-DEP-070 read path verbatim
+        assert pc["unbounded_rc"] == 0
+        assert pc["unbounded_stale_flag"] is False
+        # the in-process predicate agrees with the CLI
+        assert pc["entry_age_s"] == 86400.0
+        assert pc["entry_age_reason"] == "max_age_exceeded"
+        assert pc["get_refuses_stale"] is True
+        assert pc["get_passes_fresh"] is True
+        assert pc["is_stale_24h"] is True
+        assert pc["is_stale_unbounded"] is False
 
     def test_no_module_holds_both_the_cache_and_the_calibrator(
         self, owner: dict

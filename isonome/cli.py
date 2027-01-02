@@ -551,13 +551,31 @@ def cache_lookup(
         "--include-uncertified",
         help="Return an uncertified entry (default: refuse it)",
     ),
+    max_age: Optional[float] = typer.Option(
+        None,
+        "--max-age",
+        help="Refuse an entry older than this many seconds at read time (DEP-070)",
+    ),
+    allow_stale: bool = typer.Option(
+        False,
+        "--allow-stale",
+        help="Read a stale entry (default: refuse it when --max-age is given)",
+    ),
     near_match: bool = typer.Option(
         False, "--near-match/--no-near-match", help="Include topology-near matches"
     ),
     epsilon: float = typer.Option(0.1, "--epsilon", "-e", help="Near-match distance threshold"),
     cache_root: Path = typer.Option(Path("~/.isonome/cache"), "--cache-root"),
 ) -> None:
-    """Look up a certified policy package by topology + task + VLA version."""
+    """Look up a certified policy package by topology + task + VLA version.
+
+    The age is read from the entry's own ``created_at`` at lookup time — no
+    field is stored.  ``--max-age`` refuses a stale entry (and one whose age
+    is unknown) with a message naming the age and the revision;
+    ``--allow-stale`` overrides that refusal, the same way
+    ``--include-uncertified`` overrides the certification refusal.  A
+    machine-readable refusal channel is tracked in DEP-053, not here.
+    """
     import torch
     from isonome.praxis.calibration_cache import CacheKey, is_certified_package
 
@@ -565,25 +583,49 @@ def cache_lookup(
     key = CacheKey(topology_hash=topology_hash, task_type=task_type, vla_version=vla_version)
 
     exact = cache.get(key, namespace=namespace, revision=revision)
+    age = cache.entry_age(
+        key, namespace=namespace, revision=revision, max_age=max_age
+    )
+    shown = revision if revision is not None else cache.latest_revision(
+        key, namespace=namespace
+    )
+
     refusal: str | None = None
     if exact is not None and not include_uncertified and not is_certified_package(exact):
-        shown = revision if revision is not None else cache.latest_revision(
-            key, namespace=namespace
-        )
         refusal = (
             f"Cache entry revision {shown} is uncertified "
             f"(success_rate {exact.manifest.get('success_rate')}); "
             "pass --include-uncertified to read it."
         )
         exact = None
+    elif (
+        exact is not None
+        and max_age is not None
+        and age is not None
+        and age.stale is not False
+        and not allow_stale
+    ):
+        if age.stale is None:
+            refusal = (
+                f"Cache entry revision {shown} is stale: age unknown "
+                f"(meta.created_at unreadable) under --max-age {max_age:g}; "
+                "pass --allow-stale to read it."
+            )
+        else:
+            refusal = (
+                f"Cache entry revision {shown} is stale: age {age.age_s:.0f}s "
+                f"exceeds --max-age {max_age:g}s; pass --allow-stale to read it."
+            )
+        exact = None
 
     result: dict = {
         "exact_match": None,
         "near_matches": [],
-        "revision": revision if revision is not None else cache.latest_revision(
-            key, namespace=namespace
-        ),
+        "revision": shown,
         "revisions": cache.revisions(key, namespace=namespace),
+        "age_s": None if age is None else age.age_s,
+        "max_age": max_age,
+        "stale": None if age is None else age.stale,
     }
     if exact is not None:
         result["exact_match"] = exact.to_dict()

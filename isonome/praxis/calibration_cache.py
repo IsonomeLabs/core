@@ -106,6 +106,31 @@ class CertifiedPolicyPackage:
         return cls(**data)
 
 
+@dataclass(frozen=True)
+class CacheEntryAge:
+    """Read-time age of a stored revision — computed, never stored (DEP-070).
+
+    ``created_at`` is the revision's own ``meta.json`` stamp (written by the
+    issuer on put); ``age_s`` is ``now - created_at`` at read time.  Nothing
+    here is persisted: a pin is a predicate on the read path, not a field in
+    the issuer's store (a later ``put`` would overwrite it).
+
+    ``stale`` is ``True`` when ``age_s > max_age``, ``False`` when the entry
+    is fresh or no ``max_age`` bound was supplied, and ``None`` when the
+    predicate is undecidable because the revision has no readable
+    ``created_at`` (absence of a timestamp is not a clean bill).  ``reason``
+    is one of ``"fresh"``, ``"max_age_exceeded"``, ``"no_max_age"``,
+    ``"unknown_age"``.
+    """
+
+    revision: Optional[int]
+    created_at: Optional[float]
+    age_s: Optional[float]
+    max_age: Optional[float]
+    stale: Optional[bool]
+    reason: str
+
+
 def is_certified_package(package: CertifiedPolicyPackage) -> bool:
     """Whether a stored package's manifest claims certification.
 
@@ -252,8 +277,29 @@ class CalibrationCache:
         *,
         namespace: Optional[str] = None,
         revision: Optional[int] = None,
+        now: Optional[float] = None,
+        max_age: Optional[float] = None,
     ) -> Optional[CertifiedPolicyPackage]:
-        """Retrieve a policy package (latest, or an archived ``revision``)."""
+        """Retrieve a policy package (latest, or an archived ``revision``).
+
+        ``now`` and ``max_age`` are read-time only (DEP-070): the age is
+        computed from the selected revision's own ``meta.json:created_at``
+        and nothing is written.  With ``max_age`` set, a revision older than
+        ``max_age`` seconds at ``now`` (default: wall clock) is refused —
+        returns ``None`` — and so is a revision with no readable
+        ``created_at`` (an unknown age is not a clean bill).  ``max_age=None``
+        (the default) is the pre-DEP-070 read path verbatim.
+        """
+        if max_age is not None:
+            age = self.entry_age(
+                key,
+                namespace=namespace,
+                revision=revision,
+                now=now,
+                max_age=max_age,
+            )
+            if age is None or age.stale is not False:
+                return None
         namespace = namespace or self.default_namespace
         entry_dir = self._entry_dir(key, namespace)
         latest = self.latest_revision(key, namespace=namespace)
@@ -267,6 +313,91 @@ class CalibrationCache:
         if not package_path.exists():
             return None
         return CertifiedPolicyPackage.from_dict(json.loads(package_path.read_text(encoding="utf-8")))
+
+    def entry_age(
+        self,
+        key: CacheKey,
+        *,
+        namespace: Optional[str] = None,
+        revision: Optional[int] = None,
+        now: Optional[float] = None,
+        max_age: Optional[float] = None,
+    ) -> Optional[CacheEntryAge]:
+        """Age of a stored revision at ``now``, with the optional ``max_age`` bound.
+
+        Read-only: nothing is written and no field is stored.  Returns
+        ``None`` when there is no such entry (no ``meta.json`` for the
+        selected revision).  A revision whose ``meta.json`` carries no
+        numeric ``created_at`` has ``age_s=None``, ``stale=None`` and
+        ``reason="unknown_age"`` — undecidable, not fresh (R7).
+        """
+        namespace = namespace or self.default_namespace
+        entry_dir = self._entry_dir(key, namespace)
+        latest = self.latest_revision(key, namespace=namespace)
+        if latest is None:
+            return None
+        wanted = latest if revision is None else int(revision)
+        if wanted == latest:
+            meta = self._read_meta(entry_dir)
+        else:
+            meta = self._read_meta(entry_dir / self.REVISIONS_DIR / str(wanted))
+        if meta is None:
+            return None
+        created_at = meta.get("created_at")
+        if not isinstance(created_at, (int, float)) or isinstance(created_at, bool):
+            return CacheEntryAge(
+                revision=wanted,
+                created_at=None,
+                age_s=None,
+                max_age=None if max_age is None else float(max_age),
+                stale=None,
+                reason="unknown_age",
+            )
+        clock = time.time() if now is None else float(now)
+        age_s = clock - float(created_at)
+        if max_age is None:
+            return CacheEntryAge(
+                revision=wanted,
+                created_at=float(created_at),
+                age_s=age_s,
+                max_age=None,
+                stale=False,
+                reason="no_max_age",
+            )
+        stale = age_s > float(max_age)
+        return CacheEntryAge(
+            revision=wanted,
+            created_at=float(created_at),
+            age_s=age_s,
+            max_age=float(max_age),
+            stale=stale,
+            reason="max_age_exceeded" if stale else "fresh",
+        )
+
+    def is_stale(
+        self,
+        key: CacheKey,
+        *,
+        namespace: Optional[str] = None,
+        revision: Optional[int] = None,
+        now: Optional[float] = None,
+        max_age: Optional[float] = None,
+    ) -> Optional[bool]:
+        """The read-path staleness predicate (DEP-070).
+
+        ``True`` when the selected revision is older than ``max_age`` seconds
+        at ``now``; ``False`` when fresh or when no ``max_age`` bound was
+        given; ``None`` when undecidable (no such entry, or no readable
+        ``created_at``).
+        """
+        report = self.entry_age(
+            key,
+            namespace=namespace,
+            revision=revision,
+            now=now,
+            max_age=max_age,
+        )
+        return None if report is None else report.stale
 
     def latest_revision(self, key: CacheKey, *, namespace: Optional[str] = None) -> Optional[int]:
         """Return the current revision number of an entry, or ``None``."""
