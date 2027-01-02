@@ -51,7 +51,7 @@ from isonome.core.agent import Agent
 from isonome.core.config import AppConfig, BridgeConfig, ReflexConfig, SomaConfig
 from isonome.core.layers.reflex import EmergencyStop as ReflexEmergencyStop
 from isonome.core.layers.reflex import DofMismatchError, ReflexLayer, SafetyEnforcer
-from isonome.core.safety import AgentMode
+from isonome.core.safety import AgentMode, ReflexWatchdog
 from isonome.core.safety import EmergencyStop as SafetyEmergencyStop
 from isonome.core.state import (
     CanonicalActionChunk,
@@ -59,7 +59,6 @@ from isonome.core.state import (
     JointLimits,
     MotorCommand,
 )
-from isonome.core.safety import ReflexWatchdog
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 URDF = REPO / "examples" / "robot_arm.urdf"

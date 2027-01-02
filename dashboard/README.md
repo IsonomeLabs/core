@@ -1014,17 +1014,23 @@ enforcer being a stateless position box — a −1 → +1 step passed at delta 2
 with `was_clamped False` and a dof mismatch was returned unclamped; iteration-076
 adds `JointLimits.max_velocity` (units/s per joint, default `None` = the old
 behaviour byte for byte) with a per-tick delta bound `max_velocity * dt`, a
-`clamp_reason`, and a `DofMismatchError` refusal. This panel is the
-observation those fixes are read against: the static twin of probe cells A–E,
-re-derived (a real slow tick through `Agent.tick`, a 5-waypoint chunk over 500
-control ticks, one `SafetyEnforcer` step, one watchdog interval, the e-stop
-class identity).
+`clamp_reason`, and a `DofMismatchError` refusal. **DEP-075** was the only
+deadline device — `ReflexWatchdog` — having 0 callers, living in the deprecated
+`isonome.safety`, measuring an interval rather than a latency, and a stop that
+raised `ValidationError`; iteration-077 moves it to `isonome.core.safety`, arms
+it in `Agent.tick` around `reflex.process` against the 10 ms config budget,
+makes the quantity a latency, and latches a zero `MotorCommand` on the first
+miss. This panel is the observation those fixes are read against: the static
+twin of probe cells A–E, re-derived (a real slow tick through `Agent.tick`, a
+5-waypoint chunk over 500 control ticks, one `SafetyEnforcer` step, a 20 ms
+reflex work against the watchdog budget, the e-stop class identity).
 
 - **Surface row**: `BUDGET` `10 ms = 0.01 s · tick 0.01 s (100 Hz) · policy 1 Hz
   / control 100 Hz` (the config defaults the monitor compares against);
-  `READERS` `2 · isonome/core/reflex_deadline.py, isonome/safety/reflex_watchdog.py`
-  (source grep for `max_latency_ms`, config.py excluded — the first reader is
-  the deadline module, via `ReflexDeadlineMonitor.from_config`);
+  `READERS` `3 · isonome/core/agent.py, isonome/core/reflex_deadline.py,
+  isonome/core/safety.py` (source grep for `max_latency_ms`, config.py
+  excluded — the deadline module via `ReflexDeadlineMonitor.from_config`, the
+  watchdog's own constructor default, and `Agent.tick`'s constructor call);
   `REPORT FIELDS` `budget_s, overrun, period_s, tick, work_s` (the frozen
   dataclass); `RUN LOOP` `unchanged · sleep(self.reflex.tick_period) present ·
   0 deadline tokens · begin/end in tick present` (AST of `Agent.run` for
@@ -1052,20 +1058,25 @@ class identity).
   "rate+position"`), the no-`dt` `ValueError`, and both layer streams
   (`layer_rate_limited` 200 commands, 199 clamped, step 0.01; `layer_legacy`
   unchanged at step 0.02, 0 clamped).
-- **Open-item rows** (DEP-075, DEP-076 — the two cells the framework has not
-  fixed yet, rendered from the probe's own readings): `WATCHDOG` `0 callers ·
-  check() after record true · after a 20 ms interval false · emergency_stop() →
-  ValidationError: 1 validation error for MotorCommand · is_emergency true` —
-  the static side is `watchdog_callers` (a source grep excluding
-  `isonome.safety`), the two checks are one `ReflexWatchdog` interval (it
-  measures the interval since `record_tick()`, not a latency), and the stop is
-  the probe's construction failure. `ESTOP` `reflex
+- **Watchdog row** (DEP-075, iteration-077): `WATCHDOG` `armed by tick ·
+  budget 10 ms · reflex 21 ms → tripped true · fires 1 · stop 7×zero · healthy
+  fires 0 · emergency_stop() → MotorCommand · 1 callers` — the static side is
+  `watchdog_callers` (a source grep for `ReflexWatchdog|reflex_watchdog`
+  excluding the defining module, the two shims and `__init__` → `agent.py`),
+  and the measured side is cell D: a healthy check inside the budget is quiet
+  (`tripped false`, `fires 0`, `misses 0`, `stop_command null`); 20 ms of
+  reflex work is a miss that fires **once** (`fires 1`, `misses 1`) and latches
+  a zero `MotorCommand`; a second check on the same trip is still `false` and
+  does not re-fire; `emergency_stop()` is idempotent and returns the same
+  command. The agent arm is a real `Agent` tick with 20 ms of reflex work:
+  budget 10 ms from `ReflexConfig`, dof 7 from the URDF mapper, `tripped true`,
+  `fires 1`, a 7-wide zero stop.
+- **Open-item row** (DEP-076 — the one cell the framework has not fixed yet,
+  rendered from the probe's own readings): `ESTOP` `reflex
   isonome.core.layers.reflex vs safety isonome.core.safety · same class false ·
   reflex is a safety stop false · run() catches the safety class true` — two
   independent `EmergencyStop` classes and `Agent.run`'s `except EmergencyStop`
-  matching only `isonome.core.safety`. Both rows are measurements, not
-  failures: the flags stay open until the framework closes DEP-075/076, and
-  the panel is what that fix will be re-read against.
+  matching only `isonome.core.safety`.
 - **Live row**: `LIVE` `none — the dashboard demo is IsonomeAgent (no reflex
   loop): deadline monitor absent`. The monitor lives on
   `isonome.core.agent.Agent`; the dashboard's demo agent is the pillar-level
@@ -1077,15 +1088,18 @@ class identity).
   `ReflexDeadlineMonitor.reports`.
 - **Flags**: `DEP-072 · LOOP IS WORK + SLEEP — OVERRUNS COUNTED`,
   `DEP-073 · CHUNK CURSOR — ONE COMMAND PER TICK` and
-  `DEP-074 · RATE BOUND — max_velocity PER TICK, DOF REFUSED` read **CLEAR** (a
-  regression re-opens them and fails a contract statement). The two still open
-  are reported as flags, not failures, with their cell D/E readings in the
-  `WATCHDOG` / `ESTOP` rows: `DEP-075` (`ReflexWatchdog` has 0 callers,
-  `check()` after 20 ms is `False` because it measures the interval since
-  `record_tick()`, and `emergency_stop()` raises `ValidationError`),
+  `DEP-074 · RATE BOUND — max_velocity PER TICK, DOF REFUSED` and
+  `DEP-075 · WATCHDOG ARMED — ONE-SHOT ZERO STOP` read **CLEAR** (a regression
+  re-opens them and fails a contract statement). The one still open is reported
+  as a flag, not a failure, with its cell E reading in the `ESTOP` row:
   `DEP-076` (two `EmergencyStop` classes; `Agent.run` catches only
   `isonome.core.safety.EmergencyStop`).
-- **Contract** (9 statements, `static + measured cells A–C`): the budget is
+- **Contract** (11 statements, `static + measured cells A–E`): the watchdog is
+  armed by the tick (one caller, the attribute and the record/check pair in
+  `Agent.tick`, budget 10 ms from config, dof 7 from the URDF, a 20 ms reflex
+  work trips it once); the miss fires once with a zero stop (healthy quiet, the
+  trip latches, a second check does not re-fire, `emergency_stop()` returns the
+  same zero `MotorCommand`); the budget is
   declared and read (`from_config` → 0.01); the report is read-only (5 fields,
   0 deadline tokens in `Agent.run`, the sleep unchanged, `begin`/`end` in
   tick); the idle tick is not an overrun (under budget, `overrun false`,
@@ -1100,7 +1114,7 @@ class identity).
   previous command, no `ReflexConfig` velocity field); the dof mismatch is
   refused (4 joints vs 2 raises `DofMismatchError`, `dof_mismatch_command`
   null, per-joint arm, `rate+position` both bind, a bound without `dt` is
-  refused). All 9 hold; a break turns the warning on.
+  refused). All 11 hold; a break turns the warning on.
 - **Honest scope**: cells A/B are wall-clock measurements (a slow machine
   widens the work band but cannot make 26 ms < 10 ms or an idle tick over
   budget); the rate-limit and e-stop cells are single-step reads, not a
