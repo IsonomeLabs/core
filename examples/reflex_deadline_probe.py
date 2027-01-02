@@ -1,0 +1,460 @@
+"""Probe: does the reflex path have a deadline? (direction 15)
+
+The architecture claims a reflex layer at 1 kHz on a dedicated CPU thread with
+joint clamping, velocity limits and an emergency stance.  This probe asks the
+smaller, answerable question the claim implies: **what deadline does the
+reflex path actually have, who measures it, and what happens on a miss?**
+
+Five cells, all read-only:
+
+* A — loop: the ``Agent.run`` loop is ``await tick(); await sleep(tick_period)``,
+  so the period is work + sleep.  Measured with a 25 ms JEPA: the 100 Hz
+  reflex tick runs at ~25 Hz and nothing counts the slip;
+* B — interpolation: a 5-waypoint chunk at 1 Hz policy / 100 Hz control emits
+  400 commands (not 500), never reaches the last waypoint, duplicates the
+  boundary, and the agent executes exactly one of them per tick;
+* C — rate limit: ``SafetyEnforcer`` clamps position only — two consecutive
+  control steps may jump the whole range (−1 → +1) with ``was_clamped False``;
+* D — watchdog: ``ReflexConfig.max_latency_ms`` (10 ms) has no reader,
+  ``ReflexWatchdog`` has no caller, its ``check()`` measures the interval
+  since ``record_tick()`` (a period, not a latency), and its
+  ``emergency_stop()`` raises ``ValidationError`` because ``MotorCommand``
+  has no ``emergency_stop`` field;
+* E — e-stop: ``isonome.core.layers.reflex.EmergencyStop`` is a different
+  class from ``isonome.core.safety.EmergencyStop``, and ``Agent.run`` catches
+  only the latter — a reflex kill propagates out of the loop.
+
+Run: ``python examples/reflex_deadline_probe.py`` (~8 s, read-only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import pathlib
+import re
+import time
+from typing import Any
+
+import torch
+
+from isonome.core.agent import Agent
+from isonome.core.config import AppConfig, BridgeConfig, ReflexConfig, SomaConfig
+from isonome.core.layers.reflex import EmergencyStop as ReflexEmergencyStop
+from isonome.core.layers.reflex import ReflexLayer, SafetyEnforcer
+from isonome.core.safety import AgentMode
+from isonome.core.safety import EmergencyStop as SafetyEmergencyStop
+from isonome.core.state import (
+    CanonicalActionChunk,
+    CorrectedMotorCommand,
+    JointLimits,
+    MotorCommand,
+)
+from isonome.safety.reflex_watchdog import ReflexWatchdog
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+URDF = REPO / "examples" / "robot_arm.urdf"
+TARGET_HZ = 100.0  # ReflexConfig.frequency_hz default
+POLICY_HZ = 1.0  # ReflexConfig.policy_freq_hz default
+CONTROL_HZ = 100.0  # ReflexConfig.control_freq_hz default
+MAX_LATENCY_MS = 10.0  # ReflexConfig.max_latency_ms default
+SLOW_JEPA_S = 0.025  # a slow deliberate() (VLA inference)
+LOOP_TICKS = 5
+CHUNK_LEN = 5
+DOF = 2
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_agent() -> Agent:
+    cfg = AppConfig(
+        agent_name="reflex_probe",
+        soma=SomaConfig(urdf_path=str(URDF)),
+        bridge=BridgeConfig(engine="none"),
+    )
+    return Agent(cfg)
+
+
+def _source_hits(pattern: str, subdir: str = "isonome") -> list[str]:
+    """Files under ``subdir`` whose *text* mentions ``pattern`` (code grep)."""
+    hits: list[str] = []
+    root = REPO / subdir
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        if re.search(pattern, text):
+            hits.append(str(path.relative_to(REPO)))
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# cell A — the loop: period = work + sleep, no deadline accounting
+# ---------------------------------------------------------------------------
+
+
+async def _loop_async() -> dict[str, Any]:
+    agent = _make_agent()
+    await agent.boot()
+    agent.mode = AgentMode.RUNTIME
+    t0 = time.perf_counter()
+    await agent.tick()
+    idle_ms = (time.perf_counter() - t0) * 1000.0
+
+    original = agent.jepa.deliberate
+
+    async def slow_deliberate(raw: Any, prompt: str, advice: Any) -> Any:
+        await asyncio.sleep(SLOW_JEPA_S)
+        return await original(raw, prompt, advice)
+
+    agent.jepa.deliberate = slow_deliberate  # type: ignore[method-assign]
+
+    periods: list[float] = []
+    works: list[float] = []
+    for _ in range(LOOP_TICKS):
+        start = time.perf_counter()
+        await agent.tick()
+        work = time.perf_counter() - start
+        await asyncio.sleep(agent.reflex.tick_period)
+        periods.append(time.perf_counter() - start)
+        works.append(work)
+
+    overrun_attrs = [
+        name
+        for name in dir(agent)
+        if re.search("deadline|overrun|miss|slip|latency|budget", name)
+    ]
+    reflex_overrun_attrs = [
+        name
+        for name in dir(agent.reflex)
+        if re.search("deadline|overrun|miss|slip|latency|budget", name)
+    ]
+    await agent.shutdown()
+
+    mean_period = sum(periods) / len(periods)
+    return {
+        "tick_period_s": agent.reflex.tick_period,
+        "target_hz": round(1.0 / agent.reflex.tick_period, 1),
+        "idle_tick_ms": round(idle_ms, 3),
+        "slow_jepa_ms": SLOW_JEPA_S * 1000.0,
+        "work_ms": [round(w * 1000.0, 2) for w in works],
+        "periods_ms": [round(p * 1000.0, 2) for p in periods],
+        "effective_hz": round(1.0 / mean_period, 2),
+        "period_exceeds_sleep_s": all(p > agent.reflex.tick_period for p in periods),
+        "slip_ms_over_period": round(
+            (mean_period - agent.reflex.tick_period) * 1000.0, 2
+        ),
+        "deadline_counters_on_agent": overrun_attrs,
+        "deadline_counters_on_reflex": reflex_overrun_attrs,
+    }
+
+
+def loop_cell() -> dict[str, Any]:
+    return asyncio.run(_loop_async())
+
+
+# ---------------------------------------------------------------------------
+# cell B — interpolation: 400 of 500 emitted, last waypoint lost, 1 executed
+# ---------------------------------------------------------------------------
+
+
+async def _execution_async() -> dict[str, Any]:
+    agent = _make_agent()
+    await agent.boot()
+    agent.mode = AgentMode.RUNTIME
+
+    chunk = (
+        torch.arange(CHUNK_LEN * 14, dtype=torch.float32).reshape(CHUNK_LEN, 14) * 0.01
+    )
+
+    async def fake_deliberate(raw: Any, prompt: str, advice: Any) -> Any:
+        return CanonicalActionChunk(actions=chunk, source="probe")
+
+    agent.jepa.deliberate = fake_deliberate  # type: ignore[method-assign]
+
+    executed: list[Any] = []
+    original_act = agent.soma.act
+
+    def record_act(cmd: CorrectedMotorCommand) -> None:
+        executed.append(cmd.commands.detach().clone())
+
+    agent.soma.act = record_act  # type: ignore[method-assign]
+    await agent.tick()
+    agent.soma.act = original_act  # type: ignore[method-assign]
+    await agent.shutdown()
+
+    rows = [int(c.shape[0]) for c in executed]
+    interpolated = agent.reflex._interpolator.ratio * (CHUNK_LEN - 1)
+    return {
+        "chunk_len": CHUNK_LEN,
+        "interpolator_ratio": agent.reflex._interpolator.ratio,
+        "act_calls_per_tick": len(executed),
+        "commands_executed_per_tick": sum(rows),
+        "commands_interpolated_per_tick": interpolated,
+        "executed_fraction": round(
+            (sum(rows) / interpolated) if interpolated else 0.0, 6
+        ),
+    }
+
+
+def interpolation_cell() -> dict[str, Any]:
+    reflex = ReflexLayer(
+        frequency_hz=TARGET_HZ, control_freq=CONTROL_HZ, policy_freq=POLICY_HZ
+    )
+    chunk = torch.arange(CHUNK_LEN, dtype=torch.float32).reshape(CHUNK_LEN, 1)
+    corrected = CorrectedMotorCommand(commands=chunk, robot_hash="probe")
+    times_ms: list[float] = []
+    safe: list[Any] = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        safe = reflex.process(corrected)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    values = [float(s.command.reshape(-1)[0]) for s in safe]
+    median_ms = sorted(times_ms)[len(times_ms) // 2]
+    ratio = reflex._interpolator.ratio
+
+    big = ReflexLayer(
+        frequency_hz=TARGET_HZ, control_freq=CONTROL_HZ, policy_freq=POLICY_HZ
+    )
+    big_chunk = torch.arange(16, dtype=torch.float32).reshape(16, 1)
+    b0 = time.perf_counter()
+    big.process(CorrectedMotorCommand(commands=big_chunk, robot_hash="probe"))
+    big_ms = (time.perf_counter() - b0) * 1000.0
+
+    fast_policy = ReflexLayer(
+        frequency_hz=TARGET_HZ, control_freq=CONTROL_HZ, policy_freq=10.0
+    )
+    f0 = time.perf_counter()
+    fast_safe = fast_policy.process(
+        CorrectedMotorCommand(commands=big_chunk, robot_hash="probe")
+    )
+    fast_ms = (time.perf_counter() - f0) * 1000.0
+
+    return {
+        "ratio": ratio,
+        "emitted": len(values),
+        "flat_expected": CHUNK_LEN * ratio,
+        "missing": CHUNK_LEN * ratio - len(values),
+        "last_emitted": round(values[-1], 6),
+        "last_waypoint": CHUNK_LEN - 1.0,
+        "reaches_last_waypoint": any(abs(v - (CHUNK_LEN - 1.0)) < 1e-6 for v in values),
+        "process_ms_median": round(median_ms, 3),
+        "process_ms_chunk16": round(big_ms, 3),
+        "policy10hz": {
+            "ratio": fast_policy._interpolator.ratio,
+            "emitted": len(fast_safe),
+            "process_ms": round(fast_ms, 3),
+        },
+        "process_exceeds_declared_budget": bool(
+            max(median_ms, big_ms) > MAX_LATENCY_MS
+        ),
+        "declared_budget_ms": MAX_LATENCY_MS,
+        "execution": asyncio.run(_execution_async()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# cell C — no rate limit: position clamp only
+# ---------------------------------------------------------------------------
+
+
+def rate_limit_cell() -> dict[str, Any]:
+    limits = JointLimits(
+        lower=torch.tensor([-1.0, -1.0]), upper=torch.tensor([1.0, 1.0])
+    )
+    enforcer = SafetyEnforcer()
+    first = enforcer.enforce(MotorCommand(command=torch.tensor([-1.0, -1.0])), limits)
+    second = enforcer.enforce(MotorCommand(command=torch.tensor([1.0, 1.0])), limits)
+    delta = (second.command - first.command).abs().max().item()
+
+    # a mismatched dof: the clamp is skipped silently (was_clamped False)
+    odd = enforcer.enforce(
+        MotorCommand(command=torch.tensor([5.0, 5.0, 5.0, 5.0])), limits
+    )
+
+    reflex = ReflexLayer(
+        frequency_hz=TARGET_HZ, control_freq=CONTROL_HZ, policy_freq=POLICY_HZ
+    )
+    reflex.set_joint_limits(limits)
+    step = torch.tensor([[-1.0, -1.0], [1.0, 1.0]])
+    safe = reflex.process(CorrectedMotorCommand(commands=step, robot_hash="probe"))
+    ratio = reflex._interpolator.ratio
+    values = [float(s.command[0]) for s in safe]
+    stream_step = max(abs(values[i] - values[i - 1]) for i in range(1, len(values)))
+    fields = sorted(ReflexConfig.model_fields)
+    return {
+        "first_command": [round(float(v), 6) for v in first.command],
+        "second_command": [round(float(v), 6) for v in second.command],
+        "enforcer_step_delta": round(float(delta), 6),
+        "enforcer_was_clamped": [bool(first.was_clamped), bool(second.was_clamped)],
+        "dof_mismatch_clamped": bool(odd.was_clamped),
+        "dof_mismatch_command": [round(float(v), 6) for v in odd.command],
+        "limits_dof": int(limits.lower.shape[0]),
+        "enforcer_has_previous_state": bool(getattr(enforcer, "__dict__", {})),
+        "interpolated_emitted": len(safe),
+        "interpolated_step_delta_max": round(float(stream_step), 6),
+        "interpolated_last_emitted": round(values[-1], 6),
+        "interpolated_reaches_end": any(abs(v - 1.0) < 1e-9 for v in values),
+        "ratio": ratio,
+        "velocity_limit_tokens": _source_hits(
+            r"velocity_limit|max_velocity|rate_limit|max_delta|joint_velocity"
+        ),
+        "reflex_config_fields": fields,
+        "config_has_velocity_bound": any("vel" in f or "rate" in f for f in fields),
+    }
+
+
+# ---------------------------------------------------------------------------
+# cell D — the watchdog: no reader, no caller, interval is not latency
+# ---------------------------------------------------------------------------
+
+
+def watchdog_cell() -> dict[str, Any]:
+    readers = [
+        p for p in _source_hits(r"max_latency_ms") if not p.endswith("core/config.py")
+    ]
+    callers = [
+        p
+        for p in _source_hits(r"ReflexWatchdog|reflex_watchdog")
+        if p
+        not in {
+            "isonome/safety/reflex_watchdog.py",
+            "isonome/safety/__init__.py",
+        }
+    ]
+    watchdog = ReflexWatchdog(max_latency_ms=MAX_LATENCY_MS)
+    watchdog.record_tick()
+    immediate = watchdog.check()
+    watchdog.record_tick()
+    time.sleep(0.020)
+    after_20ms = watchdog.check()
+    error = ""
+    emergency = None
+    try:
+        emergency = watchdog.emergency_stop()
+    except Exception as exc:  # noqa: BLE001 - the failure is the measurement
+        error = f"{type(exc).__name__}: {str(exc).splitlines()[0]}"
+    return {
+        "config_max_latency_ms": MAX_LATENCY_MS,
+        "config_readers": readers,
+        "watchdog_callers": callers,
+        "check_immediately_after_record": immediate,
+        "check_after_20ms_interval": after_20ms,
+        "measured_quantity": "time since last record_tick (a period, not a latency)",
+        "emergency_stop_returned": type(emergency).__name__ if emergency else None,
+        "emergency_stop_error": error,
+        "is_emergency_after_failed_estop": watchdog.is_emergency,
+    }
+
+
+# ---------------------------------------------------------------------------
+# cell E — two EmergencyStop classes, one caught
+# ---------------------------------------------------------------------------
+
+
+async def _safe_stop_async() -> dict[str, Any]:
+    """What the governor's e-stop does to the running loop."""
+    agent = _make_agent()
+    await agent.boot()
+    agent.mode = AgentMode.RUNTIME
+
+    acts: list[Any] = []
+    agent.soma.act = lambda cmd: acts.append(cmd)  # type: ignore[method-assign]
+
+    calls: list[int] = []
+    original_tick = agent.tick
+
+    async def counting_tick() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            agent.safety.emergency_stop()
+        await original_tick()
+
+    agent.tick = counting_tick  # type: ignore[method-assign]
+    mode_during: list[str] = []
+
+    async def observe() -> None:
+        await asyncio.sleep(0.06)
+        mode_during.append(str(agent.mode.value))
+
+    await asyncio.gather(agent.run(duration_s=0.12), observe())
+    acts_after_estop = len(acts) - 1  # tick 1 executed before the stop
+    return {
+        "tick_calls": len(calls),
+        "acts_after_estop": max(acts_after_estop, 0),
+        "zero_command_sent_after_estop": any(
+            float(c.command.abs().max()) == 0.0 for c in acts[1:]
+        ),
+        "mode_during_run_after_estop": mode_during,
+        "mode_after_run": str(agent.mode.value),
+        "stopped": len(calls) <= 2,
+    }
+
+
+def estop_cell() -> dict[str, Any]:
+    reflex = ReflexLayer(
+        frequency_hz=TARGET_HZ, control_freq=CONTROL_HZ, policy_freq=POLICY_HZ
+    )
+    reflex.kill()
+    raised: BaseException | None = None
+    try:
+        reflex.process(
+            CorrectedMotorCommand(commands=torch.zeros(2, 2), robot_hash="probe")
+        )
+    except BaseException as exc:  # noqa: BLE001
+        raised = exc
+    caught_by_run = isinstance(raised, SafetyEmergencyStop)
+    return {
+        "reflex_stop_module": ReflexEmergencyStop.__module__,
+        "safety_stop_module": SafetyEmergencyStop.__module__,
+        "same_class": ReflexEmergencyStop is SafetyEmergencyStop,
+        "reflex_stop_is_safety_stop": issubclass(
+            ReflexEmergencyStop, SafetyEmergencyStop
+        ),
+        "kill_raised": type(raised).__name__ if raised else None,
+        "caught_by_agent_run_handler": caught_by_run,
+        "safe_stop": asyncio.run(_safe_stop_async()),
+    }
+
+
+def run() -> dict[str, Any]:
+    return {
+        "A_loop": loop_cell(),
+        "B_interpolation": interpolation_cell(),
+        "C_rate_limit": rate_limit_cell(),
+        "D_watchdog": watchdog_cell(),
+        "E_estop": estop_cell(),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="emit JSON only")
+    parser.add_argument("--cell", default="", help="one cell letter, e.g. A")
+    args = parser.parse_args()
+
+    logging.disable(logging.CRITICAL)
+    result = run()
+    if args.cell:
+        key = next(k for k in result if k.startswith(args.cell.upper()))
+        result = {key: result[key]}
+
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+        return
+
+    for cell, data in result.items():
+        print(f"\n== {cell}")
+        print(json.dumps(data, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()

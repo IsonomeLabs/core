@@ -1,0 +1,270 @@
+"""Tests pinning the measurements in ``examples/reflex_deadline_probe.py``.
+
+Research direction 15 (does the reflex path have a deadline?): the layered
+kernel claims a 1 kHz reflex layer on a dedicated thread with joint clamping,
+velocity limits and an emergency stance.  The probe asks what deadline the
+reflex path actually has, who measures it, and what happens on a miss.
+
+These tests pin:
+
+* the loop: ``await tick(); await sleep(tick_period)`` — period = work + sleep,
+  a 25 ms JEPA turns the 100 Hz loop into ~25 Hz and no counter records it;
+* interpolation: a 5-waypoint chunk emits 400 of 500 commands, drops the last
+  waypoint, and exactly 1 command per tick is executed (0.25%);
+* rate limit: none — two consecutive control steps may jump the full range
+  (−1 → +1) and the enforcer is stateless;
+* the watchdog: config field 10 ms has no reader outside its own constructor,
+  ``ReflexWatchdog`` has no caller, ``check()`` measures an interval (period),
+  and ``emergency_stop()`` raises ``ValidationError``;
+* e-stop: ``reflex.EmergencyStop`` is a different class from
+  ``safety.EmergencyStop`` and ``Agent.run`` catches only the latter.
+"""
+
+from __future__ import annotations
+
+import inspect
+import pathlib
+
+import pytest
+
+from examples.reflex_deadline_probe import (
+    estop_cell,
+    interpolation_cell,
+    loop_cell,
+    rate_limit_cell,
+    watchdog_cell,
+)
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def loop() -> dict:
+    return loop_cell()
+
+
+@pytest.fixture(scope="module")
+def interp() -> dict:
+    return interpolation_cell()
+
+
+@pytest.fixture(scope="module")
+def rate() -> dict:
+    return rate_limit_cell()
+
+
+@pytest.fixture(scope="module")
+def watchdog() -> dict:
+    return watchdog_cell()
+
+
+@pytest.fixture(scope="module")
+def estop() -> dict:
+    return estop_cell()
+
+
+# ---------------------------------------------------------------------------
+# cell A — the loop
+# ---------------------------------------------------------------------------
+
+
+class TestLoop:
+    def test_tick_period_is_10ms(self, loop: dict) -> None:
+        assert loop["tick_period_s"] == pytest.approx(0.01)
+        assert loop["target_hz"] == pytest.approx(100.0)
+
+    def test_slow_jepa_enters_the_work_time(self, loop: dict) -> None:
+        assert loop["slow_jepa_ms"] == pytest.approx(25.0)
+        assert all(w >= 25.0 for w in loop["work_ms"])
+
+    def test_period_is_work_plus_sleep(self, loop: dict) -> None:
+        assert loop["period_exceeds_sleep_s"] is True
+        for work, period in zip(loop["work_ms"], loop["periods_ms"]):
+            # measured seconds are ~ work + 10 ms sleep, with scheduler slop
+            assert period >= work + 9.0
+            assert period <= work + 25.0
+
+    def test_effective_rate_collapses(self, loop: dict) -> None:
+        assert loop["effective_hz"] < 40.0
+        assert loop["effective_hz"] > 15.0
+        assert loop["slip_ms_over_period"] > 10.0
+
+    def test_no_deadline_counter_exists(self, loop: dict) -> None:
+        assert loop["deadline_counters_on_agent"] == []
+        assert loop["deadline_counters_on_reflex"] == []
+
+    def test_agent_run_sleeps_after_every_tick(self) -> None:
+        from isonome.core.agent import Agent
+
+        src = inspect.getsource(Agent.run)
+        assert "await self.tick()" in src
+        assert "await asyncio.sleep(self.reflex.tick_period)" in src
+        # the sleep is unconditional: run() has no deadline/overrun accounting
+        for token in ("deadline", "overrun", "slip"):
+            assert token not in src
+
+
+# ---------------------------------------------------------------------------
+# cell B — interpolation
+# ---------------------------------------------------------------------------
+
+
+class TestInterpolation:
+    def test_ratio_defaults(self, interp: dict) -> None:
+        assert interp["ratio"] == 100
+
+    def test_emits_fewer_commands_than_the_chunk_spans(self, interp: dict) -> None:
+        assert interp["emitted"] == 400
+        assert interp["flat_expected"] == 500
+        assert interp["missing"] == 100
+
+    def test_last_waypoint_is_never_emitted(self, interp: dict) -> None:
+        assert interp["last_waypoint"] == 4.0
+        assert interp["last_emitted"] == pytest.approx(3.99)
+        assert interp["reaches_last_waypoint"] is False
+
+    def test_only_first_command_is_executed(self, interp: dict) -> None:
+        ex = interp["execution"]
+        assert ex["act_calls_per_tick"] == 1
+        assert ex["commands_executed_per_tick"] == 1
+        assert ex["commands_interpolated_per_tick"] == 400
+        assert ex["executed_fraction"] == pytest.approx(0.0025)
+
+    def test_policy_at_10hz_still_emits_ratio_minus_one(self, interp: dict) -> None:
+        assert interp["policy10hz"]["ratio"] == 10
+        assert interp["policy10hz"]["emitted"] == 150
+
+    def test_interpolation_cost_scales_with_emitted_commands(
+        self, interp: dict
+    ) -> None:
+        assert interp["process_ms_median"] > 0.0
+        assert interp["process_ms_chunk16"] > interp["process_ms_median"]
+        assert interp["policy10hz"]["process_ms"] < interp["process_ms_chunk16"]
+
+    def test_declared_budget_is_10ms_and_can_be_exceeded(self, interp: dict) -> None:
+        assert interp["declared_budget_ms"] == 10.0
+        assert interp["process_exceeds_declared_budget"] is True
+
+    def test_async_act_uses_command_zero(self) -> None:
+        from isonome.core.agent import Agent
+
+        src = inspect.getsource(Agent._async_act)
+        assert "safe_commands[0]" in src
+
+
+# ---------------------------------------------------------------------------
+# cell C — rate limit
+# ---------------------------------------------------------------------------
+
+
+class TestRateLimit:
+    def test_enforcer_passes_a_full_range_step(self, rate: dict) -> None:
+        assert rate["enforcer_step_delta"] == pytest.approx(2.0)
+        assert rate["enforcer_was_clamped"] == [False, False]
+        assert rate["first_command"] == [-1.0, -1.0]
+        assert rate["second_command"] == [1.0, 1.0]
+
+    def test_enforcer_is_stateless(self, rate: dict) -> None:
+        assert rate["enforcer_has_previous_state"] is False
+
+    def test_dof_mismatch_is_silently_unclamped(self, rate: dict) -> None:
+        assert rate["limits_dof"] == 2
+        assert rate["dof_mismatch_clamped"] is False
+        assert rate["dof_mismatch_command"] == [5.0, 5.0, 5.0, 5.0]
+
+    def test_no_velocity_limit_in_the_package(self, rate: dict) -> None:
+        assert rate["velocity_limit_tokens"] == []
+
+    def test_reflex_config_has_no_velocity_bound(self, rate: dict) -> None:
+        assert rate["reflex_config_fields"] == [
+            "control_freq_hz",
+            "frequency_hz",
+            "max_latency_ms",
+            "policy_freq_hz",
+        ]
+        assert rate["config_has_velocity_bound"] is False
+
+    def test_interpolated_stream_is_smooth_but_unused(self, rate: dict) -> None:
+        # the interpolated steps are 0.02 apart; the stream is discarded
+        assert rate["interpolated_emitted"] == 100
+        assert rate["interpolated_step_delta_max"] == pytest.approx(0.02)
+        assert rate["interpolated_last_emitted"] == pytest.approx(0.98)
+        assert rate["interpolated_reaches_end"] is False
+
+
+# ---------------------------------------------------------------------------
+# cell D — the watchdog
+# ---------------------------------------------------------------------------
+
+
+class TestWatchdog:
+    def test_config_declares_10ms(self, watchdog: dict) -> None:
+        assert watchdog["config_max_latency_ms"] == 10.0
+
+    def test_only_the_watchdog_itself_mentions_the_field(self, watchdog: dict) -> None:
+        assert watchdog["config_readers"] == ["isonome/safety/reflex_watchdog.py"]
+
+    def test_watchdog_has_no_caller(self, watchdog: dict) -> None:
+        assert watchdog["watchdog_callers"] == []
+
+    def test_check_measures_an_interval_not_a_latency(self, watchdog: dict) -> None:
+        assert watchdog["check_immediately_after_record"] is True
+        assert watchdog["check_after_20ms_interval"] is False
+
+    def test_emergency_stop_raises_validation_error(self, watchdog: dict) -> None:
+        assert watchdog["emergency_stop_returned"] is None
+        assert watchdog["emergency_stop_error"].startswith("ValidationError")
+        assert watchdog["is_emergency_after_failed_estop"] is True
+
+    def test_motor_command_has_no_emergency_stop_field(self) -> None:
+        from isonome.core.state import MotorCommand
+
+        assert "emergency_stop" not in MotorCommand.model_fields
+
+    def test_watchdog_is_exported_from_the_deprecated_shim(self) -> None:
+        from isonome.safety import ReflexWatchdog
+        from isonome.safety.reflex_watchdog import ReflexWatchdog as Direct
+
+        assert ReflexWatchdog is Direct
+
+
+# ---------------------------------------------------------------------------
+# cell E — e-stop
+# ---------------------------------------------------------------------------
+
+
+class TestEmergencyStop:
+    def test_two_distinct_classes(self, estop: dict) -> None:
+        assert estop["same_class"] is False
+        assert estop["reflex_stop_is_safety_stop"] is False
+        assert estop["reflex_stop_module"] == "isonome.core.layers.reflex"
+        assert estop["safety_stop_module"] == "isonome.core.safety"
+
+    def test_reflex_kill_raises_the_reflex_class(self, estop: dict) -> None:
+        assert estop["kill_raised"] == "EmergencyStop"
+
+    def test_agent_run_handler_does_not_catch_it(self, estop: dict) -> None:
+        assert estop["caught_by_agent_run_handler"] is False
+
+    def test_safe_stop_keeps_the_loop_spinning(self, estop: dict) -> None:
+        ss = estop["safe_stop"]
+        assert ss["mode_during_run_after_estop"] == ["safe_stop"]
+        assert ss["tick_calls"] > 2
+        assert ss["stopped"] is False
+
+    def test_safe_stop_sends_no_zero_command(self, estop: dict) -> None:
+        ss = estop["safe_stop"]
+        assert ss["acts_after_estop"] == 0
+        assert ss["zero_command_sent_after_estop"] is False
+
+    def test_safe_stop_mode_is_lost_at_shutdown(self, estop: dict) -> None:
+        assert estop["safe_stop"]["mode_after_run"] == "idle"
+
+    def test_run_catches_the_safety_class_only(self) -> None:
+        from isonome.core.agent import Agent
+
+        src = inspect.getsource(Agent.run)
+        assert "except EmergencyStop:" in src
+        # the handler is bound to isonome.core.safety.EmergencyStop at import
+        agent_src = (REPO / "isonome" / "core" / "agent.py").read_text()
+        assert "from isonome.core.safety import" in agent_src
