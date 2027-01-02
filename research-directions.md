@@ -380,7 +380,13 @@ No open directions remain.
   DEP-074 (iteration-076 — `JointLimits.max_velocity` (units/s per joint) bounds
   the per-tick delta to `max_velocity · dt` with `was_clamped True` and
   `clamp_reason "rate"`; the default (`None`) is the old stateless box exactly;
-  a dof mismatch raises `DofMismatchError` instead of returning unclamped)
+  a dof mismatch raises `DofMismatchError` instead of returning unclamped);
+  DEP-075 (iteration-077 — `ReflexWatchdog` moved to `isonome.core.safety` and
+  armed by `Agent.tick` around `reflex.process` with the budget from
+  `ReflexConfig.max_latency_ms` and the dof from the URDF mapper; the measured
+  quantity is a latency, a healthy check is quiet, the first miss fires once and
+  latches a valid zero `MotorCommand`; the deprecated module is a shim.
+  Delivery of the stop is DEP-076)
 - **Summary**: `Agent.run` is `await tick(); await sleep(tick_period)` — the period
   is `work + 0.01 s`, so a 25 ms policy call turns the 100 Hz reflex loop into
   **23.5–25.1 Hz** (work 26.4–33.7 ms, period 37.4–47.6 ms, slip ~30 ms) and no
