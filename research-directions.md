@@ -375,7 +375,7 @@ No open directions remain.
 
 ### 15. Does the Reflex Path Have a Deadline? — 2027-01-02
 - **Findings**: research/reflex-deadline.md
-- **Probe**: examples/reflex_deadline_probe.py (5 cells A–E, read-only, ~2.3 s) · 38 tests
+- **Probe**: examples/reflex_deadline_probe.py (5 cells A–E, read-only, ~2.3 s) · 51 tests
 - **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
 - **Registers**: DEP-072, DEP-073, DEP-074, DEP-075, DEP-076
 - **Resolved so far**: DEP-072 (iteration-074 — read-only `ReflexDeadlineMonitor`
@@ -393,8 +393,15 @@ No open directions remain.
   armed by `Agent.tick` around `reflex.process` with the budget from
   `ReflexConfig.max_latency_ms` and the dof from the URDF mapper; the measured
   quantity is a latency, a healthy check is quiet, the first miss fires once and
-  latches a valid zero `MotorCommand`; the deprecated module is a shim.
-  Delivery of the stop is DEP-076)
+  latches a valid zero `MotorCommand`; the deprecated module is a shim);
+  DEP-076 (iteration-078 — one `EmergencyStop` class in `isonome.core.safety`
+  (reflex re-exports it), `Agent.run` exits on `SAFE_STOP` and delivers one
+  zero command through a latch, the mode survives `shutdown()`, a reflex kill
+  is caught instead of escaping; the class count drops 247 → 246).
+  **Still open: DEP-080** — a missed deadline latches the stop but the tick
+  still plays its command (a cold first tick measures 35.8 ms against the
+  10 ms budget, 1.01 ms steady state), so delivery needs a policy and a
+  re-arm path.
 - **Summary**: `Agent.run` is `await tick(); await sleep(tick_period)` — the period
   is `work + 0.01 s`, so a 25 ms policy call turns the 100 Hz reflex loop into
   **23.5–25.1 Hz** (work 26.4–33.7 ms, period 37.4–47.6 ms, slip ~30 ms) and no
