@@ -894,6 +894,93 @@ through the real reasoning engine.
   `policy`), `measured`, `flags`, `contract`, `contract_held`,
   `contract_total`, `open_items`.
 
+### 🔎 Certification · Age Is Not the Predicate (direction 14 / DEP-069..071)
+
+The claim `CalibrationPipeline.run` writes is a point estimate.
+`manifest = {certified: true, success_rate: 0.994, iterations: 2}` — no
+`episodes`, no `successes`, no `threshold`, no `measured_at` — and the evidence
+behind it lives in `sim_metrics.validation`, read only by the unwired
+`core/unified_calibration_cache.py`. The read path drops `meta.created_at`
+(`get(self, key, namespace, revision)` takes no `now`/`max_age`), the lookup
+payload has no `age_s`, no field in meta or manifest can hold an owner, and
+`cache lookup` has no `--max-age` and no `--json`. So "is this certification
+still good?" is undecidable from the claim, and no role in the framework owns
+the answer. Direction 14's answer: **issuer owns claim + expiry, verifier owns
+refusal as a read-path predicate (`age_s` / `E_t`), refresh is issuer-only** —
+and the verifier needs a monitor, an anytime-valid mixture e-process
+(`CertificationMonitor`) over the claim's own outcome stream testing the
+**contract** threshold (0.99), not the reported point estimate (0.994). The
+monitor is the direction's gate; it does not exist in `isonome/` (0 identifiers),
+and 0 modules import both the cache and the calibrator.
+
+`dashboard/stale_cert.py` is the static twin of `examples/stale_cert_probe.py`
+cells A–D, re-derived rather than imported. The claim is read from a **real**
+`CalibrationPipeline.run` (20 episodes, threshold 0.0, mock validator, ~1.5 s)
+written to a temp cache and read back, so the manifest on the panel is the one
+the write path produced — the probe's cell A used a hand-shaped package. The
+monitor is re-measured (β: same seeds, same numbers): null ever-alarm
+**0.025** at p0 0.994 and **0.028** at p0 0.99 over 1000×2000 streams at
+α 0.05, against a repeated fixed z-test's **0.415**; delay medians at
+0.97/0.95/0.90/0.85/0.70 are **129/68/15/10/4** (point) and **274/72/24/11/5**
+(contract), the 200-outcome window comparator floors at 200 and alarms on only
+66% of streams at 0.97 (median 1166). The owner read is one AST/signature pass:
+2 put sites, 1 get site, 0 loop modules with cache access, 0 modules importing
+both. It does **not** run the probe's refresh-cost arm (a pipeline run already
+happens for the claim; its wall time is `write_s`).
+
+- **Surface row 1 (the claim)**: `CLAIM` `certified true · success_rate 0 ·
+  1 iteration(s)`; `CLAIM CARRIES N` `no · episodes/successes/threshold absent
+  from the manifest`; `EVIDENCE` `sim_metrics.validation: episodes 20 ·
+  successes 0 · threshold 0`; `CLAIM READERS` `isonome/cli.py`;
+  `EVIDENCE READERS` `isonome/core/unified_calibration_cache.py`; `AGE FIELD`
+  `none · meta.created_at present, dropped by the read path`; `OWNER FIELDS`
+  `0 in meta + manifest`; `WRITE` `1.5 s · one real run, 20 episodes,
+  threshold 0`.
+- **Surface row 2 (the monitor + the owner)**: `MONITOR` `α 0.05 · threshold e
+  20 · 6 alternatives · horizon 2000 · p0 0.994 / 0.99`; `IN SOURCE`
+  `0 identifiers (no monitor in isonome/)`; `NULL EVER-ALARM` `0.025 (claim
+  p0) · 0.028 (contract p0) at α 0.05`; `REPEATED Z-TEST` `0.415 ever-alarm ·
+  0.062 if tested once at the end`; `DELAY (CONTRACT)` `274 / 72 / 24 / 11 / 5
+  outcomes`; `DELAY (POINT)` `129 / 68 / 15 / 10 / 4 outcomes`; `WINDOW FLOOR`
+  `floor 200 · at 0.97 alarm rate 0.66 · median 1166`; `PIN CHANNEL`
+  `get(self,key,namespace,revision) · now/max_age no · --max-age no · --json
+  no · refusal mentions age no`; `ENTRY POINTS` `2 put · 1 get · 0 loop
+  module(s) with cache access`; `JOIN` `0 module(s) import cache +
+  calibrator`; `LIVE e (0.99)` the live reasoning calibrator's last-window
+  e-value; `CONTRACT` `7/7`.
+- **Claim table** (7 rows): `certified`, `success_rate`, `iterations`,
+  `episodes`, `successes`, `threshold`, `measured_at` × claim (manifest) |
+  evidence (`sim_metrics.validation`). The three evidence rows are `—` on the
+  claim side and present on the evidence side; `measured_at` is absent from
+  both.
+- **Delay table** (5 rows): drift p × e median at the point 0.994 × e median
+  at the contract 0.99 × window median × window alarm rate.
+- **Flags**: `DEP-069 · NO MONITOR, NO JOIN`, `DEP-070 · NO AGE, NO PIN
+  CHANNEL`, `DEP-071 · THE CLAIM CARRIES NO EVIDENCE` — all three **True**
+  (open); the badge reads `OPEN · AGE IS NOT THE PREDICATE` and the warning
+  restates the three findings with the calibrator's gap (0.7 window against a
+  0.994 claim, gap 0.294). Follow-ups reported, not failed: DEP-069, DEP-070,
+  DEP-071.
+- **Contract** (7 statements, `static + measured`): the claim is a point
+  estimate without n; evidence lives in `sim_metrics.validation` with one
+  reader; entry points are two put / one get; the loop never touches the
+  cache; the monitor is anytime-valid (both null rates ≤ α, fixed test > α);
+  delay orders point before contract and e before window; no pin field, no age,
+  no owner. A fix that lands fails the statement it addresses — the panel is
+  the observation a fix is read against, not a failure.
+- **Live read**: the reasoning calibrator's last 200 predictions turned into
+  the same e-value at the contract threshold (`log10_e_contract`,
+  `alarm_contract`) and at the reference claim (`log10_e_claim`), plus
+  `claim_attached` (always false — the cache has no loop importer) and
+  `age_s: null`. Read-only: tick count and `_predictions` are unchanged.
+- **Honest scope**: `state["stale_cert"]` is `{available, static: {claim,
+  monitor, owner}, measured, live, flags, contract, contract_held,
+  contract_total, open_items}`. The claim is a real pipeline write, but with
+  the cheap config (20 episodes, threshold 0.0, mock validator) so
+  `success_rate` is 0.0, not the 0.994 of the DEP-058 run — the structure
+  (manifest vs evidence, no age, no owner) is the measurement, not the number.
+  70 tests in `tests/dashboard/test_stale_cert_viz.py`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
