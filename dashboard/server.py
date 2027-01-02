@@ -1449,6 +1449,99 @@ def _cache_ttl_state(refresh: bool = False) -> dict[str, Any]:
     return res
 
 
+# ── Calibration · retention window (DEP-060 / DEP-061, iteration-066) ──
+#
+# DEP-060 (resolved, iteration-066): the confidence calibrator has two
+# stores.  `_bins` is the lifetime histogram; `_predictions` is the last
+# `window_size` outcomes and is the authority channel — `compute_ece(
+# window=True)` / `compute_bias(window=True)` score it, `n_eff` is its size,
+# and `DelegationGate` guards and decides on that clock.  The dashboard
+# panel is the static twin of `examples/calibrator_retention_probe.py`
+# cells A_window / D / G: `dashboard/calibrator_window.py` measures the same
+# contract a second way, and this function also reports what the *live*
+# agent's calibrators currently hold.
+#
+# The live block reads both calibrators the dashboard wires: the reasoning
+# calibrator (the CALIBRATION gauge's source) and, when a delegation gate is
+# attached, the gate's own calibrator (the metacognition probe's).  They are
+# two different objects in the live demo agent — the gauge and the gate are
+# not reading the same stream.
+
+_CALIBRATOR_WINDOW_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _calibrator_window_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static+behavioural twin of the retention-window contract."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _CALIBRATOR_WINDOW_CACHE:
+        return _CALIBRATOR_WINDOW_CACHE[key]
+    try:
+        from dashboard.calibrator_window import analyze as analyze_calibrator_window
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from calibrator_window import analyze as analyze_calibrator_window  # type: ignore[no-redef]
+    res = analyze_calibrator_window(_PROJECT_ROOT)
+    _CALIBRATOR_WINDOW_CACHE[key] = res
+    return res
+
+
+def _calibrator_window_live(cal: Any) -> dict[str, Any] | None:
+    """One calibrator's window-vs-lifetime reading, read-only."""
+    if cal is None:
+        return None
+    try:
+        from isonome.praxis.delegation import DelegationGate
+    except Exception:  # noqa: BLE001
+        return None
+    out: dict[str, Any] = {
+        "total_predictions": int(getattr(cal, "total_predictions", 0) or 0),
+        "n_eff": int(getattr(cal, "n_eff", 0) or 0),
+        "window_size": int(getattr(cal, "window_size", 0) or 0),
+        "drift_threshold": round(float(getattr(cal, "drift_threshold", 0.0) or 0.0), 4),
+    }
+    try:
+        out["lifetime_ece"] = round(float(cal.compute_ece()), 6)
+        out["window_ece"] = round(float(cal.compute_ece(window=True)), 6)
+        out["lifetime_bias"] = round(float(cal.compute_bias()), 6)
+        out["window_bias"] = round(float(cal.compute_bias(window=True)), 6)
+    except Exception:  # noqa: BLE001
+        out["error"] = "windowed estimator not callable"
+    try:
+        state = cal.calibration_state(window=True)
+        out["window_overconfident"] = bool(state.get("overconfident"))
+        out["window_underconfident"] = bool(state.get("underconfident"))
+    except Exception:  # noqa: BLE001
+        out["window_overconfident"] = bool(getattr(cal, "is_overconfident", False))
+        out["window_underconfident"] = bool(getattr(cal, "is_underconfident", False))
+    try:
+        out["mode"] = DelegationGate(calibrator=cal).compute_calibration_mode().name
+    except Exception:  # noqa: BLE001
+        out["mode"] = "UNKNOWN"
+    return out
+
+
+def _calibrator_window_state_for(agent: Any, gate: Any = None) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live reads."""
+    static = _calibrator_window_state()
+    reasoning_cal = getattr(
+        getattr(getattr(agent, "cognition", None), "reasoning", None), "calibrator", None
+    )
+    gate_cal = getattr(gate, "_calibrator", None) if gate is not None else None
+    live = {
+        "reasoning": _calibrator_window_live(reasoning_cal),
+        "gate": _calibrator_window_live(gate_cal),
+        "same_calibrator": bool(gate_cal is not None and gate_cal is reasoning_cal),
+    }
+    return {
+        "available": bool(static.get("available")),
+        "static": static,
+        "live": live,
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2187,6 +2280,15 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         cache_ttl = None
 
+    # Calibration retention window (DEP-060 resolved / DEP-061 open): the
+    # authority channel reads the last `window_size` outcomes.  Cached
+    # static twin + this tick's live reads from the reasoning calibrator
+    # (the CALIBRATION gauge) and the gate's calibrator.
+    try:
+        calibrator_window = _calibrator_window_state_for(agent, gate)
+    except Exception:
+        calibrator_window = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2386,6 +2488,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "sdk_surface": sdk_surface,
         "cli_surface": cli_surface,
         "cache_ttl": cache_ttl,
+        "calibrator_window": calibrator_window,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,

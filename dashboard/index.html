@@ -2546,6 +2546,49 @@
     </div>
     <div class="fleet-note" id="cli-note"></div>
   </div>
+  <!-- Calibration · retention window (DEP-060 / DEP-061 / iteration-066) -->
+  <div class="panel panel-wide" id="cw-panel">
+    <div class="panel-title">CALIBRATION &middot; RETENTION WINDOW
+      <span class="desc-badge" id="cw-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="cw-summary">
+      <span title="ConfidenceCalibrator.window_size: the last N outcomes the authority channel scores">WINDOW SIZE: <strong id="cw-wsize">--</strong></span>
+      <span title="n_eff of a window_size=50 calibrator fed 200 outcomes: it must cap at the window">N_EFF CAP: <strong id="cw-cap">--</strong></span>
+      <span title="window ece on a stream of 5 failures then 250 correct at conf 0.9">STREAM window ECE: <strong id="cw-winece">--</strong></span>
+      <span title="lifetime ece on the same stream (the _bins histogram)">STREAM lifetime ECE: <strong id="cw-lifetece">--</strong></span>
+      <span title="window bias vs lifetime bias on that stream">STREAM BIAS w/l: <strong id="cw-bias">--</strong></span>
+      <span title="a stream shorter than one window: windowed path must be bit-equal to the lifetime path">SHORT WINDOW: <strong id="cw-short">--</strong></span>
+      <span title="DEP-061 (open): max ECE a perfectly calibrated predictor can report under the midpoint convention">FLOOR: <strong id="cw-floor">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="cw-summary2">
+      <span title="outcomes of a 0.9->0.2 accuracy drop until DelegationGate.check(action(risk=2)) says DELEGATE — the windowed (production) estimator">GATE FLIP @N=1000: <strong id="cw-flip">--</strong></span>
+      <span title="the pre-fix lifetime estimator as a twin on the same stream (control arm)">LEGACY FLIP: <strong id="cw-legacy">--</strong></span>
+      <span title="legacy / production — how much sooner the windowed gate reacts">FLIP RATIO: <strong id="cw-ratio">--</strong></span>
+      <span title="production gate flip at N=200 / 1000 / 5000: flat means the delay is bounded by the window, not by lifetime/8">FLIP BY LIFETIME: <strong id="cw-bylife">--</strong></span>
+      <span title="a calibrator with 500 lifetime predictions and an empty _predictions window">EMPTY WINDOW: <strong id="cw-guard">--</strong></span>
+      <span title="the same empty-window calibrator read by the pre-fix lifetime guard">LEGACY GUARD: <strong id="cw-legacyguard">--</strong></span>
+      <span title="outcomes until a perfectly calibrated conf-0.9 predictor leaves WELL_CALIBRATED (DEP-061)">ONE FAILURE LEAVES WELL: <strong id="cw-onefail">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="cw-live-summary">
+      <span title="the reasoning calibrator the CALIBRATION gauge reads: last-N effective sample size">CALIBRATOR n_eff: <strong id="cw-live-neff">--</strong></span>
+      <span title="windowed ECE / lifetime ECE of the live reasoning calibrator">LIVE ECE w/l: <strong id="cw-live-ece">--</strong></span>
+      <span title="windowed bias / lifetime bias of the live reasoning calibrator">LIVE BIAS w/l: <strong id="cw-live-bias">--</strong></span>
+      <span title="direction on the window (bias vs drift_threshold 0.05)">LIVE DIRECTION: <strong id="cw-live-dir">--</strong></span>
+      <span title="DelegationGate.compute_calibration_mode() for the reasoning calibrator">LIVE MODE: <strong id="cw-live-mode">--</strong></span>
+      <span title="the calibrator the attached delegation gate actually reads (the metacognition probe's)">GATE CALIBRATOR n_eff: <strong id="cw-gate-neff">--</strong></span>
+      <span title="windowed ECE of the gate's calibrator, and its mode">GATE ECE / MODE: <strong id="cw-gate-ece">--</strong></span>
+      <span title="does the delegation gate read the same calibrator object as the CALIBRATION gauge?">SAME STREAM: <strong id="cw-same">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="cw-warning" style="display:none;"></div>
+    <div class="credit-flags" id="cw-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="cw-table">
+        <thead id="cw-thead"></thead>
+        <tbody id="cw-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="cw-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3090,6 +3133,7 @@ function render(state) {
   renderSdkSurface(state);
   renderCliSurface(state);
   renderCacheTtl(state);
+  renderCalibratorWindow(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -5976,6 +6020,185 @@ function renderCliSurface(state) {
     "falsify themselves when a command or doc line lands. The subprocess counterpart is " +
     "examples/cli_surface_probe.py cells A..H (help lengths at COLUMNS=100, exit streams, " +
     "live cache runs, completion protocol, startup latency).";
+}
+
+function renderCalibratorWindow(state) {
+  const cw = state && state.calibrator_window;
+  const badge = document.getElementById("cw-badge");
+  const warn = document.getElementById("cw-warning");
+  const flagsEl = document.getElementById("cw-flags");
+  const note = document.getElementById("cw-note");
+  const thead = document.getElementById("cw-thead");
+  const tbody = document.getElementById("cw-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const ids = ["cw-wsize", "cw-cap", "cw-winece", "cw-lifetece", "cw-bias", "cw-short",
+               "cw-floor", "cw-flip", "cw-legacy", "cw-ratio", "cw-bylife", "cw-guard",
+               "cw-legacyguard", "cw-onefail", "cw-live-neff", "cw-live-ece",
+               "cw-live-bias", "cw-live-dir", "cw-live-mode", "cw-gate-neff",
+               "cw-gate-ece", "cw-same"];
+  const zero = () => ids.forEach((id) => put(id, "--"));
+
+  const num = (v, d) => (v === null || v === undefined ? "--" : Number(v).toFixed(d === undefined ? 4 : d));
+  const raw = (v) => (v === null || v === undefined ? "--" : String(v));
+
+  if (!cw || !cw.available) {
+    badge.textContent = cw ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = "";
+    tbody.innerHTML = "";
+    note.textContent = cw
+      ? "isonome/cognition/reasoning.py must define ConfidenceCalibrator at this root."
+      : "No calibrator_window block in this tick.";
+    return;
+  }
+
+  const st = cw.static || {};
+  const m = st.measured || {};
+  const stream = m.stream || {};
+  const cap = m.cap || {};
+  const short = m.short_window || {};
+  const gate = m.gate || {};
+  const guard = m.guard || {};
+  const est = m.estimator || {};
+  const live = cw.live || {};
+  const liveR = live.reasoning;
+  const liveG = live.gate;
+  const contract = cw.contract || {};
+  const flags = cw.flags || {};
+  const byLife = gate.by_lifetime || {};
+
+  put("cw-wsize", stream.window_size === undefined ? "--" : String(stream.window_size));
+  put("cw-cap", cap.n_eff === undefined ? "--" : (cap.n_eff + " / " + cap.total_predictions +
+      " (window " + cap.window_size + ")"));
+  put("cw-winece", raw(stream.window_ece));
+  put("cw-lifetece", raw(stream.lifetime_ece));
+  put("cw-bias", raw(stream.window_bias) + " / " + raw(stream.lifetime_bias));
+  put("cw-short", short.ece_equal && short.bias_equal
+      ? ("BIT-EQUAL (" + short.n + ")") : "DIVERGES");
+  put("cw-floor", est.max_ece_of_a_perfect_predictor === undefined ? "--" :
+      (num(est.max_ece_of_a_perfect_predictor, 2) + " = boundary " +
+       num(est.well_calibrated_boundary, 2)));
+
+  put("cw-flip", gate.outcomes_to_decision_flip === undefined ? "--" :
+      (gate.outcomes_to_decision_flip + " outcomes"));
+  put("cw-legacy", gate.legacy_outcomes_to_decision_flip === undefined ? "--" :
+      (gate.legacy_outcomes_to_decision_flip + " outcomes"));
+  put("cw-ratio", gate.decision_flip_ratio === null || gate.decision_flip_ratio === undefined
+      ? "--" : (gate.decision_flip_ratio + "\u00d7"));
+  put("cw-bylife", Object.keys(byLife).length
+      ? Object.keys(byLife).sort().map((k) => k + " " + byLife[k]).join(" \u00b7 ") : "--");
+  put("cw-guard", guard.production_mode === undefined ? "--" :
+      (guard.production_mode + " (n_eff " + guard.window_len + ", total " +
+       guard.total_predictions + ")"));
+  put("cw-legacyguard", guard.legacy_mode === undefined ? "--" : guard.legacy_mode);
+  put("cw-onefail", est.outcomes_to_leave_WELL_CALIBRATED === undefined ? "--" :
+      (est.outcomes_to_leave_WELL_CALIBRATED + " failure"));
+
+  if (liveR) {
+    put("cw-live-neff", liveR.n_eff + " / " + liveR.window_size + " (total " +
+        liveR.total_predictions + ")");
+    put("cw-live-ece", raw(liveR.window_ece) + " / " + raw(liveR.lifetime_ece));
+    put("cw-live-bias", raw(liveR.window_bias) + " / " + raw(liveR.lifetime_bias));
+    put("cw-live-dir", liveR.window_overconfident ? "OVERCONFIDENT"
+        : (liveR.window_underconfident ? "UNDERCONFIDENT" : "within \u00b10.05"));
+    put("cw-live-mode", liveR.mode || "UNKNOWN");
+  } else {
+    ["cw-live-neff", "cw-live-ece", "cw-live-bias", "cw-live-dir", "cw-live-mode"]
+      .forEach((id) => put(id, "-- (no calibrator)"));
+  }
+  if (liveG) {
+    put("cw-gate-neff", liveG.n_eff + " / " + liveG.window_size + " (total " +
+        liveG.total_predictions + ")");
+    put("cw-gate-ece", raw(liveG.window_ece) + " / " + (liveG.mode || "UNKNOWN"));
+  } else {
+    put("cw-gate-neff", "-- (no gate)");
+    put("cw-gate-ece", "--");
+  }
+  put("cw-same", live.same_calibrator ? "YES" : "NO");
+
+  if (flags.dep060) {
+    badge.textContent = "WINDOW REGRESSION";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = (cw.contract_held || 0) + "/" + (cw.contract_total || 0) +
+      " HELD" + (flags.dep061 ? " \u00b7 DEP-061 OPEN" : "");
+    badge.className = "desc-badge";
+  }
+
+  flagsEl.innerHTML =
+    '<span class="credit-flag ' + (flags.dep060 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep060 ? "" : "CLEAR \u00b7 ") + "DEP-060 \u00b7 THE GATE READS THE WINDOW</span>" +
+    '<span class="credit-flag ' + (flags.dep061 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep061 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") +
+    "DEP-061 \u00b7 MIDPOINT ECE FLOOR = " + num(est.max_ece_of_a_perfect_predictor, 2) + "</span>";
+
+  const labels = {
+    window_is_its_own_estimate: "WINDOW \u00b7 too many outcomes to be the lifetime average (compute_ece/bias take window=)",
+    window_has_its_own_size: "N_EFF \u00b7 caps at window_size, is not total_predictions",
+    gate_flips_on_the_window: "GATE \u00b7 mode flip 23 outcomes at N=200/1000/5000 (legacy 126, 5.5\u00d7)",
+    empty_window_is_uncalibrated: "GUARD \u00b7 500 lifetime predictions + empty window = UNCALIBRATED",
+    short_history_is_bit_equal: "SHORT \u00b7 below one window the windowed path is bit-equal",
+    state_reads_the_same_store: "ONE STORE \u00b7 calibration_state == compute_ece == compute_bias == n_eff",
+    estimator_floor_reportable: "FLOOR \u00b7 a perfect conf-0.9 predictor reports ECE 0.05 (DEP-061, open)",
+  };
+  const keys = Object.keys(contract);
+  const failed = keys.filter((k) => !contract[k]);
+
+  const warnings = [];
+  if (st.error) warnings.push("TWIN FAILED: " + st.error);
+  if (flags.dep060) {
+    warnings.push("RETENTION WINDOW (DEP-060): " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \\u2014 " + failed.join(", ") +
+      ". The authority channel may have fallen back to the lifetime histogram.");
+  }
+  if (flags.dep061) {
+    warnings.push("DEP-061 STILL OPEN: the midpoint convention gives a perfectly calibrated " +
+      "conf-0.9 predictor ECE " + num(est.max_ece_of_a_perfect_predictor, 2) +
+      " = the WELL_CALIBRATED boundary; " +
+      (est.outcomes_to_leave_WELL_CALIBRATED === undefined ? "?" : est.outcomes_to_leave_WELL_CALIBRATED) +
+      " failure(s) leave the band and " + (est.accuracy_at_bin_midpoint
+        ? "only accuracy exactly at the bin midpoint (ECE " + num(est.accuracy_at_bin_midpoint.ece, 2) + ")"
+        : "no accuracy") + " reads 0.");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  thead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the calibrator source (AST) and on a twin stream">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    tbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    tbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + twin</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  note.textContent = "Static twin of examples/calibrator_retention_probe.py cells A_window / D / G. " +
+    "Two stores, two consumers: _bins is the lifetime histogram, _predictions is the last " +
+    "window_size outcomes and the only clock DelegationGate reads (n_eff, compute_ece(window=True), " +
+    "compute_bias(window=True)). The legacy arm is a twin class that ignores window=, so the " +
+    "126-outcome lifetime delay stays visible beside the 23-outcome windowed one. Live rows read the " +
+    "agent's reasoning calibrator (the CALIBRATION gauge) and the gate's own calibrator: in the demo " +
+    "agent they are two different objects, so SAME STREAM reads NO.";
 }
 
 function renderCacheTtl(state) {

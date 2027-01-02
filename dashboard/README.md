@@ -684,6 +684,62 @@ a temporary round-trip that never sleeps (every age is injected via `now=`).
   `state["cache_ttl"]` is the full payload: `static`, `measured`, `contract`,
   `contract_held`, `contract_total`, `error`, `flags`.
 
+### 🎚 Calibration · Retention Window (DEP-060 / DEP-061 · iteration-066)
+
+Direction 13's DEP-060 (resolved, iteration-066) gave the confidence calibrator
+two stores: `_bins` is the lifetime histogram, `_predictions` is the last
+`window_size` outcomes and is the **authority channel** — `compute_ece(window=True)`
+/ `compute_bias(window=True)` score it, `n_eff` is its size, and
+`DelegationGate` guards and decides on that clock. `dashboard/calibrator_window.py`
+is the static twin of `examples/calibrator_retention_probe.py` cells
+`A_window` / `D` / `G`: AST reads of the `ConfidenceCalibrator` surface plus a
+twin stream, and the live rows read both calibrators the demo agent wires.
+
+- **Store row**: `WINDOW SIZE` `200`; `N_EFF CAP` `50 / 200 (window 50)` (a
+  `window_size=50` calibrator fed 200 outcomes: `n_eff` caps at the window);
+  `STREAM window ECE` `0.05` vs `STREAM lifetime ECE` `0.030392` on 5 failures
+  then 250 correct at conf 0.9 — the window is its own estimate;
+  `STREAM BIAS w/l` `-0.05 / -0.030392`; `SHORT WINDOW` `BIT-EQUAL (10)` (a
+  stream shorter than one window is bit-equal to the lifetime path);
+  `FLOOR` `0.05 = boundary 0.05` (DEP-061, open).
+- **Gate row**: `GATE FLIP @N=1000` `23 outcomes` (until
+  `DelegationGate.check(action(risk=2))` says `DELEGATE` after a 0.9→0.2
+  accuracy drop) vs `LEGACY FLIP` `126 outcomes` (the pre-fix lifetime
+  estimator as a twin class on the same stream), `FLIP RATIO` `5.5×`,
+  `FLIP BY LIFETIME` `N200 23 · N1000 23 · N5000 23` (flat: the delay is
+  bounded by the window, not by lifetime/8), `EMPTY WINDOW`
+  `UNCALIBRATED (n_eff 0, total 500)` vs `LEGACY GUARD` `WELL_CALIBRATED`
+  (the pre-fix guard read `total_predictions`), `ONE FAILURE LEAVES WELL` `1`.
+- **Live row**: the reasoning calibrator the CALIBRATION gauge reads —
+  `CALIBRATOR n_eff` `n / 200 (total m)`, `LIVE ECE w/l`, `LIVE BIAS w/l`,
+  `LIVE DIRECTION` (window bias vs `drift_threshold` 0.05), `LIVE MODE`
+  (`DelegationGate.compute_calibration_mode()` on that calibrator); and the
+  gate's own calibrator — `GATE CALIBRATOR n_eff`, `GATE ECE / MODE`,
+  `SAME STREAM`. In the demo agent the gate is wired to the metacognition
+  probe's calibrator, so `SAME STREAM` reads `NO`: the gauge's calibrator
+  learns from execution outcomes (n_eff grows) while the gate's stays at the
+  36 seeded probe trials. The panel shows both rather than picking one.
+- **Contract** (`contract`, seven statements, `CONTRACT` `7/7`): window is its
+  own estimate; `n_eff` caps at the window; the gate flip is 23 at N=200/1000/
+  5000 (legacy 126); an empty window is UNCALIBRATED; below one window the
+  windowed path is bit-equal; `calibration_state` reads the same store as the
+  two metrics; the DEP-061 floor is reportable. `flags["dep060"]` fires when
+  any of the first six breaks (badge `WINDOW REGRESSION`, red);
+  `flags["dep061"]` is a separate *open* item shown as `DEP-061 OPEN` in the
+  badge and in the warning line, and does not fail the contract. `NO DATA` /
+  `NO SOURCE` when the block or `isonome/cognition/reasoning.py` is absent.
+- **Table**: one row per contract statement — statement, side that measured it
+  (`static + twin`), verdict `PASS` / `FAIL`.
+- **Honest scope**: the twin re-measures on a fresh calibrator each call and
+  is cached per root (`_CALIBRATOR_WINDOW_CACHE`), ~1.2 s once. The legacy arm
+  is a dashboard-local twin class that ignores `window=`; it is not the shipped
+  code. DEP-061 is *reported*, not fixed: the midpoint convention gives a
+  perfectly calibrated conf-0.9 predictor ECE 0.05 = the WELL_CALIBRATED
+  boundary, so one failure leaves the band, and only accuracy exactly at the
+  bin midpoint reads ECE 0. `state["calibrator_window"]` is the full payload:
+  `static`, `live` (`reasoning`, `gate`, `same_calibrator`), `flags`,
+  `contract`, `contract_held`, `contract_total`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
