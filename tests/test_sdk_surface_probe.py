@@ -84,10 +84,13 @@ class TestCellANamespace:
         # DEP-076 (iteration-078): the duplicate EmergencyStop class in
         # core/layers/reflex.py is removed (reflex re-exports the one in
         # core/safety.py), so the package holds 1 fewer class: 247 → 246.
+        # DEP-080 (iteration-079): DeliveryPolicy is the 1 new class in
+        # core/safety.py (5 methods, one new public property group, no new
+        # file, no new public function): 246 → 247.
         assert a["python_files"] == 111
-        assert a["public_classes"] == 246
+        assert a["public_classes"] == 247
         assert a["public_functions"] == 34
-        assert a["docstring_coverage"] == pytest.approx(0.8786, abs=1e-4)
+        assert a["docstring_coverage"] == pytest.approx(0.879, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [

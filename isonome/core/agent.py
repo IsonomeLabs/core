@@ -20,7 +20,13 @@ from isonome.bridge.factory import build_body_bridge
 from isonome.core.chunk_cursor import ChunkCursor
 from isonome.core.config import AppConfig
 from isonome.core.reflex_deadline import ReflexDeadlineMonitor
-from isonome.core.safety import AgentMode, EmergencyStop, ReflexWatchdog, SafetyGovernor
+from isonome.core.safety import (
+    AgentMode,
+    DeliveryPolicy,
+    EmergencyStop,
+    ReflexWatchdog,
+    SafetyGovernor,
+)
 from isonome.core.state import (
     CanonicalActionChunk,
     CorrectedMotorCommand,
@@ -123,6 +129,11 @@ class Agent:
             max_latency_ms=config.reflex.max_latency_ms,
             dof=getattr(mapper, "joint_count", None),
         )
+        # Delivery policy (DEP-080) — when a latched stop is delivered: not on
+        # the first miss (a cold first tick measures 35.8 ms against the 10 ms
+        # budget on a healthy agent), but on the second consecutive over-budget
+        # observation.  One observation is one armed record/check pair.
+        self.stop_policy = DeliveryPolicy()
 
     @property
     def mode(self) -> AgentMode:
@@ -205,21 +216,34 @@ class Agent:
             if self.chunk_cursor.exhausted:
                 # Armed deadline (DEP-075): record the start of the reflex work
                 # and check the end against ReflexConfig.max_latency_ms.  A miss
-                # latches a zero stop command on the watchdog and is logged; it
-                # does not stop the agent by itself — a warm-up tick measures
-                # 35.8 ms against a 10 ms budget and 1.01 ms steady-state
-                # (measured, DEP-080), so the delivery policy is not one miss.
+                # latches a zero stop command on the watchdog; whether that
+                # latch is *delivered* is the delivery policy's decision
+                # (DEP-080): one miss is not a stop, because a cold first tick
+                # measures 35.8 ms against a 10 ms budget and 1.01 ms
+                # steady-state.  The policy counts observations — with the
+                # chunk cursor (DEP-073) one per chunk load — and delivers on
+                # the second consecutive over-budget observation after a
+                # one-observation warm-up.
                 self.reflex_watchdog.record_tick()
                 safe_commands = self.reflex.process(corrected_chunk)
-                if not self.reflex_watchdog.check():
+                inside_budget = self.reflex_watchdog.check()
+                deliver = self.stop_policy.observe(miss=not inside_budget)
+                if not inside_budget:
                     self._logger.critical(
                         "tick_reflex_over_budget",
                         extra={
                             "latency_ms": self.reflex_watchdog.last_latency_ms,
                             "budget_ms": self.reflex_watchdog.max_latency_ms,
                             "stop_command": self.reflex_watchdog.stop_command is not None,
+                            "deliver_stop": deliver,
                         },
                     )
+                if deliver:
+                    # Stop here: the zero command goes out and the tick does
+                    # not play the planned command after it.
+                    self.mode = AgentMode.SAFE_STOP
+                    await self._deliver_stop()
+                    return
 
             # 6. Execute one command from the chunk cursor
             await self._async_act(safe_commands)
@@ -258,6 +282,34 @@ class Agent:
         self._logger.critical(
             "agent_stop_delivered", extra={"dof": int(stop.command.shape[-1])}
         )
+        return True
+
+    def clear_stop(self) -> bool:
+        """Re-arm after a delivered or latched stop (DEP-080).
+
+        The manual, symmetric half of the delivery policy: clears the one-shot
+        stop latch (``_stop_delivered``), the watchdog trip and the policy's
+        streak, and releases a reflex ``kill()`` (a governor e-stop sets one),
+        then returns the mode to ``RUNTIME`` when it was ``SAFE_STOP``.  The
+        next tick measures again from a fresh warm-up.
+
+        Returns True when something was cleared, False when the agent was not
+        stopped and had nothing latched.
+        """
+        latched = (
+            self._stop_delivered
+            or self.reflex_watchdog.tripped
+            or self.mode is AgentMode.SAFE_STOP
+        )
+        if not latched:
+            return False
+        self._stop_delivered = False
+        self.reflex_watchdog.reset()
+        self.stop_policy.reset()
+        self.reflex.reset_emergency_stop()
+        if self.mode is AgentMode.SAFE_STOP:
+            self.mode = AgentMode.RUNTIME
+        self._logger.warning("agent_stop_cleared")
         return True
 
     async def _async_perceive(self) -> RawSensorState:

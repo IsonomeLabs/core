@@ -14,9 +14,9 @@ way — nothing actually stopped:
 
 These tests pin the fix: one class, the loop exits on ``SAFE_STOP``, exactly
 one zero command reaches the body, and the mode survives ``shutdown()``.  They
-also pin the boundary: a **missed deadline does not stop the agent** (the
-watchdog latches a stop, the tick still plays its command) — that delivery and
-re-arm policy is DEP-080.
+also pin the boundary: a **single missed deadline does not stop the agent** —
+the first observation is the delivery policy's warm-up (DEP-080), so the
+watchdog latches a stop and the tick still plays its command.
 """
 
 from __future__ import annotations
@@ -248,10 +248,12 @@ class TestStopDelivery:
 
 class TestWatchdogMissIsNotAStop:
     def test_a_missed_deadline_records_and_keeps_going(self) -> None:
-        # DEP-080 boundary: the watchdog latches a stop, but the tick still
-        # plays its command and the mode stays RUNTIME.  Delivering on every
-        # miss would stop the agent on a cold tick (35.8 ms warm-up against a
-        # 10 ms budget, 1.01 ms steady state).
+        # DEP-080: the watchdog latches a stop, but one observation is the
+        # delivery policy's warm-up, so the tick still plays its command and
+        # the mode stays RUNTIME.  Delivering on the first miss would stop the
+        # agent on a cold tick (35.8 ms warm-up against a 10 ms budget, 1.01 ms
+        # steady state); the policy delivers on the second consecutive
+        # over-budget observation (tests/test_stop_delivery.py).
         agent = _make_agent()
         acts = _record_acts(agent)
         original = agent.reflex.process
