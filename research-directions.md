@@ -32,15 +32,8 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 
 ## Active Research Directions
 
-13. **Two retention regimes in the calibrator: all-time bins vs a 200-prediction
-    window** — `compute_ece()` / `compute_bias()` read `_bins` (never decayed);
-    `_predictions` is a `deque(maxlen=200)`; `adjust_weights()` is driven by the
-    all-time `bias`. After 5 failures then 250 successes the window holds only
-    successes while ECE is 0.030392 over all 255 pairs (direction 12, cell H).
-    What is the retention *law* the calibrator should have (time- and
-    evidence-dependent stability, as in direction 5), and does swapping the
-    estimator change the delegation gate's regime transitions (DEP-030)? Needs
-    the direction-12 P1 clock fix first, or it will measure the monotonic bug.
+13. ~~Two retention regimes in the calibrator~~ — researched 2027-01-01, see
+    Completed Research entry 13 below (DEP-060, DEP-061).
 
 14. **Who owns a cached certification once it is stale?** — direction 12
     established there is no link between the pipeline's cache and the loop's
@@ -285,6 +278,47 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   `CoherenceReport` (age_s, measured_at in epoch seconds, evidence count,
   revision), rules R1–R8, and DEP-056..059; roadmap P0–P4, no control writes
   before P3. 8 sources.
+
+### 13. The Retention Law of the Confidence Calibrator — 2027-01-01
+- **Findings**: research/retention-regimes-calibrator.md
+- **Probe**: examples/calibrator_retention_probe.py (7 cells A–G, read-only, ~2.3 s) · 35 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Registers**: DEP-060, DEP-061
+- **Summary**: The direction assumed two retention regimes; there is one, plus a
+  dead store. `_predictions` (deque, maxlen 200) is written by `record`, serialized
+  by `to_dict`, restored by `from_dict` and **read by no metric** (AST attribute
+  count: `compute_ece`/`compute_mce`/`compute_bias`/`calibrate_confidence`/
+  `reliability_diagram` read `_bins` only); "window_size: sliding window" is a
+  docstring promise no code honours. The all-time ECE's detection delay is
+  **linear in lifetime**: outcomes until `compute_ece() > 0.15` after a regime
+  change = 7 / 26 / 126 / **626** at N = 50 / 200 / 1000 / 5000 → `k ≥ N/8`
+  (closed form: bin 9 ECE is `|acc − 0.95|`, `acc = 0.9N/(N+k)` crosses 0.80 at
+  `N/8`). `is_overconfident` (`bias > 0.05`) flips on the **first** failure at any
+  lifetime (midpoint bias of a perfect conf-0.9 predictor is already 0.05), so the
+  gate's direction bit is noise-triggered while its magnitude is N/8 — and
+  `cognition/pillar` and `mneme` read the flag directly. Swapping the estimator
+  changes the gate: at N=1000 a 200-window calibrator (same midpoint convention)
+  flips a MODERATE action EXECUTE → DELEGATE in **23** outcomes vs **126**
+  (5.5×), and its delay is flat with lifetime (23–36 for window / decayed τ=200)
+  where the all-time delay grows 24× from N=200 to N=5000; a Bernoulli CUSUM
+  alarms in **2** outcomes. Recovery is asymmetric: window 200 outcomes, decayed
+  τ=200 1178, all-time never within 2000 (ECE 0.155882 after 2000 good outcomes
+  at N=1000, 0.1167 at the 4000 horizon); restart keeps bins+window+mode
+  (ECE 0.257692 both sides, payload 3,568 B). The estimator's own floor is the
+  gate's boundary: `CalibrationBin.avg_confidence` is the **bin midpoint**, so a
+  perfectly calibrated conf-0.9 predictor reports **ECE 0.05** = the
+  WELL_CALIBRATED boundary (passes only by float luck: `0.04999999999999993` vs
+  `0.050000000000000044` in the window path), one failure leaves WELL_CALIBRATED,
+  the floor is half a bin width (0 at midpoints 0.55…0.95, 0.05 at 0.60…0.90), and
+  ECE is sign-blind inside a bin. The UNCALIBRATED guard counts lifetime
+  predictions, so a 500-prediction calibrator with an empty window passes it and
+  a windowed estimator would report ECE 0.0 → WELL_CALIBRATED on no evidence.
+  Proposes retention rules R1–R8 (worth-gating statistics carry `n_eff`; decay in
+  outcomes and time; all-time histogram for the reliability map only; alarm is a
+  test, not a mean; hysteresis on recovery) and roadmap P1 (read the window +
+  guard on `n_eff`), P2 (mean-confidence estimator, thresholds re-derived),
+  P3 (CUSUM/e-process alarm), P4 (shared retention-policy object with Mneme,
+  DEP-014). 15 sources.
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
