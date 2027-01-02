@@ -7,6 +7,10 @@ from __future__ import annotations
 
 # Eager imports (no torch dependency)
 from isonome.core.config import AppConfig
+from isonome.core.reflex_deadline import (
+    ReflexDeadlineMonitor,
+    ReflexDeadlineReport,
+)
 from isonome.core.safety import AgentMode
 
 # CalibrationCache — no torch dependency (pure dataclass/dict)
@@ -59,6 +63,7 @@ __all__ = [
     "Patch", "PatchType", "ErrorEvent", "JointReading",
     "ContactReading", "IMUReading", "PredictedState",
     "AppConfig", "AgentMode", "Agent", "IsonomeApp",
+    "ReflexDeadlineMonitor", "ReflexDeadlineReport",
     "CalibrationCache", "CalibrationCacheKey",
     "CalibrationCacheEntry", "CalibrationCacheStats",
     "UnifiedCalibrationCache", "UnifiedCacheKey",

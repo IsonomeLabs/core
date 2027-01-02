@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Optional
 
 from isonome.bridge.factory import build_body_bridge
 from isonome.core.config import AppConfig
+from isonome.core.reflex_deadline import ReflexDeadlineMonitor
 from isonome.core.safety import AgentMode, EmergencyStop, SafetyGovernor
 from isonome.core.state import (
     CanonicalActionChunk,
@@ -101,6 +102,10 @@ class Agent:
         self._last_cortex_tick = 0.0
         self._running = False
 
+        # Deadline accounting (DEP-072) — read-only report of each tick's work
+        # against the declared latency budget (ReflexConfig).
+        self.deadline = ReflexDeadlineMonitor.from_config(config.reflex)
+
     @property
     def mode(self) -> AgentMode:
         return self._mode
@@ -147,33 +152,40 @@ class Agent:
         if not self.safety.can_execute():
             return
 
-        # 1. Read RAW state (never corrected)
-        raw_state = await self._async_perceive()
+        # Deadline accounting (DEP-072): measure this tick's work against the
+        # declared budget.  Read-only — the report is recorded, nothing reads
+        # it back into the loop, and the schedule is unchanged.
+        self.deadline.begin()
+        try:
+            # 1. Read RAW state (never corrected)
+            raw_state = await self._async_perceive()
 
-        # 2. Cortex builds prompt from previous tick's discrepancy
-        advice = self.cortex.advise()
-        prompt = self.cortex.build_prompt(raw_state, advice)
+            # 2. Cortex builds prompt from previous tick's discrepancy
+            advice = self.cortex.advise()
+            prompt = self.cortex.build_prompt(raw_state, advice)
 
-        # 3. JEPA generates canonical intent from RAW state
-        #    INVARIANT: JEPA never sees corrected or post-execution state
-        canonical_chunk = await self.jepa.deliberate(raw_state, prompt, advice)
+            # 3. JEPA generates canonical intent from RAW state
+            #    INVARIANT: JEPA never sees corrected or post-execution state
+            canonical_chunk = await self.jepa.deliberate(raw_state, prompt, advice)
 
-        # 4. SomaKernel corrects canonical intent for THIS body
-        #    If no calibrated kernel exists, fall back to naive mapping
-        if self.soma.has_calibrated_kernel:
-            corrected_chunk = self.soma.apply_kernel(canonical_chunk, raw_state)
-        else:
-            corrected_chunk = self._naive_map(canonical_chunk)
+            # 4. SomaKernel corrects canonical intent for THIS body
+            #    If no calibrated kernel exists, fall back to naive mapping
+            if self.soma.has_calibrated_kernel:
+                corrected_chunk = self.soma.apply_kernel(canonical_chunk, raw_state)
+            else:
+                corrected_chunk = self._naive_map(canonical_chunk)
 
-        # 5. Reflex interpolates to control frequency and enforces safety
-        safe_commands = self.reflex.process(corrected_chunk)
+            # 5. Reflex interpolates to control frequency and enforces safety
+            safe_commands = self.reflex.process(corrected_chunk)
 
-        # 6. Execute
-        await self._async_act(safe_commands)
+            # 6. Execute
+            await self._async_act(safe_commands)
 
-        # 7. Observe result for NEXT tick's discrepancy analysis
-        execution_result = await self._async_observe_result()
-        self.cortex.buffer.add(canonical_chunk, execution_result, raw_state)
+            # 7. Observe result for NEXT tick's discrepancy analysis
+            execution_result = await self._async_observe_result()
+            self.cortex.buffer.add(canonical_chunk, execution_result, raw_state)
+        finally:
+            self.deadline.end()
 
     async def _async_perceive(self) -> RawSensorState:
         """Async wrapper around soma.perceive() or the body bridge."""
