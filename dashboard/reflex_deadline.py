@@ -2,7 +2,7 @@
 
 The architecture claims a reflex layer at 1 kHz with joint clamping, velocity
 limits and an emergency stance.  The probe asked what the reflex path's
-deadline actually is.  Two of its five findings are fixed and two are carried
+deadline actually is.  Three of its five findings are fixed and two are carried
 by this panel as the observation a regression is read against:
 
   DEP-072  the loop was work + sleep — a 25 ms JEPA turned the 100 Hz reflex

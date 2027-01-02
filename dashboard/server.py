@@ -1801,9 +1801,11 @@ def _stale_cert_state_for(agent: Any) -> dict[str, Any]:
 # control tick.  `dashboard/reflex_deadline.py` re-derives the probe's cells:
 # a real slow tick through `Agent.tick`, a 5-waypoint chunk over 500 ticks,
 # one `SafetyEnforcer` step across the box, one watchdog interval and the class
-# identity of the two `EmergencyStop`s.  The three open follow-ups (DEP-074
-# rate bound, DEP-075 watchdog, DEP-076 e-stop) are reported as flags, not
-# failures; the panel is the observation a regression is read against.
+# identity of the two `EmergencyStop`s.  DEP-074 (rate bound / dof refusal) is
+# fixed in iteration-076 and its two statements joined the contract.  The two
+# still-open follow-ups (DEP-075 watchdog, DEP-076 e-stop) are reported as
+# flags with their cell D/E readings as rows, not as failures; the panel is
+# the observation a regression is read against.
 
 _REFLEX_DEADLINE_CACHE: dict[str, dict[str, Any]] = {}
 

@@ -1052,6 +1052,20 @@ class identity).
   "rate+position"`), the no-`dt` `ValueError`, and both layer streams
   (`layer_rate_limited` 200 commands, 199 clamped, step 0.01; `layer_legacy`
   unchanged at step 0.02, 0 clamped).
+- **Open-item rows** (DEP-075, DEP-076 — the two cells the framework has not
+  fixed yet, rendered from the probe's own readings): `WATCHDOG` `0 callers ·
+  check() after record true · after a 20 ms interval false · emergency_stop() →
+  ValidationError: 1 validation error for MotorCommand · is_emergency true` —
+  the static side is `watchdog_callers` (a source grep excluding
+  `isonome.safety`), the two checks are one `ReflexWatchdog` interval (it
+  measures the interval since `record_tick()`, not a latency), and the stop is
+  the probe's construction failure. `ESTOP` `reflex
+  isonome.core.layers.reflex vs safety isonome.core.safety · same class false ·
+  reflex is a safety stop false · run() catches the safety class true` — two
+  independent `EmergencyStop` classes and `Agent.run`'s `except EmergencyStop`
+  matching only `isonome.core.safety`. Both rows are measurements, not
+  failures: the flags stay open until the framework closes DEP-075/076, and
+  the panel is what that fix will be re-read against.
 - **Live row**: `LIVE` `none — the dashboard demo is IsonomeAgent (no reflex
   loop): deadline monitor absent`. The monitor lives on
   `isonome.core.agent.Agent`; the dashboard's demo agent is the pillar-level
@@ -1065,12 +1079,13 @@ class identity).
   `DEP-073 · CHUNK CURSOR — ONE COMMAND PER TICK` and
   `DEP-074 · RATE BOUND — max_velocity PER TICK, DOF REFUSED` read **CLEAR** (a
   regression re-opens them and fails a contract statement). The two still open
-  are reported as flags, not failures: `DEP-075` (`ReflexWatchdog` has 0
-  callers, `check()` after 20 ms is `False` because it measures the interval
-  since `record_tick()`, and `emergency_stop()` raises `ValidationError`),
+  are reported as flags, not failures, with their cell D/E readings in the
+  `WATCHDOG` / `ESTOP` rows: `DEP-075` (`ReflexWatchdog` has 0 callers,
+  `check()` after 20 ms is `False` because it measures the interval since
+  `record_tick()`, and `emergency_stop()` raises `ValidationError`),
   `DEP-076` (two `EmergencyStop` classes; `Agent.run` catches only
   `isonome.core.safety.EmergencyStop`).
-- **Contract** (9 statements, `static + measured cells A/B`): the budget is
+- **Contract** (9 statements, `static + measured cells A–C`): the budget is
   declared and read (`from_config` → 0.01); the report is read-only (5 fields,
   0 deadline tokens in `Agent.run`, the sleep unchanged, `begin`/`end` in
   tick); the idle tick is not an overrun (under budget, `overrun false`,
