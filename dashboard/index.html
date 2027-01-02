@@ -2807,6 +2807,45 @@
     </div>
     <div class="fleet-note" id="pc-note"></div>
   </div>
+  <!-- Command plane · who carries a command (direction 17 / DEP-081..085) -->
+  <div class="panel panel-wide" id="cp-panel">
+    <div class="panel-title">COMMAND PLANE &middot; WHAT CARRIES A COMMAND BETWEEN COMPONENTS
+      <span class="desc-badge" id="cp-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="cp-summary">
+      <span title="probe cell A: rclpy/DDS hits, files mentioning ros2, and production importers of the only transport object (MessageBus)">PLANE: <strong id="cp-plane">--</strong></span>
+      <span title="probe cell C: the coordinator reads soma._last_command; with a bridge attached it is None, without one it is 0.5">CROSSING: <strong id="cp-crossing">--</strong></span>
+      <span title="probe cell B: command types carrying a tick/clock/seq/phase field, and whether the dump reloads">MESSAGE: <strong id="cp-message">--</strong></span>
+      <span title="probe cell B: two identical ticks produce byte-identical payloads (a drop cannot be told from a repeat)">IDENTICAL: <strong id="cp-identical">--</strong></span>
+      <span title="probe cell C: act calls per coordinator tick, writers on the shared bridge, norm of the last write">WRITE: <strong id="cp-write">--</strong></span>
+      <span title="probe cell C: modes after Coordinator.boot(), acts as booted, sub-agents that executed as booted">BOOT: <strong id="cp-boot">--</strong></span>
+      <span title="probe cell C: does a latched SAFE_STOP survive one coordinator tick?">STOP LATCH: <strong id="cp-stoplatch">--</strong></span>
+      <span title="probe cell D: coordinator default Hz vs sub-agent declared Hz, and the measured sub-agent rate under the coordinator">RATE: <strong id="cp-rate">--</strong></span>
+      <span title="probe cell D: MessageBus depth, dropped messages, delivered callbacks, drop counter, QoS attributes">BUS: <strong id="cp-bus">--</strong></span>
+      <span title="probe cell D: loopback pipe round trip and its fraction of the 5 ms coordinator budget">PIPE: <strong id="cp-pipe">--</strong></span>
+      <span title="probe cell D: Coordinator.run() for 60 ms — acts/s, sub-agent acts, zero acts">RUN LOOP: <strong id="cp-runloop">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="cp-summary2">
+      <span title="the literal mode tuple _safe_agent_tick compares against, parsed from source">MODE CHECK: <strong id="cp-modecheck">--</strong></span>
+      <span title="the live agent's own soma command slot and mode — the dashboard demo is IsonomeAgent (no soma layer)">LIVE: <strong id="cp-live">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="cp-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="cp-warning" style="display:none;"></div>
+    <div class="credit-flags" id="cp-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="cp-table">
+        <thead id="cp-thead"></thead>
+        <tbody id="cp-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="cp-contract-table">
+        <thead id="cp-contract-thead"></thead>
+        <tbody id="cp-contract-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="cp-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3357,6 +3396,7 @@ function render(state) {
   renderStaleCert(state);
   renderReflexDeadline(state);
   renderPolicyContext(state);
+  renderCommandPlane(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -7449,6 +7489,222 @@ function renderPolicyContext(state) {
     "Cell C: no world/ring object, one RawSensorState per tick read by three consumers by identity, and the loop's " +
     "publish ceiling is its tick period \u2014 " + String(world.max_publish_hz) + " Hz (measured " +
     String(world.loop_effective_hz) + " Hz), so 200 Hz is not reachable from Agent.run. " +
+    "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
+}
+
+function renderCommandPlane(state) {
+  const cp = state && state.command_plane;
+  const badge = document.getElementById("cp-badge");
+  const warn = document.getElementById("cp-warning");
+  const flagsEl = document.getElementById("cp-flags");
+  const note = document.getElementById("cp-note");
+  const thead = document.getElementById("cp-thead");
+  const tbody = document.getElementById("cp-tbody");
+  const cthead = document.getElementById("cp-contract-thead");
+  const ctbody = document.getElementById("cp-contract-tbody");
+  const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const ids = ["cp-plane", "cp-crossing", "cp-message", "cp-identical", "cp-write", "cp-boot",
+               "cp-stoplatch", "cp-rate", "cp-bus", "cp-pipe", "cp-runloop", "cp-modecheck",
+               "cp-live", "cp-contract"];
+  const zero = () => { ids.forEach((id) => put(id, "--")); };
+
+  if (!cp || !cp.available) {
+    badge.textContent = cp ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    warn.textContent = "";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = ""; tbody.innerHTML = "";
+    cthead.innerHTML = ""; ctbody.innerHTML = "";
+    note.textContent = cp
+      ? (cp.error || "isonome/core/coordination/coordinator.py, agent.py, state.py and bus.py must exist at this root.")
+      : "No command_plane block in this tick.";
+    return;
+  }
+
+  const s = cp.static || {};
+  const m = cp.measured || {};
+  const schema = m.message_schema || {};
+  const plane = m.command_plane || {};
+  const rate = m.rate_and_queue || {};
+  const flags = cp.flags || {};
+  const contract = cp.contract || {};
+  const contractTotal = cp.contract_total || Object.keys(contract).length;
+  const openItems = cp.open_items || [];
+  const live = (cp.live || {}).command;
+  const hits = s.source_hits || {};
+  const mode = s.safe_agent_tick || {};
+  const runLoop = rate.run_loop || {};
+  const payload = schema.payload_bytes || {};
+
+  const anyOpen = !!(flags.dep081 || flags.dep082 || flags.dep083 || flags.dep084 || flags.dep085);
+  badge.textContent = anyOpen
+    ? "OPEN \u00b7 " + openItems.length + " DEFECTS"
+    : "CLOSED \u00b7 TRANSPORT, STAMP, ONE WRITER";
+  badge.className = anyOpen ? "desc-badge desc-over" : "desc-badge";
+
+  put("cp-plane", "rclpy " + String(hits.rclpy) + " \u00b7 DDS " + String(hits.dds) +
+      " \u00b7 ros2 " + String(hits.ros2) + " in " + ((s.ros2_files || []).join(", ") || "none") +
+      " \u00b7 MessageBus importers " + String((s.message_bus_production_importers || []).length));
+  put("cp-crossing", (s.coordinator_reads_private_last_command ? "reads soma._last_command" : "no private attr read") +
+      " \u00b7 with bridge: " + String(plane.soma_last_command_after_tick) +
+      " \u00b7 without bridge: " + String(plane.no_bridge_soma_last_command) +
+      " \u2192 full_action_norm " + String(plane.no_bridge_full_action_norm));
+  put("cp-message", "stamped command types " + String((s.stamped_command_types || []).length) +
+      " (stamped: " + ((schema.types_with_a_stamp || []).join(", ") || "none") + ")" +
+      " \u00b7 roundtrip " + String(schema.roundtrip_ok) +
+      " \u00b7 " + String(schema.roundtrip_error || "") +
+      " \u00b7 bytes " + String(payload.dof_7) + "/" + String(payload.dof_14) + "/" + String(payload.dof_32));
+  put("cp-identical", "two identical ticks identical payloads " + String(schema.consecutive_payloads_identical) +
+      " \u00b7 sequence observable " + String(schema.sequence_observable));
+  put("cp-write", String(plane.act_calls_per_coordinator_tick) + " acts/tick \u00b7 " +
+      String(plane.writers_on_the_shared_bridge) + " writers \u00b7 labels " +
+      ((plane.forced_act_labels || []).join("\u2192")) + " \u00b7 sub-agent norm " +
+      String(plane.sub_agent_command_norm) + " \u00b7 last write " + String(plane.last_write_norm));
+  put("cp-boot", "modes after boot [" + ((plane.modes_after_coordinator_boot || []).join(", ")) + "]" +
+      " \u00b7 acts as booted " + String(plane.as_booted_acts) +
+      " \u00b7 sub-agents executed " + String(plane.sub_agents_that_executed_as_booted));
+  put("cp-stoplatch", "survives a tick " + String(plane.stop_latch_survives_coordinator_tick) +
+      " \u00b7 mode after tick " + String(plane.stop_mode_after_coordinator_tick));
+  put("cp-rate", "coordinator " + String(rate.coordinator_default_hz) + " Hz vs agent " +
+      String(rate.agent_tick_hz) + " Hz \u00b7 sub-agent measured " +
+      String(rate.sub_agent_tick_hz_under_coordinator) + " Hz (" +
+      String(rate.sub_agent_rate_vs_declared) + "\u00d7 declared) \u00b7 tick " +
+      String(rate.coordinator_tick_ms_median) + " ms");
+  put("cp-bus", String(rate.bus_messages_published) + " published \u00b7 depth " +
+      String(rate.bus_queue_depth_after_publish) + "/" + String(rate.bus_queue_maxsize) +
+      " \u00b7 dropped " + String(rate.bus_dropped) + " \u00b7 delivered " +
+      String(rate.bus_delivered_callbacks) + " \u00b7 drop counter " + String(rate.bus_has_drop_counter) +
+      " \u00b7 QoS attrs " + String((rate.bus_qos_attrs || []).length));
+  put("cp-pipe", String(rate.pipe_roundtrip_us) + " \u00b5s round trip \u00b7 " +
+      String(rate.pipe_cost_fraction_of_5ms_budget) + " of the 5 ms budget");
+  put("cp-runloop", String(runLoop.acts) + " acts in " + String(runLoop.seconds) + " s (" +
+      String(runLoop.acts_per_second) + "/s) \u00b7 sub-agent acts " +
+      String(runLoop.sub_agent_acts) + " \u00b7 zero acts " + String(runLoop.zero_acts));
+  put("cp-modecheck", "compares against [" + ((mode.compared_modes || []).join(", ")) + "]" +
+      " \u00b7 promotes idle " + String(mode.promotes_idle) +
+      " \u00b7 promotes safe_stop " + String(mode.promotes_safe_stop));
+  put("cp-live", live
+      ? "soma._last_command " + String(live.soma_last_command) +
+        " \u00b7 bridge connected " + String(live.bridge_connected) +
+        " \u00b7 mode " + String(live.mode)
+      : "none \u2014 the dashboard demo is IsonomeAgent (no soma layer): command carrier absent");
+  put("cp-contract", String(cp.contract_held) + "/" + String(contractTotal));
+
+  const chip = (flag, name, text) =>
+    '<span class="credit-flag ' + (flag ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flag ? "OPEN \u00b7 " : "CLEAR \u00b7 ") + name + " \u00b7 " + text + "</span>";
+  flagsEl.innerHTML =
+    chip(!!flags.dep081, "DEP-081", "IDLE NEVER TICKED, SAFE_STOP RE-ARMED, ONE ZERO PER TICK") +
+    chip(!!flags.dep082, "DEP-082", "ZEROS THROUGH A BRIDGE \u2014 3 ACTS, LAST WRITE 0.0") +
+    chip(!!flags.dep083, "DEP-083", "NO STAMP, ONE-WAY DUMP") +
+    chip(!!flags.dep084, "DEP-084", "BUS 0 IMPORTERS, DROPS 50/150 SILENTLY") +
+    chip(!!flags.dep085, "DEP-085", "200 Hz COORDINATOR DRIVES 100 Hz AGENT AT ~143 Hz") +
+    '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    String(openItems.length) + " OPEN FOLLOW-UPS" +
+    (openItems.length ? ": " + escapeHtml(openItems.join(" \u00b7 ")) : "") + "</span>";
+
+  thead.innerHTML = "<tr>" +
+    '<th title="one probe cell of direction 17, re-derived by dashboard/command_plane.py">cell</th>' +
+    '<th title="what the cell measured on a real Coordinator and MessageBus">reading</th>' +
+    '<th title="the blocker the cell supports; OPEN while the defect is observable">flag</th>' +
+    "</tr>";
+  const cellRows = [
+    { c: "B \u00b7 message schema",
+      r: (schema.types_with_a_stamp || []).join(", ") + " has a stamp \u00b7 roundtrip " +
+         schema.roundtrip_ok + " (" + (schema.roundtrip_error || "ok") + ") \u00b7 payload " +
+         payload.dof_7 + "/" + payload.dof_14 + "/" + payload.dof_32 + " B \u00b7 identical ticks identical " +
+         schema.consecutive_payloads_identical,
+      f: flags.dep083 ? "OPEN \u00b7 DEP-083" : "CLEAR \u00b7 DEP-083", ok: !flags.dep083 },
+    { c: "C \u00b7 write path",
+      r: "modes after boot [" + (plane.modes_after_coordinator_boot || []).join(", ") + "] \u00b7 booted " +
+         plane.as_booted_acts + " act, sub-agents " + plane.sub_agents_that_executed_as_booted +
+         " \u00b7 forced " + plane.act_calls_per_coordinator_tick + " acts, " +
+         plane.writers_on_the_shared_bridge + " writers, last " + plane.last_write_norm +
+         " \u00b7 safe_stop survives " + plane.stop_latch_survives_coordinator_tick,
+      f: (flags.dep081 || flags.dep082) ? "OPEN \u00b7 DEP-081/082" : "CLEAR \u00b7 DEP-081/082",
+      ok: !(flags.dep081 || flags.dep082) },
+    { c: "D \u00b7 rate and queue",
+      r: "coordinator " + rate.coordinator_default_hz + " Hz \u2192 agent " +
+         rate.sub_agent_tick_hz_under_coordinator + " Hz (" + rate.sub_agent_rate_vs_declared +
+         "\u00d7) \u00b7 run() " + runLoop.acts_per_second + " acts/s, " + runLoop.sub_agent_acts +
+         " sub-agent \u00b7 bus " + rate.bus_dropped + "/" + rate.bus_messages_published +
+         " dropped, counter " + rate.bus_has_drop_counter + " \u00b7 pipe " +
+         rate.pipe_roundtrip_us + " \u00b5s",
+      f: (flags.dep084 || flags.dep085) ? "OPEN \u00b7 DEP-084/085" : "CLEAR \u00b7 DEP-084/085",
+      ok: !(flags.dep084 || flags.dep085) },
+  ];
+  tbody.innerHTML = cellRows.map(function(row) {
+    return "<tr>" +
+      "<td>" + escapeHtml(row.c) + "</td>" +
+      '<td class="credit-dim">' + escapeHtml(row.r) + "</td>" +
+      '<td class="' + (row.ok ? "credit-ok" : "credit-bad") + '">' + escapeHtml(row.f) + "</td>" +
+      "</tr>";
+  }).join("");
+
+  const labels = {
+    no_transport_object_in_the_package: "PLANE \u00b7 0 rclpy / 0 DDS hits, ros2 only in cli.py, MessageBus has 0 production importers and no rclpy import",
+    the_command_crosses_by_private_attribute: "CROSSING \u00b7 the coordinator reads soma._last_command; with a bridge it is None, without one it is 0.5 and the full action is 0.5",
+    the_message_has_no_stamp: "STAMP \u00b7 no command type carries a tick/clock/seq/phase; only FSMStateSnapshot.tick_count exists; sequence not observable",
+    the_dump_cannot_be_loaded: "ROUND-TRIP \u00b7 PartialAction(**json.loads(json.dumps(dump))) raises on dof_slice",
+    two_identical_ticks_are_indistinguishable: "IDENTICAL \u00b7 two identical ticks are byte-identical payloads; size grows with dof",
+    a_bridge_zeros_every_partial: "ZEROS \u00b7 with a bridge every partial is zeros while the no-bridge path carries 0.5",
+    a_tick_writes_three_times_and_the_last_is_zero: "WRITES \u00b7 3 acts per tick (a, b, coord), 2 writers on the shared bridge, last write 0.0",
+    the_coordinator_boots_its_agents_idle: "BOOT \u00b7 modes after boot idle/idle, 0 sub-agent acts, and _safe_agent_tick never promotes idle",
+    a_latched_stop_does_not_survive_a_tick: "LATCH \u00b7 SAFE_STOP is promoted to runtime by one coordinator tick; _safe_agent_tick promotes safe_stop",
+    the_coordinator_outruns_the_agent_declared_rate: "RATE \u00b7 coordinator 200 Hz against 100 Hz agents, measured sub-agent rate \u2265 1.15\u00d7 declared, no sub-agent rate read in the coordinator",
+    the_bus_drops_messages_without_counting_them: "BUS \u00b7 depth 100, 50 of 150 dropped, 100 delivered, no drop counter, no QoS attribute",
+    the_crossing_is_cheap_relative_to_the_budget: "PIPE \u00b7 loopback round trip < 100 \u00b5s and < 1% of the 5 ms budget \u2014 the pipe is not the problem",
+    the_fleet_loop_writes_zeros_and_ticks_nobody: "FLEET LOOP \u00b7 Coordinator.run() writes zeros and ticks 0 sub-agents"
+  };
+  const keys = Object.keys(contract);
+  cthead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the source facts and on the measured cells">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    ctbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    ctbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + measured cells B\u2013D</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const warnings = [];
+  const failed = keys.filter((k) => !contract[k]);
+  if (failed.length) {
+    warnings.push("COMMAND PLANE CONTRACT: " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") + ".");
+  }
+  if (cp.error) warnings.push("MEASURE FAILED: " + cp.error);
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  note.textContent = "Static twin of examples/transport_probe.py cells A\u2013D (direction 17). " +
+    "No rclpy/DDS import anywhere and MessageBus has " +
+    String((s.message_bus_production_importers || []).length) + " production importers; the command crosses by reading " +
+    "soma._last_command. With a body bridge attached that field is " + String(plane.soma_last_command_after_tick) +
+    " after a tick, so each sub-agent's 0.5 is overwritten by a merged FullAction of " + String(plane.last_write_norm) +
+    " \u2014 " + String(plane.act_calls_per_coordinator_tick) + " acts per tick, " +
+    String(plane.writers_on_the_shared_bridge) + " writers. No command type carries a stamp, and the dump cannot be loaded (" +
+    String(schema.roundtrip_error || "") + "). Coordinator.boot() leaves sub-agents " +
+    "[" + (plane.modes_after_coordinator_boot || []).join(", ") + "], _safe_agent_tick never ticks idle, and a latched " +
+    "SAFE_STOP is promoted to " + String(plane.stop_mode_after_coordinator_tick) + " by one tick. " +
+    "The 200 Hz coordinator drives 100 Hz agents at " + String(rate.sub_agent_tick_hz_under_coordinator) + " Hz (" +
+    String(rate.sub_agent_rate_vs_declared) + "\u00d7), and MessageBus drops " + String(rate.bus_dropped) + " of " +
+    String(rate.bus_messages_published) + " with no counter. " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 

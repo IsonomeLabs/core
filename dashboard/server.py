@@ -1926,6 +1926,73 @@ def _policy_context_state_for(agent: Any) -> dict[str, Any]:
     }
 
 
+# ── Command plane · who carries a command (direction 17 / DEP-081..085) ──
+#
+# Diagram 8 draws a ROS 2 topic graph (partial_action per agent,
+# coordinator/full_action, reflex/safe_action, fsm/phase).  architecture-gaps
+# §7: no ROS2 integration anywhere.  `examples/transport_probe.py` measured what
+# carries a command instead: nothing crosses but an object reference
+# (`Coordinator._extract_command` reads `soma._last_command`), the message has no
+# stamp and cannot be rebuilt from its own dump (DEP-083), with a body bridge
+# attached three writes land per coordinator tick and the last one is zero
+# (DEP-082), `Coordinator.boot()` leaves sub-agents IDLE and `_safe_agent_tick`
+# never ticks IDLE while re-arming a latched SAFE_STOP (DEP-081), the only
+# transport object has 0 production importers and drops 50/150 silently
+# (DEP-084), and the 200 Hz coordinator drives 100 Hz sub-agents at ~143 Hz
+# (DEP-085).  `dashboard/command_plane.py` re-derives cells A–D.  All five are
+# open items and reported as flags, not failures; the contract statements
+# describe the measurement, so a fix flips a flag and fails the statement that
+# names the defect.
+
+_COMMAND_PLANE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _command_plane_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static + measured twin of the command plane (direction 17)."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _COMMAND_PLANE_CACHE:
+        return _COMMAND_PLANE_CACHE[key]
+    try:
+        from dashboard.command_plane import analyze as analyze_command_plane
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from command_plane import analyze as analyze_command_plane  # type: ignore[no-redef]
+    res = analyze_command_plane(_PROJECT_ROOT)
+    _COMMAND_PLANE_CACHE[key] = res
+    return res
+
+
+def _command_plane_live(agent: Any) -> dict[str, Any] | None:
+    """The live agent's own soma command slot and mode, when it has a soma layer."""
+    soma = getattr(agent, "soma", None)
+    if soma is None:
+        return None
+    last = getattr(soma, "_last_command", None)
+    bridge = getattr(agent, "_body_bridge", None)
+    mode = getattr(agent, "mode", None)
+    return {
+        "soma_last_command": None if last is None else round(float(last.abs().max()), 4),
+        "bridge_connected": bool(getattr(bridge, "connected", False)) if bridge is not None else False,
+        "mode": getattr(mode, "value", None),
+    }
+
+
+def _command_plane_state_for(agent: Any) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live soma slot."""
+    static = _command_plane_state()
+    return {
+        "available": bool(static.get("available")),
+        "static": static.get("static", {}),
+        "measured": static.get("measured", {}),
+        "live": {"command": _command_plane_live(agent)},
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+        "open_items": static.get("open_items", []),
+        "error": static.get("error"),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2713,6 +2780,15 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - the panel reports, it does not raise
         policy_context = None
 
+    # Command plane (direction 17 / DEP-081..085): who carries a command —
+    # no transport object, a private-attribute crossing, an unstamped message
+    # with a one-way dump, three writes per tick with the last one zero, and a
+    # 200 Hz coordinator driving 100 Hz agents at ~143 Hz.
+    try:
+        command_plane = _command_plane_state_for(agent)
+    except Exception:  # noqa: BLE001 - the panel reports, it does not raise
+        command_plane = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2918,6 +2994,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "stale_cert": stale_cert,
         "reflex_deadline": reflex_deadline,
         "policy_context": policy_context,
+        "command_plane": command_plane,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,

@@ -1266,6 +1266,80 @@ schedule; the static side reads the source with AST/text scans).
   `inference_context`, `world_state`), `live: {policy}`, `flags`, `contract`,
   `contract_held`, `contract_total`, `open_items`.
 
+### 📡 Command Plane · What Carries a Command Between Components (direction 17 / DEP-081..085)
+
+A ROS 2 topic graph is drawn in diagram 8 (a `partial_action` per agent,
+`coordinator/full_action`, `reflex/safe_action`, `fsm/phase`) and there is no
+`rclpy`/`DDS` import anywhere. The panel re-derives what carries a command
+instead, from `dashboard/command_plane.py` — the static + measured twin of
+`examples/transport_probe.py` cells A–D (cell B dumps and reloads the five
+command types; cell C boots a real `Coordinator` with two sub-agents and a
+shared body bridge and counts every `act()`; cell D runs 20 coordinator ticks
+and measures the sub-agent rate, publishes 150 messages on a real `MessageBus`,
+runs `Coordinator.run()` for 60 ms and times a loopback pipe round trip).
+
+- **DEP-081 — IDLE is never ticked, a latched SAFE_STOP is re-armed.**
+  `Coordinator.boot()` leaves sub-agents `["idle", "idle"]`; `_safe_agent_tick`
+  promotes only modes outside `("runtime", "idle")`, so 0 sub-agents execute as
+  booted (1 zero act per tick), and a latched `safe_stop` becomes `runtime`
+  after one coordinator tick (`stop_latch_survives_coordinator_tick false`).
+- **DEP-082 — the bridge zeros every partial.** `_extract_command` reads
+  `soma._last_command`, which only the no-bridge `soma.act()` path writes: with
+  a bridge attached it is `None`, every partial is zeros, the merged
+  `FullAction` is zeros, and the coordinator writes it **last** — 3 acts per
+  tick (`a 0.5`, `b 0.5`, `coord 0.0`), 2 writers, last write 0.0. Without a
+  bridge the same tick carries 0.5.
+- **DEP-083 — no stamp, one-way dump.** No command type carries a
+  tick/clock/seq/phase (only `FSMStateSnapshot.tick_count`), `model_dump()` is
+  one-way (`PartialAction(**dump)` raises on `dof_slice`), and two identical
+  ticks produce byte-identical payloads.
+- **DEP-084 — the only transport drops silently.** `MessageBus` has 0
+  production importers, no QoS attribute, drops 50 of 150 messages at depth
+  100, delivers 100, and has no drop counter.
+- **DEP-085 — a 200 Hz coordinator drives 100 Hz agents at ~143 Hz.** The
+  sub-agent rate under the coordinator measures 1.3–1.5× its declared 100 Hz;
+  the coordinator never reads the sub-agent's rate.
+
+- **Surface / rows**: `PLANE` `rclpy 0 · DDS 0 · ros2 3 in isonome/cli.py ·
+  MessageBus importers 0`; `CROSSING` `reads soma._last_command · with bridge:
+  null · without bridge: 0.5 → full_action_norm 0.5`; `MESSAGE` `stamped
+  command types 0 (stamped: FSMStateSnapshot) · roundtrip false · ValidationError
+  … dof_slice · bytes 253/401/779`; `IDENTICAL` `two identical ticks identical
+  payloads true · sequence observable false`; `WRITE` `3 acts/tick · 2 writers
+  · labels a→b→coord · sub-agent norm 0.5 · last write 0`; `BOOT` `modes after
+  boot [idle, idle] · acts as booted 1 · sub-agents executed 0`; `STOP LATCH`
+  `survives a tick false · mode after tick runtime`; `RATE` `coordinator 200 Hz
+  vs agent 100 Hz · sub-agent measured ~140 Hz (1.4× declared)`; `BUS` `150
+  published · depth 100/100 · dropped 50 · delivered 100 · drop counter false
+  · QoS attrs 0`; `PIPE` `~1 µs round trip · 0.0002 of the 5 ms budget`; `RUN
+  LOOP` `Coordinator.run() acts/s · sub-agent acts 0 · zero acts`; `MODE CHECK`
+  `compares against [idle, runtime] · promotes idle false · promotes safe_stop
+  true`.
+- **Cell table**: `B · message schema`, `C · write path`, `D · rate and
+  queue` — each with its reading and its blockers (`OPEN · DEP-083`,
+  `DEP-081/082`, `DEP-084/085`).
+- **Live row**: `LIVE` reports the live agent's `soma._last_command`, bridge
+  connection and mode; the demo is `IsonomeAgent` (no soma layer), so it reads
+  `none — … command carrier absent` rather than inventing a number.
+- **Flags**: `DEP-081`…`DEP-085` all read **OPEN** (five active chips plus the
+  `5 OPEN FOLLOW-UPS` chip); the badge reads `OPEN · 5 DEFECTS`.
+- **Contract** (13 statements, `static + measured cells B–D`): no transport
+  object in the package; the command crosses by a private attribute; no stamp;
+  the dump cannot be loaded; identical ticks are indistinguishable; a bridge
+  zeros every partial; a tick writes three times and the last is zero; the
+  coordinator boots its agents idle; a latched stop does not survive a tick;
+  the coordinator outruns the declared rate; the bus drops without counting;
+  the crossing is cheap relative to the budget; the fleet loop writes zeros and
+  ticks nobody. All 13 hold; a break turns the warning on.
+- **Honest scope**: the rate and pipe rows are wall-clock measurements (a slow
+  machine changes the multiplier, not the direction — 200 Hz > 100 Hz and 0
+  sub-agent acts are structural); no ROS 2/DDS on the image, so the QoS table
+  is sourced, not measured; only the PRIORITY merger is exercised (the zeros
+  finding is shared through `_extract_command`). `state["command_plane"]` is
+  the payload: `static`, `measured` (`message_schema`, `command_plane`,
+  `rate_and_queue`), `live: {command}`, `flags`, `contract`, `contract_held`,
+  `contract_total`, `open_items`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
