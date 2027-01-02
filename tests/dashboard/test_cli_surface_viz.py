@@ -165,11 +165,12 @@ class TestTreeMatchesProbe:
         assert cli["command_count"] == cell["command_count"] == 8
         assert cli["groups"] == cell["groups"] == ["cache"]
         assert cli["arguments_total"] == cell["arguments_total"] == 9
-        assert cli["options_total"] == cell["options_total"] == 27
-        assert cli["options_with_short"] == cell["options_with_short"] == 18
-        assert cli["options_with_default"] == cell["options_with_default"] == 22
+        # 29 in DEP-058: cache lookup --revision / --include-uncertified
+        assert cli["options_total"] == cell["options_total"] == 29
+        assert cli["options_with_short"] == cell["options_with_short"] == 19
+        assert cli["options_with_default"] == cell["options_with_default"] == 23
         assert cli["options_required"] == cell["options_required"] == 1
-        assert cli["flags_total"] == cell["flags_total"] == 1
+        assert cli["flags_total"] == cell["flags_total"] == 2
         assert cli["commands_with_examples"] == cell["commands_with_examples"] == 0
         assert sorted(cli["arguments_missing_help"]) == sorted(cell["arguments_missing_help"])
         assert sorted(cli["options_missing_help"]) == sorted(cell["options_missing_help"])
@@ -470,7 +471,7 @@ class TestRender:
         assert out["commands"] == "8"
         assert out["groups"] == "cache"
         assert out["args"] == "2/9"
-        assert out["opts"] == "19/27"
+        assert out["opts"] == "21/29"
         assert out["examples"] == "0"
         assert out["helpchars"] == "1088"
         assert out["exitcodes"] == "1 / 3 / 4 / 5"

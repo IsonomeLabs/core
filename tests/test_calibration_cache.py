@@ -617,7 +617,9 @@ def cli_runner() -> CliRunner:
 def test_cli_cache_put_and_lookup(cli_runner: CliRunner, tmp_path: Path, sample_package: CertifiedPolicyPackage) -> None:
     cache_root = tmp_path / "cache"
     pkg_file = tmp_path / "pkg.json"
-    pkg_file.write_text(json.dumps(sample_package.to_dict()))
+    payload = sample_package.to_dict()
+    payload["manifest"]["certified"] = True  # a lookup refuses an uncertified entry (DEP-058)
+    pkg_file.write_text(json.dumps(payload))
 
     result = cli_runner.invoke(
         app,

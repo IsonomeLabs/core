@@ -67,8 +67,8 @@ class TestCellANamespace:
     def test_package_contains_far_more_than_it_exports(self, a):
         assert a["python_files"] == 107
         assert a["public_classes"] == 235
-        assert a["public_functions"] == 28
-        assert a["docstring_coverage"] == pytest.approx(0.8707, abs=1e-4)
+        assert a["public_functions"] == 29
+        assert a["docstring_coverage"] == pytest.approx(0.8712, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [

@@ -115,7 +115,8 @@ class TestSurface:
 
 class TestFeed:
     def test_cache_bytes_do_not_move_after_400_outcomes(self, feed: dict) -> None:
-        assert feed["cache_files"] == 2
+        # meta.json + package.json + history.jsonl (one put, DEP-058)
+        assert feed["cache_files"] == 3
         assert feed["cache_bytes_unchanged_after_400_outcomes"] is True
 
     def test_calibrator_did_see_the_outcomes(self, feed: dict) -> None:
@@ -184,6 +185,7 @@ class TestTtl:
             "created_at",
             "key",
             "namespace",
+            "revision",
             "topology_vector",
         ]
         assert ttl["praxis_has_ttl_field"] is False
@@ -274,18 +276,34 @@ class TestIdentity:
         assert identity["key_digests_equal"] is True
         assert identity["digest_sample"] == "c6f90c282cd86e6d"
 
-    def test_an_entry_directory_is_two_files_with_no_version_slot(
-        self, identity: dict
-    ) -> None:
-        assert identity["praxis_entry_files"] == ["meta.json", "package.json"]
-        assert identity["praxis_entry_files_after_overwrite"] == [
+    def test_an_entry_directory_carries_a_revision_slot_and_a_history(self, identity: dict) -> None:
+        # DEP-058: the live entry is meta+package plus the append-only history;
+        # a second put archives the first under revisions/1/.
+        assert identity["praxis_entry_files"] == [
+            "history.jsonl",
             "meta.json",
             "package.json",
         ]
+        assert identity["praxis_entry_files_after_overwrite"] == [
+            "history.jsonl",
+            "meta.json",
+            "package.json",
+            "revisions",
+        ]
 
-    def test_recaching_uncertified_overwrites_the_certified_package(
+    def test_re_putting_keeps_the_previous_revision_readable_by_number(
         self, identity: dict
     ) -> None:
+        assert identity["revisions_after_overwrite"] == [1, 2]
+        assert identity["revision_1_success_rate"] == 0.994
+        assert identity["revision_1_certified"] is True
+
+    def test_every_put_is_one_line_of_history(self, identity: dict) -> None:
+        assert identity["history_revisions"] == [1, 2]
+        assert identity["history_certified"] == [True, False]
+        assert identity["history_sources"] == ["put", "put"]
+
+    def test_the_latest_slot_holds_the_uncertified_package(self, identity: dict) -> None:
         assert identity["overwrite_leaves_previous_version"] == 0.994
         assert (
             identity["certified_then_uncertified_same_key_returns_certified"] is False
@@ -358,10 +376,22 @@ class TestPipeline:
             "validation",
         ]
 
-    def test_pipeline_caches_an_uncertified_package_too(self, pipeline: dict) -> None:
+    def test_pipeline_does_not_cache_an_uncertified_package(self, pipeline: dict) -> None:
+        # DEP-058: the write is gated -- an uncertified run is exported but
+        # never takes the cache slot, and nothing is appended to its history.
         assert pipeline["uncertified_run_certified"] is False
-        assert pipeline["uncertified_run_still_cached"] is True
-        assert pipeline["uncertified_run_manifest_certified"] is False
+        assert pipeline["uncertified_run_still_cached"] is False
+        assert pipeline["uncertified_run_manifest_certified"] is None
+        assert pipeline["uncertified_run_cache_entry_dir"] is None
+        assert pipeline["uncertified_run_history"] == []
+
+    def test_the_certified_write_is_one_source_labelled_revision(
+        self, pipeline: dict
+    ) -> None:
+        assert pipeline["certified_run_revisions"] == [1]
+        assert pipeline["certified_run_history"] == [
+            {"revision": 1, "certified": True, "source": "calibration_pipeline"}
+        ]
 
     def test_unified_cache_classifies_the_pipeline_artifact_uncertified(
         self, pipeline: dict

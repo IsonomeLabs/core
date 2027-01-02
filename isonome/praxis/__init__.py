@@ -41,6 +41,7 @@ from isonome.praxis.calibration_cache import (
     CacheKey,
     CalibrationCache,
     CertifiedPolicyPackage,
+    is_certified_package,
 )
 from isonome.praxis.pillar import PraxisPillar
 
@@ -66,6 +67,7 @@ __all__ = [
     "OpenVLA",
     "LLaVARobot",
     "PiZeroFive",
+    "is_certified_package",
 ]
 
 try:

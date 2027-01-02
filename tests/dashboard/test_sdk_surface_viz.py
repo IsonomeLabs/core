@@ -222,8 +222,9 @@ class TestOtherSurfaces:
         ns = sdk["namespace"]
         assert ns["python_files"] == 107
         assert ns["public_classes"] == 235
-        assert ns["public_functions"] == 28
-        assert ns["docstring_coverage"] == pytest.approx(0.8707, abs=1e-4)
+        # 29 in DEP-058: isonome.praxis.is_certified_package
+        assert ns["public_functions"] == 29
+        assert ns["docstring_coverage"] == pytest.approx(0.8712, abs=1e-4)
         assert ns["top_level_exports"] == ["SERIALIZATION_SCHEMA_VERSION"]
         assert ns["top_level_has_all"] is False
 
@@ -397,7 +398,7 @@ class TestRender:
         out = _render(live_payload)
         assert out["files"] == "107"
         assert out["classes"] == "235"
-        assert out["funcs"] == "28"
+        assert out["funcs"] == "29"
         assert out["doc"] == "87%"
         assert out["exports"] == "SERIALIZATION_SCHEMA_VERSION"
         assert out["subpkgs"] == "12"

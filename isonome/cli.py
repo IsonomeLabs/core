@@ -543,6 +543,14 @@ def cache_lookup(
     task_type: str,
     vla_version: str,
     namespace: str = typer.Option("public", "--namespace", "-n", help="Cache namespace"),
+    revision: Optional[int] = typer.Option(
+        None, "--revision", "-r", help="Read a specific revision (default: latest)"
+    ),
+    include_uncertified: bool = typer.Option(
+        False,
+        "--include-uncertified",
+        help="Return an uncertified entry (default: refuse it)",
+    ),
     near_match: bool = typer.Option(
         False, "--near-match/--no-near-match", help="Include topology-near matches"
     ),
@@ -551,13 +559,32 @@ def cache_lookup(
 ) -> None:
     """Look up a certified policy package by topology + task + VLA version."""
     import torch
-    from isonome.praxis.calibration_cache import CacheKey
+    from isonome.praxis.calibration_cache import CacheKey, is_certified_package
 
     cache = _load_cache(cache_root)
     key = CacheKey(topology_hash=topology_hash, task_type=task_type, vla_version=vla_version)
 
-    exact = cache.get(key, namespace=namespace)
-    result: dict = {"exact_match": None, "near_matches": []}
+    exact = cache.get(key, namespace=namespace, revision=revision)
+    refusal: str | None = None
+    if exact is not None and not include_uncertified and not is_certified_package(exact):
+        shown = revision if revision is not None else cache.latest_revision(
+            key, namespace=namespace
+        )
+        refusal = (
+            f"Cache entry revision {shown} is uncertified "
+            f"(success_rate {exact.manifest.get('success_rate')}); "
+            "pass --include-uncertified to read it."
+        )
+        exact = None
+
+    result: dict = {
+        "exact_match": None,
+        "near_matches": [],
+        "revision": revision if revision is not None else cache.latest_revision(
+            key, namespace=namespace
+        ),
+        "revisions": cache.revisions(key, namespace=namespace),
+    }
     if exact is not None:
         result["exact_match"] = exact.to_dict()
 
@@ -566,12 +593,14 @@ def cache_lookup(
         # vector is supplied: embed the hex string as a normalized 32-D vector.
         vec = _topology_hash_to_vector(topology_hash)
         matches = cache.find_near_matches(key, vec, epsilon=epsilon, namespace=namespace)
+        if not include_uncertified:
+            matches = [(d, p) for d, p in matches if is_certified_package(p)]
         result["near_matches"] = [
             {"distance": distance, "package": pkg.to_dict()} for distance, pkg in matches
         ]
 
     if result["exact_match"] is None and not result["near_matches"]:
-        _fail("No matching cache entry found.", EXIT_NOT_FOUND)
+        _fail(refusal or "No matching cache entry found.", EXIT_NOT_FOUND)
 
     typer.echo(json.dumps(result, indent=2))
 
@@ -612,8 +641,9 @@ def cache_put(
                 EXIT_FAILED,
             )
 
-    entry_dir = cache.put(key, pkg, namespace=namespace, topology_vector=vec)
-    typer.echo(f"Cached at {entry_dir}")
+    entry_dir = cache.put(key, pkg, namespace=namespace, topology_vector=vec, source="cli")
+    revision = cache.latest_revision(key, namespace=namespace)
+    typer.echo(f"Cached at {entry_dir} (revision {revision})")
 
 
 @cache_app.command("list")

@@ -545,6 +545,9 @@ def identity_cell() -> dict[str, Any]:
         files_after = (
             sorted(p.name for p in dir_before.iterdir()) if dir_before.exists() else []
         )
+        # The previous (certified) revision must still be readable by number.
+        archived = cache.get(pkey, revision=1)
+        history = cache.history(pkey)
 
         core = CoreCalibrationCache(max_size=0)
         for i in range(5):
@@ -562,6 +565,16 @@ def identity_cell() -> dict[str, Any]:
             "digest_sample": pkey.sha256()[:16],
             "praxis_entry_files": files_before,
             "praxis_entry_files_after_overwrite": files_after,
+            "revisions_after_overwrite": cache.revisions(pkey),
+            "revision_1_success_rate": (
+                archived.manifest["success_rate"] if archived is not None else None
+            ),
+            "revision_1_certified": (
+                bool(archived.manifest.get("certified")) if archived is not None else None
+            ),
+            "history_revisions": [h["revision"] for h in history],
+            "history_sources": [h["source"] for h in history],
+            "history_certified": [h["certified"] for h in history],
             "overwrite_leaves_previous_version": before.manifest["success_rate"]
             if after.manifest["success_rate"] != before.manifest["success_rate"]
             else None,
@@ -724,6 +737,7 @@ def pipeline_cell() -> dict[str, Any]:
             vla_version="openvla-test",
             output_dir=tmp / "cal",
             cache_namespace="private",
+            cache_root=tmp / "cache",
             metadata={"dof": 2},
         )
         config.optimizer.max_generations = 5
@@ -744,8 +758,16 @@ def pipeline_cell() -> dict[str, Any]:
         )
         return result, pkg, pipeline
 
-    certified_result, certified_pkg, _ = _run(0.0, "cert")
-    uncert_result, uncert_pkg, _ = _run(2.0, "uncert")
+    certified_result, certified_pkg, certified_pipeline = _run(0.0, "cert")
+    uncert_result, uncert_pkg, uncert_pipeline = _run(2.0, "uncert")
+
+    def _history_of(pipeline: Any, result: Any) -> list[dict[str, Any]]:
+        if result.cache_key is None:
+            return []
+        return [
+            {"revision": r["revision"], "certified": r["certified"], "source": r["source"]}
+            for r in pipeline._cache.history(result.cache_key, namespace="private")
+        ]
 
     unified = UnifiedCalibrationCache()
     ukey = UnifiedCacheKey(
@@ -796,6 +818,16 @@ def pipeline_cell() -> dict[str, Any]:
         "uncertified_run_manifest_certified": bool(uncert_pkg.manifest.get("certified"))
         if uncert_pkg
         else None,
+        "uncertified_run_cache_entry_dir": (
+            str(uncert_result.cache_entry_dir) if uncert_result.cache_entry_dir else None
+        ),
+        "uncertified_run_history": _history_of(uncert_pipeline, uncert_result),
+        "certified_run_revisions": certified_pipeline._cache.revisions(
+            certified_result.cache_key, namespace="private"
+        )
+        if certified_result.cache_key is not None
+        else [],
+        "certified_run_history": _history_of(certified_pipeline, certified_result),
         "unified_certified_for_pipeline_artifact": unified_as_manifest,
         "unified_certified_only_returns_pipeline_artifact": not unified_filtered_none,
         "praxis_package_into_unified_cache_error": praxis_into_unified_error,

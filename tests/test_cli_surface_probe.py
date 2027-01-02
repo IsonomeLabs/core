@@ -103,8 +103,9 @@ class TestTree:
         assert "init:name" in a["arguments_missing_help"]
         assert "cache lookup:topology_hash" in a["arguments_missing_help"]
 
-    def test_27_options_eight_without_help(self, a):
-        assert a["options_total"] == 27
+    def test_29_options_eight_without_help(self, a):
+        # +2 in DEP-058: cache lookup --revision and --include-uncertified
+        assert a["options_total"] == 29
         assert len(a["options_missing_help"]) == 8
         assert sorted(a["options_missing_help"]) == [
             "cache list:cache_root",
@@ -117,13 +118,13 @@ class TestTree:
             "sim:config",
         ]
 
-    def test_18_options_have_a_short_flag_and_22_a_default(self, a):
-        assert a["options_with_short"] == 18
-        assert a["options_with_default"] == 22
+    def test_19_options_have_a_short_flag_and_23_a_default(self, a):
+        assert a["options_with_short"] == 19
+        assert a["options_with_default"] == 23
 
-    def test_one_required_option_one_boolean_flag(self, a):
+    def test_one_required_option_two_boolean_flags(self, a):
         assert a["options_required"] == 1
-        assert a["flags_total"] == 1
+        assert a["flags_total"] == 2
 
     def test_no_command_shows_an_example(self, a):
         assert a["commands_with_examples"] == 0
@@ -139,8 +140,11 @@ class TestTree:
         assert a["help_has_docs_url"] is True
         assert a["help_mentions_exit_codes"] is True
 
-    def test_the_one_flag_has_no_negated_form(self, a):
-        assert a["flags_named_boolean_negation"] == [["--near-match"]]
+    def test_boolean_flags_have_no_negated_form(self, a):
+        assert a["flags_named_boolean_negation"] == [
+            ["--include-uncertified"],
+            ["--near-match"],
+        ]
 
 
 class TestHelp:
@@ -155,7 +159,7 @@ class TestHelp:
         "path,chars,params,with_help",
         [
             ("cache list", 35, 2, 1),
-            ("cache lookup", 68, 7, 3),
+            ("cache lookup", 68, 9, 5),
             ("cache put", 58, 7, 3),
             ("calibrate", 49, 8, 5),
             ("deploy", 353, 5, 5),

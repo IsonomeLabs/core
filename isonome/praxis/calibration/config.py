@@ -71,6 +71,16 @@ class CalibrationConfig:
     vla_version: str = "openvla-7b-v1"
     output_dir: str | Path = "~/.isonome/calibrations"
     cache_namespace: str = "public"
+    #: Root directory of the calibration cache the pipeline writes to.  It must
+    #: be configurable: the pipeline used to always write to
+    #: ``~/.isonome/cache``, so no caller could keep a run out of the shipped
+    #: cache (DEP-058).
+    cache_root: str | Path = "~/.isonome/cache"
+    #: Whether an *uncertified* run may be written to the calibration cache.
+    #: Off by default: an uncertified package must not take the slot a
+    #: certified one occupies (DEP-058).  Turning it on stores the package as
+    #: a new revision, never over the previous one.
+    allow_uncertified_cache: bool = False
     stripper: URDFStripperConfig = field(default_factory=URDFStripperConfig)
     domain_randomization: DomainRandomizationConfig = field(
         default_factory=DomainRandomizationConfig

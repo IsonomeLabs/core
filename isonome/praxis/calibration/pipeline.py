@@ -222,7 +222,7 @@ class CalibrationPipeline:
         self._stripper = URDFStripper(config.stripper)
         self._randomizer = DomainRandomizer(config.domain_randomization)
         self._exporter = PolicyPackageExporter()
-        self._cache = CalibrationCache()
+        self._cache = CalibrationCache(root_dir=config.cache_root)
 
     def run(
         self,
@@ -371,26 +371,40 @@ class CalibrationPipeline:
             )
             package_path = self._exporter.export(artifacts, package_path)
 
-            # Step 7: cache the package.
+            # Step 7: cache the package.  An uncertified run is not cached
+            # unless the config opts in: it would otherwise become the slot's
+            # latest revision and `cache lookup` would answer with it (DEP-058).
             cache_key = CacheKey(
                 topology_hash=topology_hash,
                 task_type=self._config.task_type,
                 vla_version=self._config.vla_version,
             )
-            pkg = CertifiedPolicyPackage(
-                manifest=artifacts.manifest,
-                agent_configs=artifacts.agent_configs,
-                coordinator_config=artifacts.coordinator_config,
-                reflex_gains=artifacts.reflex_gains,
-                sim_metrics=artifacts.sim_metrics,
-                policy_package_path=str(package_path),
-            )
-            cache_entry_dir = self._cache.put(
-                cache_key,
-                pkg,
-                namespace=self._config.cache_namespace,
-                topology_vector=topology_vector,
-            )
+            if certified or self._config.allow_uncertified_cache:
+                pkg = CertifiedPolicyPackage(
+                    manifest=artifacts.manifest,
+                    agent_configs=artifacts.agent_configs,
+                    coordinator_config=artifacts.coordinator_config,
+                    reflex_gains=artifacts.reflex_gains,
+                    sim_metrics=artifacts.sim_metrics,
+                    policy_package_path=str(package_path),
+                )
+                cache_entry_dir = self._cache.put(
+                    cache_key,
+                    pkg,
+                    namespace=self._config.cache_namespace,
+                    topology_vector=topology_vector,
+                    source="calibration_pipeline",
+                )
+            else:
+                self._logger.info(
+                    "cache_write_skipped",
+                    extra={
+                        "reason": "uncertified",
+                        "task_type": self._config.task_type,
+                        "vla_version": self._config.vla_version,
+                        "success_rate": best_report.success_rate,
+                    },
+                )
 
         return CalibrationResult(
             certified=certified,

@@ -10,6 +10,11 @@ This module implements the cache with:
 * Exact-match lookup by topology/task/VLA version.
 * Near-match search by topology vector distance (L2).
 * Public / private namespaces on disk.
+* Write-once revisions: a ``put`` on an occupied key archives the previous
+  ``meta.json``/``package.json`` under ``revisions/<n>/`` and increments a
+  revision counter, so a later (possibly uncertified) calibration can never
+  destroy the artifact that was certified.  ``get(revision=n)`` reads any
+  archived revision and ``history.jsonl`` records one line per put (DEP-058).
 * A CLI in ``isonome.cli`` for lookup and management.
 
 Example
@@ -26,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -100,6 +106,21 @@ class CertifiedPolicyPackage:
         return cls(**data)
 
 
+def is_certified_package(package: CertifiedPolicyPackage) -> bool:
+    """Whether a stored package's manifest claims certification.
+
+    Reads the ``certified`` field the calibration pipeline writes into
+    ``manifest``.  A package without the field (or with it set to anything
+    other than ``True``) is uncertified: absence is not evidence of a
+    certification.
+
+    DEP-057 tracks three competing definitions of "certified" in the
+    framework; this module-local predicate is the praxis cache's single
+    reading until that consolidation lands.
+    """
+    return package.manifest.get("certified") is True
+
+
 class CalibrationCache:
     """On-disk calibration cache keyed by topology + task + VLA version.
 
@@ -112,12 +133,21 @@ class CalibrationCache:
         are the canonical namespaces from PRD FR-5.4.  The open-source
         runtime stores both as plain directories; enterprise deployments are
         expected to layer encryption on top of the ``"private"`` namespace.
+
+    Entry layout
+    ------------
+    ``<root>/<namespace>/<sha256>/{meta.json,package.json}`` always holds the
+    latest revision.  Earlier revisions are archived under
+    ``revisions/<n>/{meta.json,package.json}`` and one JSON line per put is
+    appended to ``history.jsonl`` (DEP-058).
     """
 
     DEFAULT_NAMESPACE = "public"
     PRIVATE_NAMESPACE = "private"
     META_FILE = "meta.json"
     PACKAGE_FILE = "package.json"
+    REVISIONS_DIR = "revisions"
+    HISTORY_FILE = "history.jsonl"
 
     def __init__(
         self,
@@ -140,8 +170,21 @@ class CalibrationCache:
         *,
         namespace: Optional[str] = None,
         topology_vector: Optional[torch.Tensor] = None,
+        source: str = "put",
     ) -> Path:
-        """Store a certified policy package in the cache.
+        """Store a policy package in the cache as the next revision.
+
+        A put on an occupied key never destroys the previous artifact: the
+        existing ``meta.json``/``package.json`` are copied to
+        ``revisions/<previous revision>/`` first and the new entry's
+        ``revision`` is incremented.  One line is appended to
+        ``history.jsonl`` describing the write.
+
+        Parameters
+        ----------
+        source:
+            Provenance label recorded in the history line, e.g.
+            ``"calibration_pipeline"`` or ``"cli"``.
 
         Returns the path to the on-disk entry directory.
         """
@@ -150,10 +193,22 @@ class CalibrationCache:
         entry_dir = self._entry_dir(key, namespace)
         entry_dir.mkdir(parents=True, exist_ok=True)
 
+        previous = self._read_meta(entry_dir) or {}
+        previous_revision = int(previous.get("revision", 1) or 1)
+        archived: Optional[int] = None
+        if (entry_dir / self.PACKAGE_FILE).exists():
+            archived = previous_revision
+            self._archive_revision(entry_dir, previous_revision)
+            revision = previous_revision + 1
+        else:
+            revision = previous_revision
+
+        now = time.time()
         meta = {
             "key": key.to_dict(),
-            "created_at": time.time(),
+            "created_at": now,
             "namespace": namespace,
+            "revision": revision,
             "topology_vector": (
                 self._tensor_to_list(topology_vector) if topology_vector is not None else None
             ),
@@ -165,6 +220,18 @@ class CalibrationCache:
         (entry_dir / self.PACKAGE_FILE).write_text(
             json.dumps(package.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
         )
+        self._append_history(
+            entry_dir,
+            {
+                "ts": now,
+                "revision": revision,
+                "certified": is_certified_package(package),
+                "success_rate": package.manifest.get("success_rate"),
+                "source": source,
+                "key": key.sha256(),
+                "archived_previous": archived,
+            },
+        )
 
         self._logger.info(
             "cache_put",
@@ -173,6 +240,8 @@ class CalibrationCache:
                 "key": key.sha256()[:16],
                 "task_type": key.task_type,
                 "vla_version": key.vla_version,
+                "revision": revision,
+                "certified": is_certified_package(package),
             },
         )
         return entry_dir
@@ -182,13 +251,63 @@ class CalibrationCache:
         key: CacheKey,
         *,
         namespace: Optional[str] = None,
+        revision: Optional[int] = None,
     ) -> Optional[CertifiedPolicyPackage]:
-        """Exact-match retrieval of a policy package."""
+        """Retrieve a policy package (latest, or an archived ``revision``)."""
         namespace = namespace or self.default_namespace
-        package_path = self._entry_dir(key, namespace) / self.PACKAGE_FILE
+        entry_dir = self._entry_dir(key, namespace)
+        latest = self.latest_revision(key, namespace=namespace)
+        if latest is None:
+            return None
+        wanted = latest if revision is None else int(revision)
+        if wanted == latest:
+            package_path = entry_dir / self.PACKAGE_FILE
+        else:
+            package_path = entry_dir / self.REVISIONS_DIR / str(wanted) / self.PACKAGE_FILE
         if not package_path.exists():
             return None
         return CertifiedPolicyPackage.from_dict(json.loads(package_path.read_text(encoding="utf-8")))
+
+    def latest_revision(self, key: CacheKey, *, namespace: Optional[str] = None) -> Optional[int]:
+        """Return the current revision number of an entry, or ``None``."""
+        namespace = namespace or self.default_namespace
+        entry_dir = self._entry_dir(key, namespace)
+        if not (entry_dir / self.PACKAGE_FILE).exists():
+            return None
+        meta = self._read_meta(entry_dir) or {}
+        return int(meta.get("revision", 1) or 1)
+
+    def revisions(self, key: CacheKey, *, namespace: Optional[str] = None) -> list[int]:
+        """Every readable revision number for a key, oldest first."""
+        namespace = namespace or self.default_namespace
+        entry_dir = self._entry_dir(key, namespace)
+        latest = self.latest_revision(key, namespace=namespace)
+        if latest is None:
+            return []
+        numbers = {latest}
+        revs_dir = entry_dir / self.REVISIONS_DIR
+        if revs_dir.exists():
+            for child in revs_dir.iterdir():
+                if child.is_dir() and child.name.isdigit() and (child / self.PACKAGE_FILE).exists():
+                    numbers.add(int(child.name))
+        return sorted(numbers)
+
+    def history(self, key: CacheKey, *, namespace: Optional[str] = None) -> list[dict[str, Any]]:
+        """The append-only put log for a key (oldest first)."""
+        namespace = namespace or self.default_namespace
+        path = self._entry_dir(key, namespace) / self.HISTORY_FILE
+        if not path.exists():
+            return []
+        records: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                self._logger.warning("cache_history_corrupt_line", extra={"entry": str(path)})
+        return records
 
     def exists(self, key: CacheKey, *, namespace: Optional[str] = None) -> bool:
         """Check whether an exact-match entry exists."""
@@ -301,6 +420,30 @@ class CalibrationCache:
 
     def _entry_dir(self, key: CacheKey, namespace: str) -> Path:
         return self.root / namespace / key.sha256()
+
+    def _read_meta(self, entry_dir: Path) -> Optional[dict[str, Any]]:
+        meta_path = entry_dir / self.META_FILE
+        if not meta_path.exists():
+            return None
+        try:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            self._logger.warning("cache_corrupt_entry", extra={"entry": str(entry_dir)})
+            return None
+
+    def _archive_revision(self, entry_dir: Path, revision: int) -> Path:
+        """Copy the live ``meta.json``/``package.json`` to ``revisions/<n>/``."""
+        rev_dir = entry_dir / self.REVISIONS_DIR / str(revision)
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        for name in (self.META_FILE, self.PACKAGE_FILE):
+            source = entry_dir / name
+            if source.exists():
+                shutil.copy2(source, rev_dir / name)
+        return rev_dir
+
+    def _append_history(self, entry_dir: Path, record: dict[str, Any]) -> None:
+        with (entry_dir / self.HISTORY_FILE).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     @staticmethod
     def _tensor_to_list(tensor: torch.Tensor) -> list[float]:
