@@ -2749,6 +2749,8 @@
       <span title="cursor remaining when the stream is spent, and whether the next tick re-plans">CURSOR REFILL: <strong id="rd-refill">--</strong></span>
       <span title="DEP-074: JointLimits.max_velocity * dt bounds the per-tick delta — legacy arm vs bounded arm">RATE: <strong id="rd-rate">--</strong></span>
       <span title="DEP-074: a command whose dof differs from the limits is refused, not returned unclamped">DOF: <strong id="rd-dof">--</strong></span>
+      <span title="DEP-075 (open): probe cell D — ReflexWatchdog callers, one interval check, and what emergency_stop() raises">WATCHDOG: <strong id="rd-watchdog">--</strong></span>
+      <span title="DEP-076 (open): probe cell E — the two EmergencyStop classes, and which one Agent.run catches">ESTOP: <strong id="rd-estop">--</strong></span>
       <span title="the live agent's own deadline counters — the dashboard demo uses IsonomeAgent, which has no reflex loop">LIVE: <strong id="rd-live">--</strong></span>
       <span title="contract statements held / total">CONTRACT: <strong id="rd-contract">--</strong></span>
     </div>
@@ -6976,7 +6978,8 @@ function renderReflexDeadline(state) {
   const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const ids = ["rd-budget", "rd-readers", "rd-fields", "rd-run", "rd-idle", "rd-slow",
               "rd-period", "rd-summarytxt", "rd-maxwork", "rd-cursor", "rd-waypoints",
-              "rd-refill", "rd-rate", "rd-dof", "rd-live", "rd-contract"];
+              "rd-refill", "rd-rate", "rd-dof", "rd-watchdog", "rd-estop", "rd-live",
+              "rd-contract"];
   const zero = () => { ids.forEach((id) => put(id, "--")); };
 
   if (!rd || !rd.available) {
@@ -7069,6 +7072,19 @@ function renderReflexDeadline(state) {
       (rateCell.dof_mismatch_refused ? "refused " : "returned ") +
       (rateCell.dof_mismatch_command == null ? "\u2014" : String(rateCell.dof_mismatch_command)) +
       " \u00b7 " + String(rateCell.dof_mismatch_error || "no error"));
+  const wd = m.watchdog || {};
+  const est = m.estop || {};
+  const wdCallers = s.watchdog_callers || [];
+  put("rd-watchdog", String(wdCallers.length) + " callers \u00b7 check() after record " +
+      String(wd.check_immediately_after_record) + " \u00b7 after a 20 ms interval " +
+      String(wd.check_after_20ms_interval) + " \u00b7 emergency_stop() \u2192 " +
+      (wd.emergency_stop_error || "no error") + " \u00b7 is_emergency " +
+      String(wd.is_emergency_after_failed_estop));
+  put("rd-estop", "reflex " + String(est.reflex_stop_module) + " vs safety " +
+      String(est.safety_stop_module) + " \u00b7 same class " + String(est.same_class) +
+      " \u00b7 reflex is a safety stop " + String(est.reflex_stop_is_safety_stop) +
+      " \u00b7 run() catches the safety class " +
+      String(!!s.run_catches_safety_estop));
   put("rd-live", live
       ? "tick " + String(live.tick) + " \u00b7 overrun_count " + String(live.overrun_count) +
         " \u00b7 max_work_s " + String(live.max_work_s) + " \u00b7 budget_s " + String(live.budget_s)
@@ -7134,7 +7150,7 @@ function renderReflexDeadline(state) {
       const ok = !!contract[k];
       return "<tr>" +
         "<td>" + escapeHtml(labels[k] || k) + "</td>" +
-        '<td class="credit-dim">static + measured cells A/B</td>' +
+        '<td class="credit-dim">static + measured cells A–C</td>' +
         '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
         "</tr>";
     }).join("");
@@ -7165,6 +7181,9 @@ function renderReflexDeadline(state) {
     "Cell C: JointLimits.max_velocity bounds the per-tick delta to max_velocity \u00b7 dt (1 unit/s at 100 Hz \u2192 0.01, " +
     "was_clamped true, reason rate) and a dof mismatch is refused with DofMismatchError rather than returned unclamped \u2014 " +
     "the default (no max_velocity) is still the stateless position box (DEP-074 fixed, iteration-076). " +
+    "Cells D/E are the two still-open items, rendered as rows from the probe's own readings: WATCHDOG " +
+    "0 callers, check() true right after record and false after a 20 ms interval (it measures an interval, " +
+    "not a latency), emergency_stop() raises; ESTOP two EmergencyStop classes, run() catches only the safety one. " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 

@@ -116,6 +116,8 @@ process.stdout.write(JSON.stringify({
   refill: get("rd-refill").textContent,
   rate: get("rd-rate").textContent,
   dof: get("rd-dof").textContent,
+  watchdog: get("rd-watchdog").textContent,
+  estop: get("rd-estop").textContent,
   live: get("rd-live").textContent,
   contract: get("rd-contract").textContent,
   warning: get("rd-warning").textContent,
@@ -541,6 +543,20 @@ class TestPanelHtml:
         assert out["dof"].startswith("4-dof vs 2-limit \u2192 refused")
         assert "DofMismatchError" in out["dof"]
 
+    def test_watchdog_row_reads_cell_d(self, out):
+        assert out["watchdog"].startswith("0 callers")
+        assert "check() after record true" in out["watchdog"]
+        assert "after a 20 ms interval false" in out["watchdog"]
+        assert "emergency_stop() \u2192 ValidationError" in out["watchdog"]
+        assert "is_emergency true" in out["watchdog"]
+
+    def test_estop_row_reads_cell_e(self, out):
+        assert "reflex isonome.core.layers.reflex" in out["estop"]
+        assert "vs safety isonome.core.safety" in out["estop"]
+        assert "same class false" in out["estop"]
+        assert "reflex is a safety stop false" in out["estop"]
+        assert "run() catches the safety class true" in out["estop"]
+
     def test_flags_show_three_clear_and_two_open(self, out):
         assert out["flags"].count("credit-flag-clear") == 3
         assert out["flags"].count("credit-flag-active") == 3
@@ -563,6 +579,7 @@ class TestPanelHtml:
         assert "DEP-073 fixed, iteration-075" in out["note"]
         assert "DEP-074 fixed, iteration-076" in out["note"]
         assert "DofMismatchError" in out["note"]
+        assert "Cells D/E are the two still-open items" in out["note"]
         assert "DEP-075" in out["note"]
 
 
