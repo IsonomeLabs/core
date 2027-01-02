@@ -1689,6 +1689,105 @@ def _tool_risk_state_for(agent: Any) -> dict[str, Any]:
     }
 
 
+# ── Certification · age is not the predicate (direction 14 / DEP-069..071) ──
+#
+# The claim the calibration pipeline writes is a point estimate
+# (`{certified, success_rate, iterations}`) with no episodes/successes/
+# threshold — those live in `sim_metrics.validation`, read only by the unwired
+# unified cache.  The read path has no `now`/`max_age`, the payload has no
+# `age_s`, meta.json's `created_at` is dropped, and no field can hold a pin.
+# `dashboard/stale_cert.py` is the static twin of `examples/stale_cert_probe.py`
+# cells A–D, re-derived: one real `CalibrationPipeline.run` is read back from a
+# temp cache, the mixture e-process is re-measured against a repeated fixed
+# z-test, and the owner read is one AST/signature pass.  The three open items
+# (DEP-069 monitor + join, DEP-070 pin channel, DEP-071 claim evidence) are
+# reported as flags, not failures; the panel is the observation a fix is read
+# against.  The live read is the reasoning calibrator's own outcome stream,
+# turned into the same e-value at the contract threshold (0.99).
+
+_STALE_CERT_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _stale_cert_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static + measured twin of the stale-certification seam."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _STALE_CERT_CACHE:
+        return _STALE_CERT_CACHE[key]
+    try:
+        from dashboard.stale_cert import analyze as analyze_stale_cert
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from stale_cert import analyze as analyze_stale_cert  # type: ignore[no-redef]
+    res = analyze_stale_cert(_PROJECT_ROOT)
+    _STALE_CERT_CACHE[key] = res
+    return res
+
+
+def _stale_cert_live(agent: Any) -> dict[str, Any] | None:
+    """The live reasoning calibrator's outcome stream, read as a claim's evidence."""
+    reasoning = getattr(getattr(agent, "cognition", None), "reasoning", None)
+    cal = getattr(reasoning, "calibrator", None)
+    if cal is None:
+        return None
+    try:
+        from dashboard.stale_cert import (
+            P0_CLAIM,
+            WINDOW,
+            _contract_threshold,
+            _stream_evidence,
+        )
+    except ImportError:
+        from stale_cert import (  # type: ignore[no-redef]
+            P0_CLAIM,
+            WINDOW,
+            _contract_threshold,
+            _stream_evidence,
+        )
+    preds = list(getattr(cal, "_predictions", ()) or ())[-WINDOW:]
+    if not preds:
+        return {
+            "window_n": 0,
+            "window_successes": 0,
+            "log10_e_contract": None,
+            "alarm_contract": False,
+            "log10_e_claim": None,
+            "alarm_claim": False,
+            "claim_attached": bool(getattr(agent, "calibration_cache", None)),
+            "age_s": None,
+        }
+    n = len(preds)
+    successes = sum(1 for _, ok in preds if ok)
+    contract = _stream_evidence(_contract_threshold(), successes, n)
+    claim = _stream_evidence(P0_CLAIM, successes, n)
+    return {
+        "window_n": n,
+        "window_successes": successes,
+        "log10_e_contract": contract["log10_e"],
+        "alarm_contract": contract["alarmed"],
+        "log10_e_claim": claim["log10_e"],
+        "alarm_claim": claim["alarmed"],
+        # nothing in the loop holds a claim to age: the cache has 0 loop importers
+        "claim_attached": bool(getattr(agent, "calibration_cache", None)),
+        "age_s": None,
+    }
+
+
+def _stale_cert_state_for(agent: Any) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live e-value."""
+    static = _stale_cert_state()
+    return {
+        "available": bool(static.get("available")),
+        "static": static.get("static", {}),
+        "measured": static.get("measured", {}),
+        "live": {"reasoning": _stale_cert_live(agent)},
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+        "open_items": static.get("open_items", []),
+        "error": static.get("error"),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2451,6 +2550,14 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         tool_risk = None
 
+    # Certification (direction 14 / DEP-069..071): the claim is a point
+    # estimate with no n and no threshold, the read path has no age and no pin,
+    # and no module in the loop joins the cache to the calibrator.
+    try:
+        stale_cert = _stale_cert_state_for(agent)
+    except Exception:
+        stale_cert = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2653,6 +2760,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "calibrator_window": calibrator_window,
         "tool_surface": tool_surface,
         "tool_risk": tool_risk,
+        "stale_cert": stale_cert,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,

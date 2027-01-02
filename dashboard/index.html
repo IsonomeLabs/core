@@ -2675,6 +2675,57 @@
     </div>
     <div class="fleet-note" id="tr-note"></div>
   </div>
+  <!-- Certification · age is not the predicate (direction 14 / DEP-069..071) -->
+  <div class="panel panel-wide" id="sc-panel">
+    <div class="panel-title">CERTIFICATION &middot; AGE IS NOT THE PREDICATE
+      <span class="desc-badge" id="sc-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="sc-summary">
+      <span title="the manifest CalibrationPipeline.run just wrote (a real artifact, read back from a temp cache)">CLAIM: <strong id="sc-claim">--</strong></span>
+      <span title="does the claim carry its own n? episodes / successes / threshold in the manifest">CLAIM CARRIES N: <strong id="sc-carries">--</strong></span>
+      <span title="where the evidence (episodes, successes, threshold) actually lives">EVIDENCE: <strong id="sc-evidence">--</strong></span>
+      <span title="modules whose source reads manifest[&quot;success_rate&quot;] — the only reader of the claim">CLAIM READERS: <strong id="sc-claimreaders">--</strong></span>
+      <span title="modules that read sim_metrics outside the writer and exporter">EVIDENCE READERS: <strong id="sc-evidreaders">--</strong></span>
+      <span title="any age/measured_at field on the snapshot (meta + manifest)">AGE FIELD: <strong id="sc-age">--</strong></span>
+      <span title="fields in meta or manifest whose name could hold an owner/pin/expiry/review">OWNER FIELDS: <strong id="sc-ownerfields">--</strong></span>
+      <span title="wall time of the one real calibration the claim was read from">WRITE: <strong id="sc-write">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="sc-summary2">
+      <span title="the monitor direction 14's gate requires: mixture e-process, threshold 1/alpha, alternatives as the mixture grid">MONITOR: <strong id="sc-monitor">--</strong></span>
+      <span title="modules under isonome/ that implement any identifier of an e-process / anytime-valid monitor">IN SOURCE: <strong id="sc-impl">--</strong></span>
+      <span title="null ever-alarm rate of the e-process at the claim's point estimate and at the contract threshold, over 1000 x 2000 streams at alpha 0.05">NULL EVER-ALARM: <strong id="sc-null">--</strong></span>
+      <span title="a one-sided z-test at 0.05 re-run after every outcome — the trap">REPEATED Z-TEST: <strong id="sc-fixed">--</strong></span>
+      <span title="median outcomes to alarm at 0.97 / 0.95 / 0.90 / 0.85 / 0.70, testing the contract threshold 0.99">DELAY (CONTRACT): <strong id="sc-delayk">--</strong></span>
+      <span title="same drift points but testing the reported point estimate 0.994">DELAY (POINT): <strong id="sc-delayc">--</strong></span>
+      <span title="a rolling-mean comparator over the calibrator's 200-outcome window, alarm at mean below p0 - 0.05">WINDOW FLOOR: <strong id="sc-window">--</strong></span>
+      <span title="CalibrationCache.get signature and the `cache lookup` options: is there a now/max_age, a --max-age, a --json?">PIN CHANNEL: <strong id="sc-pin">--</strong></span>
+      <span title="cache.put / cache.get call sites inside the modules that import the cache, and loop modules with cache access">ENTRY POINTS: <strong id="sc-sites">--</strong></span>
+      <span title="modules importing both the praxis cache and the calibrator — the join that does not exist">JOIN: <strong id="sc-joint">--</strong></span>
+      <span title="the live reasoning calibrator's outcome stream read as a claim's evidence: log10 of the e-value at the contract threshold">LIVE e (0.99): <strong id="sc-live">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="sc-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="sc-warning" style="display:none;"></div>
+    <div class="credit-flags" id="sc-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="sc-table">
+        <thead id="sc-thead"></thead>
+        <tbody id="sc-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="sc-dtable">
+        <thead id="sc-dhead"></thead>
+        <tbody id="sc-dbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="sc-contract-table">
+        <thead id="sc-contract-thead"></thead>
+        <tbody id="sc-contract-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="sc-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3222,6 +3273,7 @@ function render(state) {
   renderCalibratorWindow(state);
   renderToolSurface(state);
   renderToolRisk(state);
+  renderStaleCert(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -6866,6 +6918,277 @@ function renderToolRisk(state) {
     "read-only ≤ TRIVIAL, confidence kept as a floor. Annotations read by: " +
     (outside.length ? outside.join(", ") : "no module outside praxis/tools.py yet") + ". " +
     "Open follow-ups reported, not failed: " + (openItems.length ? openItems.join(" · ") : "none") + ".";
+}
+
+function renderStaleCert(state) {
+  const sc = state && state.stale_cert;
+  const badge = document.getElementById("sc-badge");
+  const warn = document.getElementById("sc-warning");
+  const flagsEl = document.getElementById("sc-flags");
+  const note = document.getElementById("sc-note");
+  const thead = document.getElementById("sc-thead");
+  const tbody = document.getElementById("sc-tbody");
+  const dhead = document.getElementById("sc-dhead");
+  const dbody = document.getElementById("sc-dbody");
+  const cthead = document.getElementById("sc-contract-thead");
+  const ctbody = document.getElementById("sc-contract-tbody");
+  const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const ids = ["sc-claim", "sc-carries", "sc-evidence", "sc-claimreaders", "sc-evidreaders",
+               "sc-age", "sc-ownerfields", "sc-write", "sc-monitor", "sc-impl", "sc-null",
+               "sc-fixed", "sc-delayk", "sc-delayc", "sc-window", "sc-pin", "sc-sites",
+               "sc-joint", "sc-live", "sc-contract"];
+  const zero = () => {
+    ids.forEach((id) => put(id, "--"));
+  };
+
+  if (!sc || !sc.available) {
+    badge.textContent = sc ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    warn.textContent = "";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = ""; tbody.innerHTML = "";
+    dhead.innerHTML = ""; dbody.innerHTML = "";
+    cthead.innerHTML = ""; ctbody.innerHTML = "";
+    note.textContent = sc
+      ? "isonome/praxis/calibration/pipeline.py, calibration_cache.py and cli.py must exist at this root."
+      : "No stale_cert block in this tick.";
+    return;
+  }
+
+  const st = sc.static || {};
+  const c = st.claim || {};
+  const mon = st.monitor || {};
+  const own = st.owner || {};
+  const m = sc.measured || {};
+  const flags = sc.flags || {};
+  const contract = sc.contract || {};
+  const pin = own.pin || {};
+  const report = own.report || {};
+  const refresh = own.refresh || {};
+  const joint = own.joint || {};
+  const cf = c.claim_fields || {};
+
+  put("sc-claim", "certified " + String(cf.certified) + " \u00b7 success_rate " +
+      String(cf.success_rate) + " \u00b7 " + String(cf.iterations) + " iteration(s)");
+  put("sc-carries", c.claim_carries_episodes
+      ? "yes \u00b7 episodes/successes/threshold in the manifest"
+      : "no \u00b7 episodes/successes/threshold absent from the manifest");
+  put("sc-evidence", (c.evidence_location || "?") + ": episodes " +
+      String(c.evidence_episodes) + " \u00b7 successes " + String(c.evidence_successes) +
+      " \u00b7 threshold " + String(c.evidence_threshold));
+  const cr = c.claim_readers || [];
+  put("sc-claimreaders", cr.length ? cr.join(", ") : "0 readers");
+  const er = c.evidence_readers || [];
+  put("sc-evidreaders", er.length ? er.join(", ") : "0 readers");
+  put("sc-age", (c.snapshot_has_age_field ? "present" : "none") +
+      " \u00b7 meta.created_at " + (c.meta_created_at_present ? "present, dropped by the read path" : "absent"));
+  const ownf = c.owner_field_matches || [];
+  put("sc-ownerfields", ownf.length ? ownf.join(", ") : "0 in meta + manifest");
+  put("sc-write", (c.write_s === undefined ? "--" : String(c.write_s) + " s") +
+      " \u00b7 one real run, " + String(c.config_episodes) + " episodes, threshold " +
+      String(c.config_threshold));
+
+  put("sc-monitor", "\u03b1 " + String(mon.alpha) + " \u00b7 threshold e " +
+      String(mon.threshold_e) + " \u00b7 " + (mon.alternative_grid || []).length +
+      " alternatives \u00b7 horizon " + String(mon.horizon) + " \u00b7 p0 " +
+      String(mon.p0_claim) + " / " + String(mon.p0_contract));
+  const impl = mon.definitions_in_source || [];
+  put("sc-impl", impl.length ? impl.join(", ") : "0 identifiers (no monitor in isonome/)");
+
+  const nc = m.null_claim || {};
+  const nk = m.null_contract || {};
+  put("sc-null", (nc.ever_alarm_rate === undefined ? "--" : Number(nc.ever_alarm_rate).toFixed(3)) +
+      " (claim p0) \u00b7 " +
+      (nk.ever_alarm_rate === undefined ? "--" : Number(nk.ever_alarm_rate).toFixed(3)) +
+      " (contract p0) at \u03b1 " + String(mon.alpha));
+  const fx = m.repeated_fixed_test || {};
+  put("sc-fixed", (fx.ever_alarm_rate === undefined ? "--" : Number(fx.ever_alarm_rate).toFixed(3)) +
+      " ever-alarm \u00b7 " +
+      (fx.single_final_test_rate === undefined ? "--" : Number(fx.single_final_test_rate).toFixed(3)) +
+      " if tested once at the end");
+
+  const dk = m.delay_contract_p0 || {};
+  const dc = m.delay_claim_p0 || {};
+  const order = ["0.97", "0.95", "0.90", "0.85", "0.70"];
+  const meds = (tbl) => order.map((k) => (tbl[k] && tbl[k].e_median !== null && tbl[k].e_median !== undefined)
+      ? String(tbl[k].e_median) : "--").join(" / ");
+  put("sc-delayk", meds(dk) + " outcomes");
+  put("sc-delayc", meds(dc) + " outcomes");
+  const wk = dk["0.97"] || {};
+  put("sc-window", "floor " + String(mon.window || 200) + " \u00b7 at 0.97 alarm rate " +
+      (wk.window_alarm_rate === undefined ? "--" : String(wk.window_alarm_rate)) +
+      " \u00b7 median " + (wk.window_median === undefined ? "--" : String(wk.window_median)));
+
+  put("sc-pin", "get(" + (pin.get_signature || []).join(",") + ") \u00b7 now/max_age " +
+      (pin.get_accepts_now_or_max_age ? "yes" : "no") + " \u00b7 --max-age " +
+      (pin.lookup_has_max_age ? "yes" : "no") + " \u00b7 --json " +
+      (pin.lookup_has_json_flag ? "yes" : "no") + " \u00b7 refusal mentions age " +
+      (pin.lookup_refusal_mentions_age ? "yes" : "no"));
+  put("sc-sites", String(refresh.put_call_site_count) + " put \u00b7 " +
+      (report.get_call_sites || []).length + " get \u00b7 " +
+      (refresh.loop_modules_with_cache_access || []).length + " loop module(s) with cache access");
+  put("sc-joint", String(joint.modules_importing_both_count === undefined ? "--" : joint.modules_importing_both_count) +
+      " module(s) import cache + calibrator");
+
+  const liveR = (sc.live || {}).reasoning;
+  if (liveR && liveR.log10_e_contract !== undefined) {
+    put("sc-live", "log10 e " + String(liveR.log10_e_contract) + " \u00b7 " +
+        (liveR.alarm_contract ? "ALARM" : "no alarm") + " \u00b7 " +
+        String(liveR.window_n) + " outcomes, " + String(liveR.window_successes) + " ok \u00b7 claim " +
+        (liveR.claim_attached ? "attached" : "not attached") +
+        (liveR.age_s === null || liveR.age_s === undefined ? ", no age" : ", age " + String(liveR.age_s) + " s"));
+  } else if (liveR === null || liveR === undefined) {
+    put("sc-live", "-- (no reasoning calibrator)");
+  } else {
+    put("sc-live", "-- (no outcomes yet)");
+  }
+  put("sc-contract", (sc.contract_held || 0) + "/" + (sc.contract_total || 0));
+
+  const openItems = sc.open_items || [];
+  const anyOpen = !!(flags.dep069 || flags.dep070 || flags.dep071);
+  if (flags.dep069 || flags.dep070 || flags.dep071) {
+    badge.textContent = "OPEN \u00b7 AGE IS NOT THE PREDICATE";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = "CLOSED \u00b7 MONITOR, AGE AND EVIDENCE PRESENT";
+    badge.className = "desc-badge";
+  }
+
+  flagsEl.innerHTML =
+    '<span class="credit-flag ' + (flags.dep069 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (flags.dep069 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") +
+      "DEP-069 \u00b7 NO MONITOR, NO JOIN</span>" +
+    '<span class="credit-flag ' + (flags.dep070 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (flags.dep070 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") +
+      "DEP-070 \u00b7 NO AGE, NO PIN CHANNEL</span>" +
+    '<span class="credit-flag ' + (flags.dep071 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+      (flags.dep071 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") +
+      "DEP-071 \u00b7 THE CLAIM CARRIES NO EVIDENCE</span>" +
+    '<span class="credit-flag credit-flag-active">' + openItems.length + " FOLLOW-UPS: " +
+      escapeHtml(openItems.join(" \u00b7 ")) + "</span>";
+
+  // ── table 1: which side holds which field ──
+  thead.innerHTML = "<tr>" +
+    '<th title="a field of the claim or of its evidence">field</th>' +
+    '<th title="the manifest the pipeline wrote — this is the claim a reader sees">claim (manifest)</th>' +
+    '<th title="sim_metrics.validation — the evidence behind the point estimate">evidence (sim_metrics.validation)</th>' +
+    "</tr>";
+  const evHas = (k) => (c.evidence_keys || []).indexOf(k) >= 0;
+  const rows = [
+    { f: "certified", claim: String(cf.certified), ev: evHas("certified") ? "yes" : "\u2014" },
+    { f: "success_rate", claim: String(cf.success_rate), ev: evHas("success_rate") ? String(cf.success_rate) : "\u2014" },
+    { f: "iterations", claim: String(cf.iterations), ev: evHas("iterations") ? "yes" : "\u2014" },
+    { f: "episodes", claim: "\u2014", ev: c.evidence_episodes === undefined ? "\u2014" : String(c.evidence_episodes) },
+    { f: "successes", claim: "\u2014", ev: c.evidence_successes === undefined ? "\u2014" : String(c.evidence_successes) },
+    { f: "threshold", claim: "\u2014", ev: c.evidence_threshold === undefined ? "\u2014" : String(c.evidence_threshold) },
+    { f: "measured_at", claim: "\u2014", ev: "\u2014" },
+  ];
+  tbody.innerHTML = rows.map(function(r) {
+    const miss = r.claim === "\u2014";
+    return "<tr>" +
+      "<td><strong>" + escapeHtml(r.f) + "</strong></td>" +
+      '<td class="' + (miss ? "credit-bad" : "credit-ok") + '">' + escapeHtml(r.claim) + "</td>" +
+      '<td class="' + (r.ev === "\u2014" ? "credit-bad" : "credit-ok") + '">' + escapeHtml(r.ev) + "</td>" +
+      "</tr>";
+  }).join("");
+
+  // ── table 2: delay to alarm, point vs contract, e-process vs window ──
+  dhead.innerHTML = "<tr>" +
+    '<th title="the live success rate of the stream (H0 is p >= threshold)">drift p</th>' +
+    '<th title="median outcomes to alarm testing the reported point estimate 0.994">e median \u00b7 point 0.994</th>' +
+    '<th title="median outcomes to alarm testing the contract threshold 0.99">e median \u00b7 contract 0.99</th>' +
+    '<th title="rolling 200-outcome mean below p0 - 0.05, same stream">window median</th>' +
+    '<th title="fraction of streams the window comparator even alarms on">window alarm rate</th>' +
+    "</tr>";
+  dbody.innerHTML = order.map(function(k) {
+    const a = dc[k] || {};
+    const b = dk[k] || {};
+    return "<tr>" +
+      "<td><strong>" + escapeHtml(k) + "</strong></td>" +
+      '<td class="credit-dim">' + escapeHtml(a.e_median === null || a.e_median === undefined ? "\u2014" : String(a.e_median)) + "</td>" +
+      '<td class="credit-ok">' + escapeHtml(b.e_median === null || b.e_median === undefined ? "\u2014" : String(b.e_median)) + "</td>" +
+      '<td class="credit-dim">' + escapeHtml(b.window_median === null || b.window_median === undefined ? "\u2014" : String(b.window_median)) + "</td>" +
+      '<td class="credit-dim">' + escapeHtml(b.window_alarm_rate === undefined ? "\u2014" : String(b.window_alarm_rate)) + "</td>" +
+      "</tr>";
+  }).join("");
+
+  // ── table 3: contract ──
+  const labels = {
+    claim_is_a_point_estimate_without_n: "CLAIM \u00b7 the manifest says certified + success_rate; no episodes, successes, threshold or measured_at",
+    evidence_lives_in_sim_metrics_validation: "EVIDENCE \u00b7 episodes/successes/threshold are in sim_metrics.validation; its only reader is the unwired unified cache",
+    entry_points_are_two_put_one_get: "ENTRY POINTS \u00b7 2 put sites (cli, pipeline), 1 get site (cli) \u2014 the issuer writes, the reader reads",
+    loop_never_touches_the_cache: "LOOP \u00b7 0 loop modules import the cache \u2014 no tick can read or refresh a claim",
+    monitor_is_anytime_valid_not_repeated: "MONITOR \u00b7 mixture e-process null ever-alarm \u2264 \u03b1 at both p0s; a repeated fixed z-test fires on 0.415 of stable streams",
+    delay_orders_point_before_contract_and_e_before_window: "DELAY \u00b7 the point test alarms before the contract, the e-process before the window, at every drift",
+    no_pin_field_no_age_no_owner: "PIN \u00b7 no owner field, no age in the payload, no now/max_age, no --max-age/--json; meta.created_at exists and is dropped",
+  };
+  const keys = Object.keys(contract);
+  cthead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the real pipeline write, the measured monitor and the source read">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    ctbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    ctbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + measured</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const warnings = [];
+  const failed = keys.filter((k) => !contract[k]);
+  if (failed.length) {
+    warnings.push("STALE CERTIFICATION CONTRACT: " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") + ".");
+  }
+  if (sc.error) warnings.push("MEASURE FAILED: " + sc.error);
+  if (flags.dep069 || flags.dep070 || flags.dep071) {
+    const ev = m.disagreement || {};
+    warnings.push("DIRECTION 14 OPEN: " +
+      (flags.dep071 ? "the claim the pipeline writes (certified " + String(cf.certified) +
+        ", success_rate " + String(cf.success_rate) + ") carries no episodes, successes or threshold \u2014 they are in " +
+        (c.evidence_location || "?") + " and read only by " + ((c.evidence_readers || []).join(", ") || "nobody") + ". " : "") +
+      (flags.dep070 ? "the read path has no age and no pin: get(" + (pin.get_signature || []).join(",") +
+        ") takes no now/max_age, the payload has no age_s, no meta+manifest field can hold an owner, and `cache lookup` has no --max-age or --json. " : "") +
+      (flags.dep069 ? "no anytime-valid monitor exists in isonome/ (0 identifiers) and " +
+        String(joint.modules_importing_both_count) + " module(s) import both the cache and the calibrator. " : "") +
+      "Meanwhile the calibrator's 200-outcome window reads " +
+      (ev.window_accuracy === undefined ? "?" : String(ev.window_accuracy)) +
+      " against a claim of " + String(mon.p0_claim) + " \u2014 gap " +
+      (ev.gap_vs_reference_claim === undefined ? "?" : String(ev.gap_vs_reference_claim)) +
+      ", snapshot unchanged.");
+  }
+  if (anyOpen) {
+    // the badge already names the state; the warning carries the numbers
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  note.textContent = "Static twin of examples/stale_cert_probe.py cells A\u2013D, re-derived: a real " +
+    "CalibrationPipeline.run writes an artifact to a temp cache and the panel reads back the manifest " +
+    "it wrote (" + String(c.config_episodes) + " episodes, threshold " + String(c.config_threshold) +
+    ", " + String(c.write_s) + " s) \u2014 the claim is a point estimate whose n, successes and threshold " +
+    "live in sim_metrics.validation. The monitor is re-measured: mixture e-process over " +
+    (mon.alternative_grid || []).join("/") + " at \u03b1 " + String(mon.alpha) + ", null ever-alarm " +
+    (nc.ever_alarm_rate === undefined ? "?" : String(nc.ever_alarm_rate)) + " (point 0.994) / " +
+    (nk.ever_alarm_rate === undefined ? "?" : String(nk.ever_alarm_rate)) + " (contract 0.99) over " +
+    String(mon.null_runs) + "\u00d7" + String(mon.horizon) + " streams; a repeated z-test on 0.415. " +
+    "Direction 14's answer: issuer owns claim + expiry, verifier owns refusal as a read-path predicate " +
+    "(age_s / E_t), refresh is issuer-only. Open follow-ups reported, not failed: " +
+    (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
 function renderArbitration(state) {
