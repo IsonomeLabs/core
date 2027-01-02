@@ -862,7 +862,7 @@ through the real reasoning engine.
 - **Measurement row**: `DELETE DB @ 0.9` `HIGH · tool execute · annotated
   destructive → OK`; `POLICY` `destructive ≥ HIGH · read-only ≤ TRIVIAL`;
   `UNDER · CONFIDENCE` `0` (of 7 confidences); `OVER · HYPOTHESES` `0`;
-  `LIVE PRAXIS` `7 tools · 1 destructive · 1 annotated action(s) · 0 under`;
+  `LIVE PRAXIS` `7 tools · 1 destructive · 0 annotated action(s) · 0 under`;
   `CONTRACT` `5/5`.
 - **Confidence table**: "delete the database" routed through
   `RecursiveReasoningEngine._compose_actions` → `ActionOrchestrator`
