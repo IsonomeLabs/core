@@ -151,6 +151,7 @@ class PraxisPillar(BasePillar):
             max_parallel=self._max_parallel,
             default_retry_policy=self._default_retry,
             confidence_calibrator=self._confidence_calibrator,
+            tool_catalog=self._tool_catalog,
         )
         # Wire delegation gate if provided or if calibrator is available
         if self._delegation_gate is not None:

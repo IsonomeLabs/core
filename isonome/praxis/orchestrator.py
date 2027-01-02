@@ -38,7 +38,7 @@ from isonome.praxis.dispatch import (
     ToolDispatcher,
     UnknownToolError,
 )
-from isonome.praxis.tools import ToolCatalog
+from isonome.praxis.tools import ToolAnnotations, ToolCatalog, default_tool_catalog
 from isonome.types import TensionID
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,48 @@ class ActionRisk(Enum):
     MODERATE = 2  # Notable effects, somewhat reversible (e.g., modify config)
     HIGH = 3      # Significant effects, hard to reverse (e.g., deploy code)
     CRITICAL = 4  # Irreversible, catastrophic if wrong (e.g., delete database)
+
+
+#: The two bounds DEP-064 reads off a tool's declaration.
+DESTRUCTIVE_RISK_FLOOR = ActionRisk.HIGH
+READ_ONLY_RISK_CEILING = ActionRisk.TRIVIAL
+
+
+def derive_action_risk(
+    confidence_risk: ActionRisk,
+    annotations: ToolAnnotations | None,
+) -> ActionRisk:
+    """Bound a plan's risk by the tool's declared annotations (DEP-064).
+
+    The planner sets ``risk`` from the node's confidence alone, so "delete
+    the database" at confidence 0.9 arrives as ``low`` and the destructive
+    catch-all ``execute`` was imported as ``ActionRisk.LOW``. This reads the
+    declaration (``praxis/tools.py``) and bounds that estimate:
+
+    ==================  =====================================================
+    declaration         result
+    ==================  =====================================================
+    ``destructive``     at least ``HIGH`` (the confidence risk stays a floor)
+    ``read_only``       ``TRIVIAL`` — the call changes nothing, so a confident
+                        plan is not a reason to classify it higher
+    neither (mutating)  unchanged — the declaration says nothing about degree
+    ``None``            unchanged — no declaration, no bound
+    ==================  =====================================================
+
+    A declaration that is both ``destructive`` and ``read_only`` is a
+    contradiction and is resolved conservatively: destructive wins.  An
+    annotated tool never loses its confidence floor (``max``), and no
+    annotation can produce ``CRITICAL`` — that class stays a human judgement.
+    """
+    if annotations is None:
+        return confidence_risk
+    if annotations.destructive:
+        if confidence_risk.value < DESTRUCTIVE_RISK_FLOOR.value:
+            return DESTRUCTIVE_RISK_FLOOR
+        return confidence_risk
+    if annotations.read_only:
+        return READ_ONLY_RISK_CEILING
+    return confidence_risk
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +285,7 @@ class ActionOrchestrator:
         default_retry_policy: RetryPolicy | None = None,
         engine: Any = None,  # EquilibriumEngine — optional for standalone use
         confidence_calibrator: Any = None,  # ConfidenceCalibrator for calibrated safety gating
+        tool_catalog: ToolCatalog | None = None,
     ):
         """Initialize the action orchestrator.
 
@@ -250,6 +293,10 @@ class ActionOrchestrator:
             max_parallel: Hard cap on concurrent executions.
             default_retry_policy: Fallback retry policy for actions without one.
             engine: EquilibriumEngine for tension-driven modulation.
+            tool_catalog: Optional ``ToolCatalog`` of declarations.  Read at
+                plan import to bound each action's risk by its tool's
+                annotations (DEP-064).  Defaults to the seven names
+                ``_infer_tool`` can emit (see ``isonome.praxis.tools``).
         """
         self._actions: dict[UUID, Action] = {}
         self._states: dict[UUID, ActionState] = {}
@@ -260,6 +307,7 @@ class ActionOrchestrator:
         self._default_retry = default_retry_policy or RetryPolicy()
         self._engine = engine
         self._confidence_calibrator = confidence_calibrator
+        self._tool_catalog: ToolCatalog | None = tool_catalog
         self._delegation_gate: DelegationGate | None = None
 
         # Statistics
@@ -272,6 +320,20 @@ class ActionOrchestrator:
 
         # Execution log for mneme export
         self._execution_log: list[dict[str, Any]] = []
+
+    # ── Tool declarations ──────────────────────────────────────
+
+    @property
+    def tool_catalog(self) -> ToolCatalog:
+        """The declarations plan import reads annotations from (DEP-064).
+
+        Built lazily on first use from the seven default names; pass
+        ``tool_catalog=`` to the constructor to supply your own.  A
+        declaration is static, so the catalog is not serialized.
+        """
+        if self._tool_catalog is None:
+            self._tool_catalog = default_tool_catalog()
+        return self._tool_catalog
 
     # ── Calibrator ─────────────────────────────────────────────
     
@@ -789,6 +851,9 @@ class ActionOrchestrator:
     def import_from_cognition(
         self,
         tasks: Sequence[dict[str, Any]],
+        *,
+        catalog: ToolCatalog | None = None,
+        derive_risk: bool = True,
     ) -> list[UUID]:
         """Convert cognition plan items into executable actions.
 
@@ -799,8 +864,19 @@ class ActionOrchestrator:
         This is the νοῦς → πρᾶξις pipeline entry point. The cognition
         pillar plans work; Praxis executes it.
 
+        The task's ``risk`` is the planner's confidence estimate.  When
+        ``derive_risk`` is true (the default), each action's risk is then
+        bounded by its tool's declared annotations (DEP-064,
+        ``derive_action_risk``) — a ``destructive`` tool imports at ≥ HIGH and
+        a ``read_only`` tool at TRIVIAL.  A name the catalog does not declare
+        keeps the planner's estimate unchanged.
+
         Args:
             tasks: Sequence of task specifications from cognition.
+            catalog: Declarations to read annotations from.  Defaults to this
+                orchestrator's ``tool_catalog`` (the seven default names).
+            derive_risk: Set False to import the planner's estimate verbatim
+                (bit-identical pre-DEP-064 behaviour).
 
         Returns:
             List of registered action UUIDs.
@@ -808,17 +884,23 @@ class ActionOrchestrator:
         # Build a mapping for resolving string dependency refs
         id_map: dict[str, UUID] = {}
         actions: list[Action] = []
+        specs = catalog if catalog is not None else self.tool_catalog
 
         for task in tasks:
+            tool_name = task.get("tool_name", "unknown")
             risk_str = task.get("risk", "low").upper()
             try:
                 risk = ActionRisk[risk_str]
             except KeyError:
                 risk = ActionRisk.LOW
+            if derive_risk:
+                spec = specs.get(tool_name)
+                if spec is not None:
+                    risk = derive_action_risk(risk, spec.annotations)
 
             action = Action(
                 description=task["description"],
-                tool_name=task.get("tool_name", "unknown"),
+                tool_name=tool_name,
                 params=task.get("params", {}),
                 risk=risk,
                 preconditions=tuple(task.get("preconditions", ())),

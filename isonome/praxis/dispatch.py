@@ -25,7 +25,8 @@ catalog there is no declaration and nothing to check, so the pre-DEP-068
 
 What is deliberately absent, and stays absent until its own change:
 
-  * no risk derivation (DEP-064) — ``annotations`` are declared, not read;
+  * no risk derivation here (DEP-064) — ``annotations`` are read at plan import
+    by ``orchestrator.derive_action_risk``, not by the dispatcher;
   * no per-tool grant (DEP-065), no LLM tool slots (DEP-066), no
     ``AWAITING_INPUT`` (DEP-067);
   * no ``mcp`` dependency — routing happens in-process.

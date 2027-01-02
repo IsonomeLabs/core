@@ -26,17 +26,17 @@ change:
   * no argument validation here (DEP-068) — ``input_schema`` is generated here
     and enforced in ``dispatch.py`` (``ToolDispatcher.validate``), which reads
     the schema, not ``ToolArgs``;
-  * no risk derivation (DEP-064) — ``annotations`` are declared, not read by
-    ``ActionRisk``; the planner's confidence ladder is untouched;
+  * no risk derivation here (DEP-064) — ``annotations`` are read by
+    ``orchestrator.derive_action_risk`` at plan import (destructive ⇒ ≥ HIGH,
+    read_only ⇒ TRIVIAL); this module only declares them;
   * no ``mcp`` dependency — the wire is 20 lines and not this module's job.
 
 Annotations for the seven default names are a judgement call, recorded so it
 can be argued with: five names (``analyze``, ``fetch``, ``report``, ``search``,
 ``validate``) read and are declared read-only + idempotent; ``write`` mutates
 and is not idempotent; ``execute`` is declared ``destructive`` because it is
-``_infer_tool``'s catch-all — "delete the database" routes to it — so when
-DEP-064 derives risk from annotations, the name every unclassified plan lands
-on is the conservative one.
+``_infer_tool``'s catch-all — "delete the database" routes to it — so the name
+every unclassified plan lands on is the conservative one.
 """
 
 from __future__ import annotations
