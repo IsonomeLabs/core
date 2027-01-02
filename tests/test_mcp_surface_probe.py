@@ -281,7 +281,7 @@ class TestCellCVocabulary:
         assert c["handler_defs_by_name"]["execute"] == ["isonome/safety/sandbox.py:20"]
         assert c["handler_defs_by_name"]["validate"] == [
             "isonome/praxis/calibration/validator.py:71",
-            "isonome/praxis/dispatch.py:359",
+            "isonome/praxis/dispatch.py:360",
         ]
         for name in ("analyze", "fetch", "report", "search", "write"):
             assert c["handler_defs_by_name"][name] == []
@@ -366,15 +366,24 @@ class TestCellFAuthority:
         assert "delete database" in f["risk_classes"][-1]["comment"]
 
     def test_planner_routes_delete_database_from_confidence(self, f):
+        # _compose_actions still writes the confidence literal ...
         r = f["delete_database_route_by_confidence"]
+        assert r["0.9"]["plan_risk"] == "low"
+        assert r["0.3"]["plan_risk"] == "moderate"
+        assert r["0.1"]["plan_risk"] == "high"
+        # ... and import_from_cognition bounds it by the declaration: the
+        # catch-all `execute` is destructive, so every route is >= HIGH
+        # (DEP-064, resolved in iteration-071).
         assert r["0.9"] == {
             "plan_tool_name": "execute",
             "plan_risk": "low",
-            "action_risk": "LOW",
-            "action_risk_value": 1,
+            "action_risk": "HIGH",
+            "action_risk_value": 3,
         }
-        assert r["0.3"]["action_risk"] == "MODERATE"
+        assert r["0.3"]["action_risk"] == "HIGH"
         assert r["0.1"]["action_risk"] == "HIGH"
+        assert f["delete_database_bound_met"] is True
+        assert "annotations" in f["risk_source"]
 
     def test_gate_never_mentions_tool_name(self, f):
         assert f["delegation_tool_name_mentions"] == 0

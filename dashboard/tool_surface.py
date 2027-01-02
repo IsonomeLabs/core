@@ -33,7 +33,8 @@ catalog is unchanged (no declaration, no check).
 Still open, reported as follow-ups rather than failures:
 
   - ``Action`` is still 12 fields with a bare ``tool_name: str`` and no
-    schema field (DEP-064 derives risk from annotations, not yet wired).
+    schema field (DEP-064 bounds risk from annotations at plan import, in
+    orchestrator.derive_action_risk; Action itself still carries no declaration).
 
 ``flags["dep062"]`` / ``flags["dep063"]`` / ``flags["dep068"]`` fire when their
 statements stop holding.  ``flags["p0_only"]`` is the old scope boundary and
@@ -971,7 +972,6 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
         "error": error,
         "flags": flags,
         "open_items": [
-            "DEP-064 · annotations → action risk",
             "DEP-065 · per-tool grant",
             "DEP-066 · LLM tool slots",
             "DEP-067 · AWAITING_INPUT",

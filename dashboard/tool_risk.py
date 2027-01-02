@@ -4,13 +4,20 @@
 ``destructive`` / ``idempotent``).  ``isonome/cognition/reasoning.py`` builds a
 plan and sets ``risk`` from the node's **confidence** — ``< 0.2`` high,
 ``< 0.4`` moderate, otherwise low — and ``ActionOrchestrator.import_from_cognition``
-copies that string into ``Action.risk``.  Nothing reads the declaration.
+copied that string into ``Action.risk``.  Nothing read the declaration.
 
-That is DEP-064: ``ActionRisk.CRITICAL``'s own comment names "delete database",
-yet "delete the database" at confidence 0.9 imports as
+That was DEP-064: ``ActionRisk.CRITICAL``'s own comment names "delete database",
+yet "delete the database" at confidence 0.9 imported as
 
     tool_name = execute          (the catch-all, declared destructive)
     risk      = LOW              (because the planner was confident)
+
+DEP-064 was resolved in iteration-071: ``orchestrator.derive_action_risk``
+bounds the planner's estimate by the declaration at plan import
+(destructive ⇒ ≥ HIGH, read_only ⇒ ≤ TRIVIAL, confidence kept as a floor), and
+``import_from_cognition`` calls it by default.  The panel is kept as the
+observation the fix is read against — a route that drifts back to ``under`` and
+loses its annotation consumer re-opens the flag.
 
 This module is the static twin of ``examples/mcp_surface_probe.py`` cell ``F``
 (``authority_cell``) for the risk half, plus a route table:
@@ -27,8 +34,10 @@ This module is the static twin of ``examples/mcp_surface_probe.py`` cell ``F``
 
 ``flags["dep064"]`` is True while the defect is observable: an annotated
 destructive tool is assigned a risk below HIGH and no module outside the
-declaration reads the annotations.  It is a report, not a failure — the
-contract statements describe the measurement and stay true either way.
+declaration reads the annotations.  ``flags["annotation_consumed"]`` is True
+once a reader exists (post-DEP-064: ``praxis/orchestrator.py``).  It is a
+report, not a failure — the contract statements describe the measurement and
+stay true either way.
 """
 
 from __future__ import annotations
@@ -457,7 +466,8 @@ def _measure() -> dict[str, Any]:
             "annotation_destructive": at_09["destructive"],
             "implied_min": at_09["implied_min"],
             "verdict": at_09["verdict"],
-            "predicted_after_dep064": ">= HIGH",
+            "dep064_bound": ">= HIGH",
+            "bound_met": at_09["verdict"] == "ok",
         },
     }
 

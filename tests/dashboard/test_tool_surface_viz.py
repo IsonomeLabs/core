@@ -426,8 +426,9 @@ class TestContract:
         assert block["flags"]["dep063"] is False
         assert block["flags"]["dep068"] is False
         assert block["flags"]["p0_only"] is False
-        assert block["open_items"][0].startswith("DEP-064")
-        assert len(block["open_items"]) == 4
+        # DEP-064 was resolved in iteration-071 (annotations → risk at import)
+        assert block["open_items"][0].startswith("DEP-065")
+        assert len(block["open_items"]) == 3
 
     def test_a_hand_typed_action_fails_the_scope_statement(self, block):
         measured = json.loads(json.dumps(block["measured"]))
@@ -686,7 +687,7 @@ class TestRender:
         assert "CLEAR \u00b7 DEP-062 \u00b7 SEVEN TOOLS DECLARED" in rendered["flags"]
         assert "CLEAR \u00b7 DEP-063 \u00b7 DISPATCH BY TOOL_NAME" in rendered["flags"]
         assert "CLEAR \u00b7 DEP-068 \u00b7 ARGUMENTS VALIDATED" in rendered["flags"]
-        assert "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 4 FOLLOW-UPS" in rendered["flags"]
+        assert "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 3 FOLLOW-UPS" in rendered["flags"]
         assert rendered["warningDisplay"] == "none"
 
     def test_validation_cell_reads_seven_of_seven(self, rendered):

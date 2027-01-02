@@ -6860,11 +6860,12 @@ function renderToolRisk(state) {
   }
 
   note.textContent = "Static twin of examples/mcp_surface_probe.py cell F (risk half) plus a route through " +
-    "_compose_actions \u2192 ActionOrchestrator.import_from_cognition at seven confidences. " +
+    "_compose_actions → ActionOrchestrator.import_from_cognition at seven confidences. " +
     "The declaration annotates 7 tools (execute destructive); the planner assigns risk from confidence " +
-    "(< 0.2 high, < 0.4 moderate, else low) and no module outside praxis/tools.py reads the annotations. " +
-    "DEP-064 proposes destructive \u2265 HIGH and read-only \u2264 TRIVIAL, with confidence kept as a floor. " +
-    "Open follow-ups reported, not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
+    "(< 0.2 high, < 0.4 moderate, else low). DEP-064 bounds that at plan import: destructive ≥ HIGH, " +
+    "read-only ≤ TRIVIAL, confidence kept as a floor. Annotations read by: " +
+    (outside.length ? outside.join(", ") : "no module outside praxis/tools.py yet") + ". " +
+    "Open follow-ups reported, not failed: " + (openItems.length ? openItems.join(" · ") : "none") + ".";
 }
 
 function renderArbitration(state) {

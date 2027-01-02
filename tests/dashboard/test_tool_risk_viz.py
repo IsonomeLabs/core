@@ -6,11 +6,14 @@ planner rule from source (AST), re-measures the seven tools' annotations and
 routes "delete the database" through the real reasoning engine at seven
 confidences.
 
-  DEP-064  OPEN — the declaration annotates every tool (execute destructive)
-           and nothing outside praxis/tools.py reads the annotations; the
-           planner sets ``risk`` from node.confidence (< 0.2 high, < 0.4
-           moderate, else low), so "delete the database" at confidence 0.9
-           imports as tool_name=execute, risk=LOW.
+  DEP-064  RESOLVED in iteration-071 — the declaration annotates every tool
+           (execute destructive) and the planner still sets ``risk`` from
+           node.confidence (< 0.2 high, < 0.4 moderate, else low), but
+           ``ActionOrchestrator.import_from_cognition`` now bounds that
+           estimate with ``derive_action_risk``: destructive ⇒ ≥ HIGH,
+           read_only ⇒ TRIVIAL. A reader exists outside praxis/tools.py
+           (praxis/orchestrator.py), so ``flags["dep064"]`` is False and
+           ``flags["annotation_consumed"]`` is True.
 """
 
 from __future__ import annotations
@@ -186,13 +189,16 @@ class TestMatchesProbeCellF:
             assert row["action_risk"] == probe["action_risk"]
             assert row["action_risk_value"] == probe["action_risk_value"]
 
-    def test_cell_F_still_reports_the_defect(self, block, probe_cell):
+    def test_cell_F_now_reports_the_bound(self, block, probe_cell):
         probe = probe_cell["delete_database_route_by_confidence"]["0.9"]
         row = block["measured"]["delete_at_0_9"]
-        assert probe["action_risk"] == "LOW"
-        assert row["action_risk"] == "LOW"
+        assert probe["action_risk"] == "HIGH"
+        assert probe["plan_risk"] == "low"
+        assert row["action_risk"] == "HIGH"
         assert row["annotation_destructive"] is True
-        assert row["verdict"] == "under"
+        assert row["verdict"] == "ok"
+        assert row["bound_met"] is True
+        assert probe_cell["delete_database_bound_met"] is True
         assert probe_cell["delegation_tool_name_mentions"] == 0
 
 
@@ -234,10 +240,10 @@ class TestStaticFacts:
             "validate",
         ]
 
-    def test_annotations_have_no_consumer_outside_the_declaration(self, block):
+    def test_annotations_are_read_by_the_orchestrator(self, block):
         consumers = block["static"]["consumers"]
-        assert consumers["modules"] == ["praxis/tools.py"]
-        assert consumers["outside_declaration"] == []
+        assert consumers["modules"] == ["praxis/orchestrator.py", "praxis/tools.py"]
+        assert consumers["outside_declaration"] == ["praxis/orchestrator.py"]
         assert sorted(consumers["hits"]) == [
             "ToolAnnotations",
             "annotations",
@@ -245,8 +251,14 @@ class TestStaticFacts:
             "idempotent",
             "read_only",
         ]
-        # every hit is in the declaration itself
-        assert all(paths == ["praxis/tools.py"] for paths in consumers["hits"].values())
+        # the risk rule reads the two bound flags and the annotation type;
+        # idempotent is still declared but read by nothing
+        for key in ("annotations", "destructive", "read_only", "ToolAnnotations"):
+            assert consumers["hits"][key] == [
+                "praxis/orchestrator.py",
+                "praxis/tools.py",
+            ], key
+        assert consumers["hits"]["idempotent"] == ["praxis/tools.py"]
 
     def test_action_has_no_annotation_field(self, block):
         action = block["static"]["action"]
@@ -287,12 +299,12 @@ class TestMeasured:
             0.1,
         ]
         assert [r["action_risk"] for r in rows] == [
-            "LOW",
-            "LOW",
-            "LOW",
-            "LOW",
-            "MODERATE",
-            "MODERATE",
+            "HIGH",
+            "HIGH",
+            "HIGH",
+            "HIGH",
+            "HIGH",
+            "HIGH",
             "HIGH",
         ]
         assert [r["plan_risk"] for r in rows] == [
@@ -306,21 +318,13 @@ class TestMeasured:
         ]
         assert all(r["plan_tool_name"] == "execute" for r in rows)
         assert all(r["destructive"] is True for r in rows)
-        assert [r["verdict"] for r in rows] == [
-            "under",
-            "under",
-            "under",
-            "under",
-            "under",
-            "under",
-            "ok",
-        ]
+        assert [r["verdict"] for r in rows] == ["ok"] * 7
 
     def test_confidence_probe_counts(self, block):
         assert block["measured"]["verdict_counts"] == {
-            "under": 6,
+            "under": 0,
             "over": 0,
-            "ok": 1,
+            "ok": 7,
         }
 
     def test_hypothesis_probe_covers_seven_tools(self, block):
@@ -335,32 +339,33 @@ class TestMeasured:
             "validate",
             "write",
         ]
-        assert all(r["action_risk"] == "LOW" for r in rows)
-        assert [r["verdict"] for r in rows] == [
-            "over",
-            "ok",
-            "over",
-            "over",
-            "over",
-            "over",
-            "under",
+        assert [r["action_risk"] for r in rows] == [
+            "TRIVIAL",  # fetch  — read_only
+            "LOW",      # write  — mutating, no bound
+            "TRIVIAL",  # analyze
+            "TRIVIAL",  # search
+            "TRIVIAL",  # validate
+            "TRIVIAL",  # report
+            "HIGH",     # execute — destructive
         ]
+        assert [r["verdict"] for r in rows] == ["ok"] * 7
         assert block["measured"]["hypothesis_verdict_counts"] == {
-            "under": 1,
-            "over": 5,
-            "ok": 1,
+            "under": 0,
+            "over": 0,
+            "ok": 7,
         }
 
     def test_delete_at_0_9_exit_question(self, block):
         del09 = block["measured"]["delete_at_0_9"]
         assert del09 == {
             "plan_tool_name": "execute",
-            "action_risk": "LOW",
-            "action_risk_value": 1,
+            "action_risk": "HIGH",
+            "action_risk_value": 3,
             "annotation_destructive": True,
             "implied_min": "HIGH",
-            "verdict": "under",
-            "predicted_after_dep064": ">= HIGH",
+            "verdict": "ok",
+            "dep064_bound": ">= HIGH",
+            "bound_met": True,
         }
 
     def test_measure_is_deterministic(self, block):
@@ -378,9 +383,9 @@ class TestContract:
         assert all(block["contract"].values())
         assert block["contract_held"] == block["contract_total"] == 5
 
-    def test_flags_report_dep_064_open(self, block):
-        assert block["flags"]["dep064"] is True
-        assert block["flags"]["annotation_consumed"] is False
+    def test_flags_report_dep_064_closed(self, block):
+        assert block["flags"]["dep064"] is False
+        assert block["flags"]["annotation_consumed"] is True
 
     def test_open_items_are_the_remaining_mcp_follow_ups(self, block):
         assert len(block["open_items"]) == 3
@@ -459,8 +464,8 @@ class TestServerWiring:
         tr = state["tool_risk"]
         assert tr["available"] is True
         assert tr["contract_held"] == tr["contract_total"] == 5
-        assert tr["flags"]["dep064"] is True
-        assert tr["flags"]["annotation_consumed"] is False
+        assert tr["flags"]["dep064"] is False
+        assert tr["flags"]["annotation_consumed"] is True
         assert len(tr["open_items"]) == 3
 
     def test_static_block_is_cached(self):
@@ -567,9 +572,9 @@ def rendered(tmp_path_factory, block):
 
 @pytest.mark.skipif(not _node_available(), reason="node is not installed")
 class TestRender:
-    def test_badge_reads_open_dep_064(self, rendered):
-        assert rendered["badge"] == "OPEN \u00b7 RISK FROM CONFIDENCE"
-        assert rendered["badgeClass"] == "desc-badge desc-over"
+    def test_badge_reads_dep_064_closed(self, rendered):
+        assert rendered["badge"] == "CLOSED \u00b7 ANNOTATION DERIVED"
+        assert rendered["badgeClass"] == "desc-badge"
 
     def test_static_cells_render(self, rendered):
         assert (
@@ -585,20 +590,20 @@ class TestRender:
             rendered["anns"]
             == "7 tools \u00b7 5 read-only \u00b7 1 mutating \u00b7 1 destructive (execute)"
         )
-        assert rendered["consumers"] == "0 outside declaration (praxis/tools.py)"
+        assert rendered["consumers"] == "praxis/orchestrator.py"
         assert rendered["action"] == "12 fields \u00b7 annotation field absent"
 
     def test_route_cells_render(self, rendered):
         assert (
             rendered["del09"]
-            == "LOW \u00b7 tool execute \u00b7 annotated destructive \u2192 UNDER"
+            == "HIGH \u00b7 tool execute \u00b7 annotated destructive \u2192 OK"
         )
         assert (
             rendered["policy"]
             == "destructive \u2265 HIGH \u00b7 read-only \u2264 TRIVIAL"
         )
-        assert rendered["under"] == "6"
-        assert rendered["over"] == "5"
+        assert rendered["under"] == "0"
+        assert rendered["over"] == "0"
         assert rendered["contract"] == "5/5"
 
     def test_live_cell_reads_the_pillar(self, rendered):
@@ -607,23 +612,25 @@ class TestRender:
             == "7 tools \u00b7 1 destructive \u00b7 0 annotated action(s) \u00b7 0 under"
         )
 
-    def test_flags_name_dep_064_open(self, rendered):
+    def test_flags_name_dep_064_clear(self, rendered):
         assert (
-            "OPEN \u00b7 DEP-064 \u00b7 RISK FROM CONFIDENCE, NOT THE TOOL"
+            "CLEAR \u00b7 DEP-064 \u00b7 RISK FROM CONFIDENCE, NOT THE TOOL"
             in rendered["flags"]
         )
-        assert "UNREAD \u00b7 ANNOTATIONS HAVE NO CONSUMER" in rendered["flags"]
+        assert "CLEAR \u00b7 ANNOTATIONS HAVE NO CONSUMER" in rendered["flags"]
         assert "3 FOLLOW-UPS" in rendered["flags"]
-        assert rendered["warningDisplay"] == "block"
-        assert "DEP-064 OPEN: 6 of 7 confidence routes" in rendered["warning"]
-        assert "'delete the database' at confidence 0.9 is LOW" in rendered["warning"]
+        assert rendered["warningDisplay"] == "none"
+        assert rendered["warning"] == ""
+        assert "praxis/orchestrator.py" in rendered["note"]
+        assert "DEP-064 bounds that at plan import" in rendered["note"]
 
     def test_confidence_table_has_seven_rows(self, rendered):
         assert rendered["tbody"].count("<tr>") == 7
-        assert rendered["tbody"].count("UNDER") == 6
+        assert rendered["tbody"].count("UNDER") == 0
         assert (
-            rendered["tbody"].count("credit-bad") == 19
-        )  # 6 action + 7 destructive + 6 UNDER
+            rendered["tbody"].count("credit-bad") == 7
+        )  # 7 destructive cells only; no under route left
+        assert rendered["tbody"].count("credit-ok") == 7  # 7 action-risk cells
         assert ">0.9<" in rendered["tbody"]
         assert "<strong>execute</strong>" in rendered["tbody"]
 
@@ -631,9 +638,9 @@ class TestRender:
         assert rendered["htbody"].count("<tr>") == 7
         assert "\u2264 TRIVIAL" in rendered["htbody"]
         assert "delete the database" in rendered["htbody"]
-        assert rendered["htbody"].count("OVER") == 5
-        assert rendered["htbody"].count("UNDER") == 1
-        assert rendered["htbody"].count("OK") == 1
+        assert rendered["htbody"].count("OVER") == 0
+        assert rendered["htbody"].count("UNDER") == 0
+        assert rendered["htbody"].count("OK") == 7
 
     def test_contract_table_has_five_passing_rows(self, rendered):
         assert rendered["ctbody"].count("<tr>") == 5

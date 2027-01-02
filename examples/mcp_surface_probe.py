@@ -900,7 +900,12 @@ def authority_cell() -> dict[str, Any]:
         "distinct_decisions_moderate": len(set(decisions.values())),
         "low_risk_decisions": low,
         "distinct_decisions_low": len(set(low.values())),
-        "risk_source": "Action.risk (manual or reasoning confidence), not the tool",
+        "risk_source": "Action.risk (planner confidence), bounded by the tool's "
+        "declared annotations at import (DEP-064, derive_action_risk)",
+        "delete_database_bound_met": all(
+            row["action_risk_value"] >= ActionRisk.HIGH.value
+            for row in route.values()
+        ),
     }
 
 
