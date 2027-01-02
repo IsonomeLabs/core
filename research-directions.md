@@ -46,6 +46,14 @@ with findings written to /root/isonome-framework/research/<slug>.md.
     period is work + sleep, nothing counts the slip, the interpolated stream is
     1 of 400 executed, there is no rate bound, and the watchdog has no caller.
 
+16. ~~Who owns the frames the policy saw?~~ — researched 2027-01-02, see
+    Completed Research entry 16 below (DEP-077, DEP-078, DEP-079). Paired with
+    architecture-gaps §9: the policy keeps no history, the only observation
+    retention is the discrepancy buffer (depth 10, aliasing the live frame), an
+    "inference context" is one attribute and N model loads serialized on the
+    event loop, and a 200 Hz world state has no object and no reachable rate
+    (the loop's ceiling is its tick period).
+
 No open directions remain.
 
 ## Completed Research (continued)
@@ -417,6 +425,40 @@ No open directions remain.
   sources (Liu & Layland 1973; Cervin et al. 2004 jitter margin; Schwarzmann &
   Käser 2025; ACT/Diffusion Policy/RTC 2506.07339/RRTC 2612.44153; ROS 2
   executors 2408.08440; ISO 13849-1 / 13850 / 10218-1 / TS 15066).
+
+### 16. Who Owns the Frames the Policy Saw? — 2027-01-02
+- **Findings**: research/vla-inference-contexts.md
+- **Probe**: examples/vla_context_probe.py (3 cells A–C, read-only, ~3.9 s) · 21 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Registers**: DEP-077, DEP-078, DEP-079
+- **Summary**: architecture-gaps §9 claims N inference contexts (one per agent),
+  observation ring buffers (size 10) and a shared world state (lock-free dict @
+  200 Hz). Measured: `JEPALayer` keeps **no history** (`jepa_history_attrs []`,
+  14 ticks → 14 fresh `RawSensorState`s); the only observation retention is
+  `CortexLayer.buffer`, a `DiscrepancyBuffer(max_size=10)` that is a list with
+  `pop(0)` and stores `raw_state` **by reference** — a reused driver frame turns
+  its ten entries into ten aliases of the newest frame
+  (`retained_distinct_frame_sums 1`, sums `[2688.0 × 10]`, `live_frame_sum
+  2688.0`), and `Discrepancy.raw_state` is write-only (`advise()` never reads
+  it). One `_policy` slot per agent, no context/pool/queue attribute (source
+  hits for `inference_context`/`contexts`: 0), 2 agents → **2 `load_vla`
+  calls** and no sharing; `deliberate()` calls the policy synchronously on the
+  event loop (25 ms policy → `one_tick_ms 30.0`, `heartbeat_max_gap_ms 30.1`;
+  two agents on one loop `55.2 ms`, serialized). No world object:
+  `world_state`/`shared_world`/`ring_buffer`/`observation_buffer` 0 hits, one
+  `RawSensorState` per tick read by three consumers by identity
+  (`{build_prompt 1, deliberate 1, buffer_add 1}`), publish ceiling
+  `1 / tick_period` = **100 Hz** (measured `loop_effective_hz 85.2`), so 200 Hz
+  is not reachable from `Agent.run`. Rules R1–R8 (history is declared, a stored
+  tensor is owned or explicitly borrowed, N contexts = N slots over shared
+  weights, a publish rate is bounded by its loop); phases P0 report, P1
+  ownership decision on `Discrepancy.raw_state`, P2 policy registry (2 agents →
+  1 load), P3 off-loop inference (heartbeat gap < one tick), P4 world state
+  only with a named consumer. 16 sources (π0 2410.24164; OpenVLA 2406.09246;
+  SmolVLA 2506.01844; TinyVLA 2409.12514; OpenVLA-OFT 2502.19645; ACT
+  2304.13705; Diffusion Policy 2303.04137; vLLM/PagedAttention 2309.06180;
+  Disruptor; Lamport 1977; ROS 2 intra-process design; V4L2 mmap streaming;
+  asyncio "blocking the event loop"; CPython `id()` reuse; directions 15, 14).
 
 ---
 
