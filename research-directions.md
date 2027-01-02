@@ -54,7 +54,20 @@ with findings written to /root/isonome-framework/research/<slug>.md.
     event loop, and a 200 Hz world state has no object and no reachable rate
     (the loop's ceiling is its tick period).
 
-No open directions remain.
+17. ~~Who carries the command plane?~~ — researched 2027-01-02, see
+    Completed Research entry 17 below (DEP-081..DEP-085). Paired with
+    architecture-gaps §7 (the last unpaired gap): no rclpy/DDS import
+    anywhere, `MessageBus` has 0 production importers, the command plane
+    crosses by reading `soma._last_command` (private, and `None` whenever a
+    body bridge is attached), no command type carries a stamp, `model_dump()`
+    is one-way, `Coordinator.boot()` leaves sub-agents IDLE so the fleet loop
+    ticks nobody, and the coordinator's 200 Hz loop drives 100 Hz agents at
+    143 Hz.
+
+No open directions remain. architecture-gaps §7 was the last section without a
+paired research direction; §8 and §9 were paired with 15 and 16, and the
+remaining open item in the file is §3's Isaac Lab backend (an implementation
+gap, not a research one).
 
 ## Completed Research (continued)
 
@@ -469,6 +482,53 @@ No open directions remain.
   2304.13705; Diffusion Policy 2303.04137; vLLM/PagedAttention 2309.06180;
   Disruptor; Lamport 1977; ROS 2 intra-process design; V4L2 mmap streaming;
   asyncio "blocking the event loop"; CPython `id()` reuse; directions 15, 14).
+
+### 17. Who Carries the Command Plane? — 2027-01-02
+- **Findings**: research/transport-boundary.md
+- **Probe**: examples/transport_probe.py (4 cells A–D, read-only, ~2.5 s) · 35 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Registers**: DEP-081, DEP-082, DEP-083, DEP-084, DEP-085
+- **Summary**: architecture-gaps §7 ("no ROS2 integration anywhere") is
+  confirmed and then outflanked: the problem is not the missing bridge, it is
+  the **message**. No `rclpy`/`DDS` import (0 hits), `ros2` appears only as a
+  deploy-manifest enum string in `cli.py`, and `MessageBus` — the only
+  transport object — has **0 production importers**, six layer channels, no
+  QoS attribute, and drops at depth 100 without a counter (150 published → 100
+  queued/delivered, 50 dropped, `bus_has_drop_counter false`; a dropped
+  message also skips the subscriber because `publish` returns before
+  `create_task`, and every delivered message spawns one un-awaited task).
+  What crosses instead is a private tensor: `Coordinator._extract_command`
+  reads `agent.soma._last_command`, the field `SomaLayer.act()` writes — and
+  `Agent._async_act` only calls `soma.act()` on the **no-bridge** path. So
+  with any body bridge attached every partial is zeros, the merged
+  `FullAction` is zeros, and the coordinator writes that zero **last** to the
+  shared bridge: 3 acts per tick (`a 0.5`, `b 0.5`, `coord 0.0`), 2 writers on
+  one bridge, last write 0.0. `Coordinator.boot()` re-boots its sub-agents and
+  `Agent.boot()` sets mode `idle`, while `_safe_agent_tick` promotes only
+  modes **not** in `("runtime","idle")` — so IDLE is never ticked (0 sub-agent
+  acts, 1 zero act per tick; `Coordinator.run()` measured 157 acts/s, all
+  zeros, 0 sub-agent acts) and a latched `SAFE_STOP` is promoted back to
+  `runtime` by one tick (`stop_latch_survives_coordinator_tick false`). The
+  message has no stamp: none of `PartialAction`, `FullAction`,
+  `CorrectedMotorCommand`, `SafeMotorCommand` carries a tick/clock/sequence/
+  phase (only `FSMStateSnapshot.tick_count`, whose `snapshot()` has 0
+  production callers), `model_dump()` is one-way —
+  `PartialAction(**json.loads(json.dumps(dump)))` raises
+  `ValidationError: dof_slice — Input should be an instance of slice` — and two
+  identical ticks are byte-identical payloads (257/405/783 bytes at 7/14/32
+  dof). Rate: coordinator default 200 Hz (5 ms) against 100 Hz agents; its
+  0.34 ms tick cost is a 2,939 Hz ceiling, so compute is not the limit — the
+  coordinator's loop drives the sub-agent at **143 Hz (1.43× declared)**, which
+  shortens a tick-counted 1 Hz chunk from 1.0 s to 0.70 s; 5 messages/tick at
+  100 Hz = 500 msg/s; a loopback pipe round trip is 0.9 µs (0.019 % of a 5 ms
+  budget), so the crossing is cheap and the header/owner are what is missing.
+  Proposes read-only `CommandPlaneReport` (P0), a `tick` stamp (P1), a decoder
+  (P2), one writer + the mode fix (P3), a rate contract (P4), transport last
+  (P5); rules R1–R7. 18 sources (OMG DDS 1.4; ROS 2 QoS docs; ROS 2 zero-copy
+  / intra-process; Macenski 2023 composition; Kronauer 2021 50 % overhead;
+  Zhang 2024 middlewares; Casini 2019 / Blaß 2021 response-time analysis;
+  ros2_control controller manager `update_rate` 100 Hz + transient-local
+  lifecycle; Choi 2026 discovery storm; ros2probe; Lamport 1977; Hoare 1978).
 
 ---
 
