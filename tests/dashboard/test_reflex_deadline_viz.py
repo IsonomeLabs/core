@@ -10,15 +10,15 @@ watchdog interval and reads the two ``EmergencyStop`` classes.
            nothing counted the slip                    (CLOSED, iteration-074)
   DEP-073  the interpolated stream was computed and thrown away; no chunk
            cursor, last waypoint never emitted        (CLOSED, iteration-075)
-  DEP-074  SafetyEnforcer has no rate bound and skips the clamp on dof mismatch
-                                                       (still open)
+  DEP-074  SafetyEnforcer had no rate bound and skipped the clamp on dof mismatch
+                                                       (CLOSED, iteration-076)
   DEP-075  ReflexWatchdog has 0 callers, measures a period, emergency_stop() raises
                                                        (still open)
   DEP-076  two EmergencyStop classes — a reflex kill escapes Agent.run
                                                        (still open)
 
-The panel reports DEP-074..076 as flags, not failures; the contract
-statements cover the two fixes and re-open the flag on a regression.
+The panel reports DEP-075/076 as flags, not failures; the contract statements
+cover the three fixes and re-open a flag on a regression.
 """
 
 from __future__ import annotations
@@ -114,6 +114,8 @@ process.stdout.write(JSON.stringify({
   cursor: get("rd-cursor").textContent,
   waypoints: get("rd-waypoints").textContent,
   refill: get("rd-refill").textContent,
+  rate: get("rd-rate").textContent,
+  dof: get("rd-dof").textContent,
   live: get("rd-live").textContent,
   contract: get("rd-contract").textContent,
   warning: get("rd-warning").textContent,
@@ -288,16 +290,78 @@ class TestCursorCell:
         assert c["refilled_first"] == 0.0
 
 
-class TestOpenFollowUps:
-    def test_rate_limit_is_open(self, block):
+class TestRateBoundCell:
+    """DEP-074 (iteration-076): the enforcer now bounds the per-tick delta and
+    refuses a dof mismatch.  The legacy default is unchanged."""
+
+    def test_legacy_default_is_unchanged(self, block):
         r = block["measured"]["rate_limit"]
         assert r["enforcer_step_delta"] == 2.0
         assert r["enforcer_was_clamped"] == [False, False]
-        assert r["dof_mismatch_clamped"] is False
-        assert r["config_has_velocity_bound"] is False
-        assert r["velocity_limit_tokens"] == []
-        assert block["flags"]["dep074"] is True
+        assert r["enforcer_has_previous_state"] is False
+        assert r["enforcer_clamp_reason"] == [None, None]
+        assert r["first_command"] == [-1.0, -1.0]
+        assert r["second_command"] == [1.0, 1.0]
 
+    def test_bounded_step_clamps_to_the_per_tick_delta(self, block):
+        b = block["measured"]["rate_limit"]["bounded"]
+        assert b["max_velocity"] == [1.0, 1.0]
+        assert b["dt"] == pytest.approx(0.01)
+        assert b["max_delta"] == pytest.approx(0.01)
+        assert b["first_command"] == [-1.0, -1.0]
+        assert b["first_was_clamped"] is False
+        assert b["step_command"] == [-0.99, -0.99]
+        assert b["step_delta"] == pytest.approx(0.01)
+        assert b["step_was_clamped"] is True
+        assert b["step_clamp_reason"] == "rate"
+        assert b["back_command"] == [-1.0, -1.0]
+        assert b["max_step_delta"] == pytest.approx(0.01)
+        assert b["keeps_previous_state"] is True
+
+    def test_dof_mismatch_is_refused(self, block):
+        r = block["measured"]["rate_limit"]
+        assert r["dof_mismatch_refused"] is True
+        assert r["dof_mismatch_command"] is None
+        assert r["dof_mismatch_error"].startswith("DofMismatchError")
+        assert "4 joints" in r["dof_mismatch_error"]
+        assert r["limits_dof"] == 2
+        assert r["limits_fields"] == ["lower", "max_velocity", "upper"]
+        assert r["limits_has_velocity_bound"] is True
+
+    def test_bound_is_per_joint_and_combines_with_the_box(self, block):
+        r = block["measured"]["rate_limit"]
+        assert r["per_joint"]["step_command"] == [-0.995, -0.98]
+        assert r["per_joint"]["reasons"] == "rate"
+        assert r["both_bounds"]["command"] == [1.0, 1.0]
+        assert r["both_bounds"]["was_clamped"] is True
+        assert r["both_bounds"]["clamp_reason"] == "rate+position"
+        assert r["no_dt_error"].startswith("ValueError")
+        assert "pass dt" in r["no_dt_error"]
+
+    def test_layer_streams(self, block):
+        r = block["measured"]["rate_limit"]
+        limited = r["layer_rate_limited"]
+        assert limited["emitted"] == 200
+        assert limited["max_step_delta"] == pytest.approx(0.01)
+        assert limited["clamped_count"] == 199
+        assert limited["last"] == pytest.approx(0.99, abs=1e-4)
+        legacy = r["layer_legacy"]
+        assert legacy["emitted"] == 200
+        assert legacy["max_step_delta"] == pytest.approx(0.02)
+        assert legacy["clamped_count"] == 0
+        assert legacy["last"] == pytest.approx(1.0)
+
+    def test_rate_bound_is_closed(self, block):
+        r = block["measured"]["rate_limit"]
+        assert r["config_has_velocity_bound"] is False
+        assert r["velocity_limit_tokens"] == [
+            "isonome/core/layers/reflex.py",
+            "isonome/core/state.py",
+        ]
+        assert block["flags"]["dep074"] is False
+
+
+class TestOpenFollowUps:
     def test_watchdog_is_open(self, block):
         w = block["measured"]["watchdog"]
         assert w["check_immediately_after_record"] is True
@@ -318,26 +382,26 @@ class TestContractAndFlags:
     def test_resolved_flags_are_clear(self, block):
         assert block["flags"]["dep072"] is False
         assert block["flags"]["dep073"] is False
+        assert block["flags"]["dep074"] is False
         assert block["flags"]["report_is_read_only"] is True
 
-    def test_contract_is_seven_of_seven(self, block):
+    def test_contract_is_nine_of_nine(self, block):
         contract = block["contract"]
-        assert len(contract) == 7
+        assert len(contract) == 9
         assert all(contract.values()), contract
-        assert block["contract_held"] == block["contract_total"] == 7
+        assert block["contract_held"] == block["contract_total"] == 9
 
-    def test_open_items_are_the_three_follow_ups(self, block):
+    def test_open_items_are_the_two_follow_ups(self, block):
         items = block["open_items"]
-        assert len(items) == 3
-        assert items[0].startswith("DEP-074")
-        assert items[1].startswith("DEP-075")
-        assert items[2].startswith("DEP-076")
+        assert len(items) == 2
+        assert items[0].startswith("DEP-075")
+        assert items[1].startswith("DEP-076")
 
     def test_missing_root_is_unavailable(self, tmp_path):
         res = analyze(tmp_path)
         assert res["available"] is False
         assert res["contract"] == {}
-        assert len(res["open_items"]) == 3
+        assert len(res["open_items"]) == 2
 
 
 # ── server wiring ─────────────────────────────────────────────────────
@@ -362,14 +426,15 @@ class TestServerWiring:
         second = _reflex_deadline_state()
         assert first is second
         assert first["available"] is True
-        assert first["contract_held"] == 7
+        assert first["contract_held"] == 9
 
     def test_state_for_without_a_deadline_monitor(self, block):
         payload = _reflex_deadline_state_for(object())
         assert payload["available"] is True
         assert payload["live"] == {"reflex": None}
         assert payload["flags"]["dep072"] is False
-        assert payload["contract_total"] == 7
+        assert payload["flags"]["dep074"] is False
+        assert payload["contract_total"] == 9
 
     def test_state_for_reads_the_live_counters(self, block):
         payload = _reflex_deadline_state_for(_StubAgent())
@@ -425,8 +490,8 @@ def out(block, tmp_path_factory) -> dict:
 class TestPanelHtml:
     def test_badge_and_contract(self, out):
         assert out["badge"] == "HOLDING"
-        assert out["contract"] == "7/7"
-        assert out["ctbody"].count("PASS") == 7
+        assert out["contract"] == "9/9"
+        assert out["ctbody"].count("PASS") == 9
         assert "FAIL" not in out["ctbody"]
         assert out["warningDisplay"] == "none"
 
@@ -465,15 +530,26 @@ class TestPanelHtml:
         assert "IsonomeAgent" in out["live"]
         assert "deadline monitor absent" in out["live"]
 
-    def test_flags_show_two_clear_and_three_open(self, out):
-        assert out["flags"].count("credit-flag-clear") == 2
-        assert out["flags"].count("credit-flag-active") == 4
+    def test_rate_rows(self, out):
+        assert "legacy delta 2 " in out["rate"]
+        assert "max_velocity 0.01/tick" in out["rate"]
+        assert "step -0.99,-0.99" in out["rate"]
+        assert "clamped true" in out["rate"]
+        assert "reason rate" in out["rate"]
+        assert "4-dof vs 2-limit" in out["dof"]
+        assert "refused" in out["dof"]
+        assert out["dof"].startswith("4-dof vs 2-limit \u2192 refused")
+        assert "DofMismatchError" in out["dof"]
+
+    def test_flags_show_three_clear_and_two_open(self, out):
+        assert out["flags"].count("credit-flag-clear") == 3
+        assert out["flags"].count("credit-flag-active") == 3
         assert "CLEAR \u00b7 DEP-072" in out["flags"]
         assert "CLEAR \u00b7 DEP-073" in out["flags"]
-        assert "OPEN \u00b7 DEP-074" in out["flags"]
+        assert "CLEAR \u00b7 DEP-074" in out["flags"]
         assert "OPEN \u00b7 DEP-075" in out["flags"]
         assert "OPEN \u00b7 DEP-076" in out["flags"]
-        assert "3 OPEN FOLLOW-UPS" in out["flags"]
+        assert "2 OPEN FOLLOW-UPS" in out["flags"]
 
     def test_tick_table_has_six_rows(self, out):
         assert out["tbody"].count("<tr>") == 6
@@ -485,7 +561,9 @@ class TestPanelHtml:
     def test_note_names_the_fixes(self, out):
         assert "DEP-072 fixed, iteration-074" in out["note"]
         assert "DEP-073 fixed, iteration-075" in out["note"]
-        assert "DEP-074" in out["note"]
+        assert "DEP-074 fixed, iteration-076" in out["note"]
+        assert "DofMismatchError" in out["note"]
+        assert "DEP-075" in out["note"]
 
 
 @pytest.mark.skipif(not _node_available(), reason="node is not installed")

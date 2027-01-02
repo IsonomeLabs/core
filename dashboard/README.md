@@ -992,7 +992,7 @@ happens for the claim; its wall time is `write_s`).
   (manifest vs evidence, no owner field, age read at lookup) is the measurement,
   not the number. 73 tests in `tests/dashboard/test_stale_cert_viz.py`.
 
-### ♾ Reflex Path · Deadline (direction 15 / DEP-072, DEP-073)
+### ♾ Reflex Path · Deadline (direction 15 / DEP-072, DEP-073, DEP-074)
 
 The architecture claims a reflex layer at 1 kHz on a dedicated thread with
 joint clamping, velocity limits and an emergency stance. `examples/reflex_deadline_probe.py`
@@ -1009,7 +1009,12 @@ byte-identical — the report changes no behaviour. **DEP-073** was the
 interpolated stream being computed and thrown away (400 interpolated, 1
 executed per tick, last waypoint never emitted); iteration-075 adds
 `ChunkCursor` (one command per control tick) and fixes `ActionInterpolator` to
-emit `n * ratio` samples ending on the last waypoint. This panel is the
+emit `n * ratio` samples ending on the last waypoint. **DEP-074** was the
+enforcer being a stateless position box — a −1 → +1 step passed at delta 2.0
+with `was_clamped False` and a dof mismatch was returned unclamped; iteration-076
+adds `JointLimits.max_velocity` (units/s per joint, default `None` = the old
+behaviour byte for byte) with a per-tick delta bound `max_velocity * dt`, a
+`clamp_reason`, and a `DofMismatchError` refusal. This panel is the
 observation those fixes are read against: the static twin of probe cells A–E,
 re-derived (a real slow tick through `Agent.tick`, a 5-waypoint chunk over 500
 control ticks, one `SafetyEnforcer` step, one watchdog interval, the e-stop
@@ -1035,6 +1040,18 @@ class identity).
   interpolations for the chunk 1`; `WAYPOINTS` `5/5 waypoints · last 0.56 vs
   waypoint 0.56 · reaches true`; `CURSOR REFILL` `remaining 0 · next tick
   re-plans true · cursor shared true`.
+- **Rate row** (DEP-074, iteration-076): `RATE` `legacy delta 2 · max_velocity
+  0.01/tick · step -0.99,-0.99 · clamped true · reason rate` — the legacy arm
+  (no `max_velocity`) is unchanged (delta 2.0, `was_clamped false`, no state,
+  no `dt` needed); the bounded arm (`max_velocity 1 unit/s`, `dt 0.01`) clamps
+  the −1 → +1 step to −0.99 with `was_clamped true`, `clamp_reason "rate"` and
+  keeps the previous command as the reference. `DOF` `4-dof vs 2-limit →
+  refused — · DofMismatchError: refusing command: 4 joints vs 2 in the limits
+  (no clamp applied)`. The panel re-derives the per-joint arm (`0.5`/`2.0`
+  units/s → `-0.995, -0.98`), the combined arm (`clamp_reason
+  "rate+position"`), the no-`dt` `ValueError`, and both layer streams
+  (`layer_rate_limited` 200 commands, 199 clamped, step 0.01; `layer_legacy`
+  unchanged at step 0.02, 0 clamped).
 - **Live row**: `LIVE` `none — the dashboard demo is IsonomeAgent (no reflex
   loop): deadline monitor absent`. The monitor lives on
   `isonome.core.agent.Agent`; the dashboard's demo agent is the pillar-level
@@ -1044,17 +1061,16 @@ class identity).
   the five ticks with a 25 ms `deliberate()`; `work ms`, `period ms`,
   `budget ms` and `overrun` (`OVERRUN` / `in budget`) straight from
   `ReflexDeadlineMonitor.reports`.
-- **Flags**: `DEP-072 · LOOP IS WORK + SLEEP — OVERRUNS COUNTED` and
-  `DEP-073 · CHUNK CURSOR — ONE COMMAND PER TICK` read **CLEAR** (a regression
-  re-opens them and fails a contract statement). The three still open are
-  reported as flags, not failures: `DEP-074` (`SafetyEnforcer` clamps position
-  only — −1 → +1 at delta 2.0, `was_clamped False`, dof mismatch silently
-  skipped, no velocity field in `ReflexConfig`), `DEP-075` (`ReflexWatchdog`
-  has 0 callers, `check()` after 20 ms is `False` because it measures the
-  interval since `record_tick()`, and `emergency_stop()` raises
-  `ValidationError`), `DEP-076` (two `EmergencyStop` classes; `Agent.run`
-  catches only `isonome.core.safety.EmergencyStop`).
-- **Contract** (7 statements, `static + measured cells A/B`): the budget is
+- **Flags**: `DEP-072 · LOOP IS WORK + SLEEP — OVERRUNS COUNTED`,
+  `DEP-073 · CHUNK CURSOR — ONE COMMAND PER TICK` and
+  `DEP-074 · RATE BOUND — max_velocity PER TICK, DOF REFUSED` read **CLEAR** (a
+  regression re-opens them and fails a contract statement). The two still open
+  are reported as flags, not failures: `DEP-075` (`ReflexWatchdog` has 0
+  callers, `check()` after 20 ms is `False` because it measures the interval
+  since `record_tick()`, and `emergency_stop()` raises `ValidationError`),
+  `DEP-076` (two `EmergencyStop` classes; `Agent.run` catches only
+  `isonome.core.safety.EmergencyStop`).
+- **Contract** (9 statements, `static + measured cells A/B`): the budget is
   declared and read (`from_config` → 0.01); the report is read-only (5 fields,
   0 deadline tokens in `Agent.run`, the sleep unchanged, `begin`/`end` in
   tick); the idle tick is not an overrun (under budget, `overrun false`,
@@ -1063,7 +1079,13 @@ class identity).
   effective < target, slip > 0); the cursor executes one command per tick
   (500/500/500, 1 interpolation for the chunk, `_async_act` reads
   `cursor.next()`); the cursor reaches the last waypoint (5/5, `last == 0.56`,
-  remaining 0, next tick re-plans). All 7 hold; a break turns the warning on.
+  remaining 0, next tick re-plans); the rate bound clamps the delta
+  (`max_velocity` on `JointLimits`, legacy arm unchanged at delta 2.0 with
+  `was_clamped false`, bounded step clamps with reason `rate` and keeps the
+  previous command, no `ReflexConfig` velocity field); the dof mismatch is
+  refused (4 joints vs 2 raises `DofMismatchError`, `dof_mismatch_command`
+  null, per-joint arm, `rate+position` both bind, a bound without `dt` is
+  refused). All 9 hold; a break turns the warning on.
 - **Honest scope**: cells A/B are wall-clock measurements (a slow machine
   widens the work band but cannot make 26 ms < 10 ms or an idle tick over
   budget); the rate-limit and e-stop cells are single-step reads, not a

@@ -16,11 +16,16 @@ by this panel as the observation a regression is read against:
            FIXED (iteration-075): ``ChunkCursor`` plays one command per control
            tick, the interpolator emits ``n * ratio`` samples ending on the last
            waypoint, and a chunk is re-planned only when the cursor is spent.
+  DEP-074  ``SafetyEnforcer`` clamped position only (−1 → +1 at delta 2.0,
+           ``was_clamped False``) and skipped the clamp on a dof mismatch.
+           FIXED (iteration-076): ``JointLimits.max_velocity`` (units/s per
+           joint) bounds the per-tick delta to ``max_velocity * dt`` with
+           ``was_clamped True`` and ``clamp_reason "rate"``; the default (no
+           ``max_velocity``) is bit-identical to the old stateless box; a dof
+           mismatch raises ``DofMismatchError`` instead of returning unclamped.
 
 Still open, reported as flags not failures:
 
-  DEP-074  ``SafetyEnforcer`` clamps position only (−1 → +1 at delta 2.0,
-           ``was_clamped False``) and skips the clamp on a dof mismatch
   DEP-075  ``ReflexWatchdog`` has 0 callers, measures a period not a latency,
            and its ``emergency_stop()`` raises ``ValidationError``
   DEP-076  two ``EmergencyStop`` classes — a reflex kill escapes ``Agent.run``
@@ -54,6 +59,8 @@ SLOW_JEPA_S = 0.025  # a slow deliberate() (VLA inference)
 LOOP_TICKS = 5
 CHUNK_LEN = 5
 DOF = 2
+RATE_UNITS_PER_S = 1.0  # JointLimits.max_velocity for the bounded arm (DEP-074)
+RATE_DT_S = 1.0 / CONTROL_HZ  # one control tick at 100 Hz
 
 DEADLINE_MODULE = "isonome/core/reflex_deadline.py"
 CURSOR_MODULE = "isonome/core/chunk_cursor.py"
@@ -73,7 +80,6 @@ _RATE_LIMIT_TOKENS = re.compile(
 )
 
 OPEN_ITEMS = (
-    "DEP-074 SafetyEnforcer has no rate bound (position clamp only; dof mismatch fails open)",
     "DEP-075 ReflexWatchdog has 0 callers, measures an interval, emergency_stop() raises",
     "DEP-076 two EmergencyStop classes — a reflex kill escapes Agent.run",
 )
@@ -383,11 +389,16 @@ async def _cursor_async(root: pathlib.Path) -> dict[str, Any]:
 
 
 def _rate_limit() -> dict[str, Any]:
-    """Cell C — the enforcer is a stateless position box, no rate bound."""
+    """Cell C — the default is a position box; max_velocity adds a rate bound.
+
+    DEP-074: ``JointLimits.max_velocity`` (units/s per joint) bounds the
+    per-tick delta to ``max_velocity * dt`` with ``was_clamped True`` and a
+    ``clamp_reason``; a dof mismatch raises instead of returning unclamped.
+    """
     import torch
 
     from isonome.core.config import ReflexConfig
-    from isonome.core.layers.reflex import SafetyEnforcer
+    from isonome.core.layers.reflex import DofMismatchError, SafetyEnforcer
     from isonome.core.state import JointLimits, MotorCommand
 
     limits = JointLimits(
@@ -398,15 +409,159 @@ def _rate_limit() -> dict[str, Any]:
     second = enforcer.enforce(MotorCommand(command=torch.tensor([1.0, 1.0])), limits)
     delta = (second.command - first.command).abs().max().item()
 
-    odd = enforcer.enforce(
-        MotorCommand(command=torch.tensor([5.0, 5.0, 5.0, 5.0])), limits
+    dof_error = ""
+    try:
+        enforcer.enforce(
+            MotorCommand(command=torch.tensor([5.0, 5.0, 5.0, 5.0])), limits
+        )
+    except DofMismatchError as exc:
+        dof_error = f"{type(exc).__name__}: {exc}"
+
+    bounded = JointLimits(
+        lower=torch.tensor([-1.0, -1.0]),
+        upper=torch.tensor([1.0, 1.0]),
+        max_velocity=torch.tensor([RATE_UNITS_PER_S, RATE_UNITS_PER_S]),
     )
+    bounded_enforcer = SafetyEnforcer()
+    ref = bounded_enforcer.enforce(
+        MotorCommand(command=torch.tensor([-1.0, -1.0])), bounded, dt=RATE_DT_S
+    )
+    step = bounded_enforcer.enforce(
+        MotorCommand(command=torch.tensor([1.0, 1.0])), bounded, dt=RATE_DT_S
+    )
+    step_delta = (step.command - ref.command).abs().max().item()
+
+    back = bounded_enforcer.enforce(
+        MotorCommand(command=torch.tensor([-1.0, -1.0])), bounded, dt=RATE_DT_S
+    )
+    back_delta = (back.command - step.command).abs().max().item()
+
+    # the bound is per joint: joint 0 bound 0.5/s -> 0.005/tick, joint 1 2.0/s
+    per_joint = JointLimits(
+        lower=torch.tensor([-1.0, -1.0]),
+        upper=torch.tensor([1.0, 1.0]),
+        max_velocity=torch.tensor([0.5, 2.0]),
+    )
+    pj = SafetyEnforcer()
+    pj.enforce(
+        MotorCommand(command=torch.tensor([-1.0, -1.0])), per_joint, dt=RATE_DT_S
+    )
+    pj_step = pj.enforce(
+        MotorCommand(command=torch.tensor([1.0, 1.0])), per_joint, dt=RATE_DT_S
+    )
+
+    # a rate bound and the position box can both bind: max_delta > the box
+    wide = JointLimits(
+        lower=torch.tensor([-1.0, -1.0]),
+        upper=torch.tensor([1.0, 1.0]),
+        max_velocity=torch.tensor([500.0, 500.0]),
+    )
+    wide_enforcer = SafetyEnforcer()
+    wide_enforcer.enforce(
+        MotorCommand(command=torch.tensor([1.0, 1.0])), wide, dt=RATE_DT_S
+    )
+    both = wide_enforcer.enforce(
+        MotorCommand(command=torch.tensor([10.0, 10.0])), wide, dt=RATE_DT_S
+    )
+
+    # a rate bound with no dt is refused rather than silently skipped
+    no_dt_error = ""
+    try:
+        SafetyEnforcer().enforce(MotorCommand(command=torch.tensor([0.0, 0.0])), bounded)
+    except ValueError as exc:
+        no_dt_error = f"{type(exc).__name__}: {exc}"
+
+    # through the layer: the interpolated stream (0.02/tick) is rate-limited
+    from isonome.core.layers.reflex import ReflexLayer
+    from isonome.core.state import CorrectedMotorCommand
+
+    reflex = ReflexLayer(
+        frequency_hz=TICK_HZ, control_freq=CONTROL_HZ, policy_freq=POLICY_HZ
+    )
+    reflex.set_joint_limits(bounded)
+    layer_step = torch.tensor([[-1.0, -1.0], [1.0, 1.0]])
+    layer_safe = reflex.process(
+        CorrectedMotorCommand(commands=layer_step, robot_hash="panel")
+    )
+    layer_values = [float(s.command[0]) for s in layer_safe]
+    layer_deltas = [
+        abs(layer_values[i] - layer_values[i - 1])
+        for i in range(1, len(layer_values))
+    ]
+
+    # the legacy (unbounded) layer path is unchanged
+    legacy_reflex = ReflexLayer(
+        frequency_hz=TICK_HZ, control_freq=CONTROL_HZ, policy_freq=POLICY_HZ
+    )
+    legacy_reflex.set_joint_limits(limits)
+    legacy_safe = legacy_reflex.process(
+        CorrectedMotorCommand(commands=layer_step, robot_hash="panel")
+    )
+    legacy_values = [float(s.command[0]) for s in legacy_safe]
+    legacy_step = max(
+        abs(legacy_values[i] - legacy_values[i - 1])
+        for i in range(1, len(legacy_values))
+    )
+
     fields = sorted(ReflexConfig.model_fields)
+    limit_fields = sorted(JointLimits.model_fields)
     return {
+        "first_command": [round(float(v), 6) for v in first.command],
+        "second_command": [round(float(v), 6) for v in second.command],
         "enforcer_step_delta": round(float(delta), 6),
         "enforcer_was_clamped": [bool(first.was_clamped), bool(second.was_clamped)],
-        "dof_mismatch_clamped": bool(odd.was_clamped),
-        "velocity_limit_tokens": [],
+        "enforcer_has_previous_state": enforcer.previous_command is not None,
+        "enforcer_clamp_reason": [first.clamp_reason, second.clamp_reason],
+        "dof_mismatch_refused": bool(dof_error),
+        "dof_mismatch_error": dof_error,
+        "dof_mismatch_command": None,
+        "limits_dof": int(limits.lower.shape[0]),
+        "limits_fields": limit_fields,
+        "limits_has_velocity_bound": "max_velocity" in limit_fields,
+        "bounded": {
+            "max_velocity": [RATE_UNITS_PER_S, RATE_UNITS_PER_S],
+            "dt": RATE_DT_S,
+            "max_delta": RATE_UNITS_PER_S * RATE_DT_S,
+            "first_command": [round(float(v), 6) for v in ref.command],
+            "first_was_clamped": bool(ref.was_clamped),
+            "step_command": [round(float(v), 6) for v in step.command],
+            "step_was_clamped": bool(step.was_clamped),
+            "step_clamp_reason": step.clamp_reason,
+            "step_delta": round(float(step_delta), 6),
+            "back_command": [round(float(v), 6) for v in back.command],
+            "back_delta": round(float(back_delta), 6),
+            "max_step_delta": round(float(max(step_delta, back_delta)), 6),
+            "keeps_previous_state": bounded_enforcer.previous_command is not None,
+        },
+        "per_joint": {
+            "max_velocity": [0.5, 2.0],
+            "step_command": [round(float(v), 6) for v in pj_step.command],
+            "reasons": pj_step.clamp_reason,
+        },
+        "both_bounds": {
+            "command": [round(float(v), 6) for v in both.command],
+            "was_clamped": bool(both.was_clamped),
+            "clamp_reason": both.clamp_reason,
+        },
+        "no_dt_error": no_dt_error,
+        "layer_rate_limited": {
+            "emitted": len(layer_safe),
+            "max_step_delta": round(float(max(layer_deltas)), 6),
+            "first": round(layer_values[0], 6),
+            "last": round(layer_values[-1], 6),
+            "clamped_count": sum(1 for s in layer_safe if s.was_clamped),
+        },
+        "layer_legacy": {
+            "emitted": len(legacy_safe),
+            "max_step_delta": round(float(legacy_step), 6),
+            "last": round(legacy_values[-1], 6),
+            "clamped_count": sum(1 for s in legacy_safe if s.was_clamped),
+        },
+        "interpolated_emitted": len(layer_safe),
+        "interpolated_step_delta_max": round(float(legacy_step), 6),
+        "interpolated_last_emitted": round(legacy_values[-1], 6),
+        "interpolated_reaches_end": any(abs(v - 1.0) < 1e-9 for v in legacy_values),
+        "ratio": reflex._interpolator.ratio,
         "config_fields": fields,
         "config_has_velocity_bound": any("vel" in f or "rate" in f for f in fields),
     }
@@ -466,6 +621,8 @@ def _perf_counter() -> float:
 def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, bool]:
     loop = measured.get("loop", {})
     cursor = measured.get("cursor", {})
+    rate = measured.get("rate_limit", {})
+    bounded = rate.get("bounded") or {}
     budget_s = static.get("budget_s")
     work = loop.get("work_ms") or []
     periods = loop.get("periods_ms") or []
@@ -523,13 +680,40 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
             and cursor.get("cursor_remaining_after_chunk") == 0
             and cursor.get("cursor_refilled_on_next_tick")
         ),
+        "rate_bound_clamps_the_delta": bool(
+            rate.get("limits_has_velocity_bound")
+            and rate.get("enforcer_step_delta", 0.0) > 1.0  # legacy arm unchanged
+            and rate.get("enforcer_was_clamped") == [False, False]
+            and rate.get("enforcer_has_previous_state") is False
+            and rate.get("enforcer_clamp_reason") == [None, None]
+            and bounded.get("max_delta") == pytest_approx(bounded.get("step_delta"))
+            and bounded.get("step_delta", 0.0) <= bounded.get("max_delta", 0.0) + 1e-9
+            and bounded.get("step_was_clamped") is True
+            and bounded.get("step_clamp_reason") == "rate"
+            and bounded.get("keeps_previous_state") is True
+            and rate.get("config_has_velocity_bound") is False
+        ),
+        "dof_mismatch_is_refused": bool(
+            rate.get("dof_mismatch_refused")
+            and str(rate.get("dof_mismatch_error", "")).startswith("DofMismatchError")
+            and rate.get("dof_mismatch_command") is None
+            and rate.get("limits_fields") == ["lower", "max_velocity", "upper"]
+            and (rate.get("per_joint") or {}).get("reasons") == "rate"
+            and (rate.get("both_bounds") or {}).get("clamp_reason") == "rate+position"
+            and str(rate.get("no_dt_error", "")).startswith("ValueError")
+        ),
     }
+
+
+def pytest_approx(value: Any) -> float | None:
+    """Compare a float to ``value`` within 1e-9 (kept as a module-level helper
+    so the contract reads as a table rather than as nested tolerance code)."""
+    return None if value is None else round(float(value), 9)
 
 
 def _flags(
     static: dict[str, Any], measured: dict[str, Any], contract: dict[str, bool]
 ) -> dict[str, bool]:
-    rate = measured.get("rate_limit", {})
     watchdog = measured.get("watchdog", {})
     estop = measured.get("estop", {})
     return {
@@ -543,11 +727,10 @@ def _flags(
             contract.get("cursor_executes_one_command_per_tick")
             and contract.get("cursor_reaches_last_waypoint")
         ),
-        # the three that are still open
-        "dep074": bool(
-            rate.get("enforcer_step_delta", 0.0) > 1.0
-            and not rate.get("dof_mismatch_clamped")
-            and not rate.get("config_has_velocity_bound")
+        # the two that are still open
+        "dep074": not (
+            contract.get("rate_bound_clamps_the_delta")
+            and contract.get("dof_mismatch_is_refused")
         ),
         "dep075": bool(
             static.get("watchdog_callers") == []
@@ -624,7 +807,7 @@ def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
     held = sum(1 for v in contract.values() if v)
     open_items = [
         item
-        for dep, item in zip(("dep074", "dep075", "dep076"), OPEN_ITEMS, strict=True)
+        for dep, item in zip(("dep075", "dep076"), OPEN_ITEMS, strict=True)
         if flags.get(dep)
     ]
     return {

@@ -82,9 +82,9 @@ class TestCellANamespace:
         # DEP-073 (iteration-075): core/chunk_cursor.py is the 1 new file and
         # ChunkCursor the 1 new class (no new public function).
         assert a["python_files"] == 111
-        assert a["public_classes"] == 246
+        assert a["public_classes"] == 247
         assert a["public_functions"] == 34
-        assert a["docstring_coverage"] == pytest.approx(0.8786, abs=1e-4)
+        assert a["docstring_coverage"] == pytest.approx(0.879, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [

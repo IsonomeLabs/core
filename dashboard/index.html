@@ -2727,7 +2727,7 @@
     </div>
     <div class="fleet-note" id="sc-note"></div>
   </div>
-  <!-- Reflex path · deadline (direction 15 / DEP-072, DEP-073) -->
+  <!-- Reflex path · deadline (direction 15 / DEP-072, DEP-073, DEP-074) -->
   <div class="panel panel-wide" id="rd-panel">
     <div class="panel-title">REFLEX PATH &middot; DEADLINE
       <span class="desc-badge" id="rd-badge">--</span>
@@ -2747,6 +2747,8 @@
       <span title="5-waypoint chunk at 1 Hz policy / 100 Hz control, played over 500 ticks">CURSOR: <strong id="rd-cursor">--</strong></span>
       <span title="waypoints reached in the executed stream out of the 5 the chunk carries">WAYPOINTS: <strong id="rd-waypoints">--</strong></span>
       <span title="cursor remaining when the stream is spent, and whether the next tick re-plans">CURSOR REFILL: <strong id="rd-refill">--</strong></span>
+      <span title="DEP-074: JointLimits.max_velocity * dt bounds the per-tick delta — legacy arm vs bounded arm">RATE: <strong id="rd-rate">--</strong></span>
+      <span title="DEP-074: a command whose dof differs from the limits is refused, not returned unclamped">DOF: <strong id="rd-dof">--</strong></span>
       <span title="the live agent's own deadline counters — the dashboard demo uses IsonomeAgent, which has no reflex loop">LIVE: <strong id="rd-live">--</strong></span>
       <span title="contract statements held / total">CONTRACT: <strong id="rd-contract">--</strong></span>
     </div>
@@ -6973,8 +6975,8 @@ function renderReflexDeadline(state) {
   const ctbody = document.getElementById("rd-contract-tbody");
   const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   const ids = ["rd-budget", "rd-readers", "rd-fields", "rd-run", "rd-idle", "rd-slow",
-               "rd-period", "rd-summarytxt", "rd-maxwork", "rd-cursor", "rd-waypoints",
-               "rd-refill", "rd-live", "rd-contract"];
+              "rd-period", "rd-summarytxt", "rd-maxwork", "rd-cursor", "rd-waypoints",
+              "rd-refill", "rd-rate", "rd-dof", "rd-live", "rd-contract"];
   const zero = () => { ids.forEach((id) => put(id, "--")); };
 
   if (!rd || !rd.available) {
@@ -7056,6 +7058,17 @@ function renderReflexDeadline(state) {
   put("rd-refill", "remaining " + String(cursor.cursor_remaining_after_chunk) +
       " \u00b7 next tick re-plans " + String(cursor.cursor_refilled_on_next_tick) +
       " \u00b7 cursor shared " + String(cursor.cursor_is_shared));
+  const rateCell = m.rate_limit || {};
+  const boundedCell = rateCell.bounded || {};
+  put("rd-rate", "legacy delta " + String(rateCell.enforcer_step_delta) +
+      " \u00b7 max_velocity " + String(boundedCell.max_delta == null ? "--" : boundedCell.max_delta) +
+      "/tick \u00b7 step " + String(boundedCell.step_command) +
+      " \u00b7 clamped " + String(boundedCell.step_was_clamped) +
+      " \u00b7 reason " + String(boundedCell.step_clamp_reason));
+  put("rd-dof", "4-dof vs 2-limit \u2192 " +
+      (rateCell.dof_mismatch_refused ? "refused " : "returned ") +
+      (rateCell.dof_mismatch_command == null ? "\u2014" : String(rateCell.dof_mismatch_command)) +
+      " \u00b7 " + String(rateCell.dof_mismatch_error || "no error"));
   put("rd-live", live
       ? "tick " + String(live.tick) + " \u00b7 overrun_count " + String(live.overrun_count) +
         " \u00b7 max_work_s " + String(live.max_work_s) + " \u00b7 budget_s " + String(live.budget_s)
@@ -7068,7 +7081,7 @@ function renderReflexDeadline(state) {
   flagsEl.innerHTML =
     chip(!!flags.dep072, "DEP-072", "LOOP IS WORK + SLEEP \u2014 OVERRUNS COUNTED") +
     chip(!!flags.dep073, "DEP-073", "CHUNK CURSOR \u2014 ONE COMMAND PER TICK") +
-    chip(!!flags.dep074, "DEP-074", "NO RATE BOUND \u2014 POSITION BOX ONLY") +
+    chip(!!flags.dep074, "DEP-074", "RATE BOUND \u2014 max_velocity PER TICK, DOF REFUSED") +
     chip(!!flags.dep075, "DEP-075", "WATCHDOG UNWIRED \u2014 0 CALLERS") +
     chip(!!flags.dep076, "DEP-076", "TWO ESTOP CLASSES \u2014 KILL ESCAPES run()") +
     '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
@@ -7104,7 +7117,9 @@ function renderReflexDeadline(state) {
     every_slow_tick_is_flagged: "SLOW \u00b7 all 5 ticks at 25 ms carry overrun true; overrun_count 5; max_work_s > budget",
     period_is_work_plus_sleep: "PERIOD \u00b7 every period exceeds the 10 ms sleep, effective Hz < 100, slip > 0",
     cursor_executes_one_command_per_tick: "CURSOR \u00b7 500 ticks, 500 acts, 500 commands, 1 per tick, 1 interpolation for the chunk, _async_act reads cursor.next()",
-    cursor_reaches_last_waypoint: "WAYPOINTS \u00b7 5/5 hit, last == waypoint 4.0, cursor remaining 0, next tick re-plans"
+    cursor_reaches_last_waypoint: "WAYPOINTS \u00b7 5/5 hit, last == waypoint 4.0, cursor remaining 0, next tick re-plans",
+    rate_bound_clamps_the_delta: "RATE \u00b7 JointLimits.max_velocity * dt bounds the per-tick delta; legacy arm unchanged (delta 2.0, was_clamped false); bounded step clamps with reason rate and keeps the previous command",
+    dof_mismatch_is_refused: "DOF \u00b7 a 4-dof command against 2-wide limits raises DofMismatchError instead of returning 5.0 unclamped; per-joint bound; rate+position both bind; a bound without dt is refused"
   };
   const keys = Object.keys(contract);
   cthead.innerHTML = "<tr>" +
@@ -7147,6 +7162,9 @@ function renderReflexDeadline(state) {
     " ms) and flags every slow tick, without moving the sleep (DEP-072 fixed, iteration-074). " +
     "Cell B: a 5-waypoint chunk at 1 Hz / 100 Hz emits n\u00b7ratio samples ending on the last waypoint, and " +
     "ChunkCursor plays one command per control tick \u2014 500 executed over 500 ticks (DEP-073 fixed, iteration-075). " +
+    "Cell C: JointLimits.max_velocity bounds the per-tick delta to max_velocity \u00b7 dt (1 unit/s at 100 Hz \u2192 0.01, " +
+    "was_clamped true, reason rate) and a dof mismatch is refused with DofMismatchError rather than returned unclamped \u2014 " +
+    "the default (no max_velocity) is still the stateless position box (DEP-074 fixed, iteration-076). " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
