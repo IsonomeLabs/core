@@ -12,8 +12,10 @@ These tests pin:
 * interpolation: a 5-waypoint chunk emits 500 of 500 commands and reaches the
   last waypoint; the ``ChunkCursor`` plays one command per tick — 500 executed
   over 500 ticks ending on the last waypoint (DEP-073);
-* rate limit: none — two consecutive control steps may jump the full range
-  (−1 → +1) and the enforcer is stateless;
+* rate limit: the default is still a stateless position box (−1 → +1 passes
+  with ``was_clamped False``); ``JointLimits.max_velocity`` adds a stateful
+  per-tick delta bound and a dof mismatch now raises ``DofMismatchError``
+  (DEP-074);
 * the watchdog: config field 10 ms has no reader outside its own constructor,
   ``ReflexWatchdog`` has no caller, ``check()`` measures an interval (period),
   and ``emergency_stop()`` raises ``ValidationError``;
@@ -219,21 +221,36 @@ class TestInterpolation:
 
 class TestRateLimit:
     def test_enforcer_passes_a_full_range_step(self, rate: dict) -> None:
+        # the legacy arm: no max_velocity -> no rate bound, no state,
+        # bit-identical to the pre-074 enforcer
         assert rate["enforcer_step_delta"] == pytest.approx(2.0)
         assert rate["enforcer_was_clamped"] == [False, False]
+        assert rate["enforcer_clamp_reason"] == [None, None]
         assert rate["first_command"] == [-1.0, -1.0]
         assert rate["second_command"] == [1.0, 1.0]
 
-    def test_enforcer_is_stateless(self, rate: dict) -> None:
+    def test_enforcer_is_stateless_by_default(self, rate: dict) -> None:
         assert rate["enforcer_has_previous_state"] is False
 
-    def test_dof_mismatch_is_silently_unclamped(self, rate: dict) -> None:
+    def test_dof_mismatch_is_refused_not_returned_unclamped(self, rate: dict) -> None:
+        # DEP-074: fail closed.  The old behaviour returned 5.0 x4 with
+        # was_clamped False; the refusal names both dof counts.
         assert rate["limits_dof"] == 2
-        assert rate["dof_mismatch_clamped"] is False
-        assert rate["dof_mismatch_command"] == [5.0, 5.0, 5.0, 5.0]
+        assert rate["dof_mismatch_refused"] is True
+        assert rate["dof_mismatch_command"] is None
+        assert rate["dof_mismatch_error"].startswith("DofMismatchError:")
+        assert "4 joints" in rate["dof_mismatch_error"]
+        assert "2" in rate["dof_mismatch_error"]
 
-    def test_no_velocity_limit_in_the_package(self, rate: dict) -> None:
-        assert rate["velocity_limit_tokens"] == []
+    def test_the_bound_lives_on_joint_limits(self, rate: dict) -> None:
+        # max_velocity is per joint (on JointLimits), not a global ReflexConfig
+        # field -- a per-joint rate needs a per-joint tensor
+        assert rate["limits_fields"] == ["lower", "max_velocity", "upper"]
+        assert rate["limits_has_velocity_bound"] is True
+        assert rate["velocity_limit_tokens"] == [
+            "isonome/core/layers/reflex.py",
+            "isonome/core/state.py",
+        ]
 
     def test_reflex_config_has_no_velocity_bound(self, rate: dict) -> None:
         assert rate["reflex_config_fields"] == [
@@ -243,6 +260,55 @@ class TestRateLimit:
             "policy_freq_hz",
         ]
         assert rate["config_has_velocity_bound"] is False
+
+    def test_exit_question_bounded_step_clamps_to_the_per_tick_delta(
+        self, rate: dict
+    ) -> None:
+        # 1 unit/s at 100 Hz -> 0.01 per tick: -1 -> +1 becomes -0.99
+        bounded = rate["bounded"]
+        assert bounded["max_delta"] == pytest.approx(0.01)
+        assert bounded["first_command"] == [-1.0, -1.0]
+        assert bounded["first_was_clamped"] is False  # reference only
+        assert bounded["step_command"] == [-0.99, -0.99]
+        assert bounded["step_was_clamped"] is True
+        assert bounded["step_clamp_reason"] == "rate"
+        assert bounded["step_delta"] == pytest.approx(0.01)
+        assert bounded["back_command"] == [-1.0, -1.0]
+        assert bounded["back_delta"] == pytest.approx(0.01)
+        assert bounded["max_step_delta"] == pytest.approx(0.01)
+        assert bounded["keeps_previous_state"] is True
+
+    def test_bound_is_per_joint(self, rate: dict) -> None:
+        # joint 0: 0.5/s -> 0.005/tick; joint 1: 2.0/s -> 0.02/tick
+        assert rate["per_joint"]["step_command"] == [-0.995, -0.98]
+        assert rate["per_joint"]["reasons"] == "rate"
+
+    def test_rate_and_position_both_bind(self, rate: dict) -> None:
+        both = rate["both_bounds"]
+        assert both["command"] == [1.0, 1.0]
+        assert both["was_clamped"] is True
+        assert both["clamp_reason"] == "rate+position"
+
+    def test_a_bound_without_dt_is_refused(self, rate: dict) -> None:
+        assert rate["no_dt_error"].startswith("ValueError:")
+        assert "pass dt" in rate["no_dt_error"]
+
+    def test_layer_passes_its_control_period(self, rate: dict) -> None:
+        # the bounded layer stream steps at max_velocity / control_freq and
+        # therefore cannot finish the ramp inside one chunk
+        limited = rate["layer_rate_limited"]
+        assert limited["emitted"] == 200
+        assert limited["max_step_delta"] == pytest.approx(0.01)
+        assert limited["clamped_count"] == 199
+        assert limited["first"] == pytest.approx(-1.0)
+        assert limited["last"] == pytest.approx(-1.0 + 199 * 0.01, abs=1e-5)
+
+    def test_unbounded_layer_stream_is_unchanged(self, rate: dict) -> None:
+        legacy = rate["layer_legacy"]
+        assert legacy["emitted"] == 200
+        assert legacy["max_step_delta"] == pytest.approx(0.02)
+        assert legacy["clamped_count"] == 0
+        assert legacy["last"] == pytest.approx(1.0)
 
     def test_interpolated_stream_is_smooth_and_ends_at_the_waypoint(
         self, rate: dict
