@@ -76,13 +76,15 @@ class TestCellANamespace:
         # DEP-064 (iteration-071), same modules: derive_action_risk is the 1
         # new public function in orchestrator.py (no new class or file;
         # DESTRUCTIVE_RISK_FLOOR / READ_ONLY_RISK_CEILING are constants).
-        assert a["python_files"] == 110
         # DEP-070 (iteration-073): CacheEntryAge is the 1 new class in
         # praxis/calibration_cache.py (3 methods, no new public function, no
         # new file).
-        assert a["public_classes"] == 245
+        # DEP-073 (iteration-075): core/chunk_cursor.py is the 1 new file and
+        # ChunkCursor the 1 new class (no new public function).
+        assert a["python_files"] == 111
+        assert a["public_classes"] == 246
         assert a["public_functions"] == 34
-        assert a["docstring_coverage"] == pytest.approx(0.8781, abs=1e-4)
+        assert a["docstring_coverage"] == pytest.approx(0.8786, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [
@@ -275,7 +277,7 @@ class TestCellHWheel:
         assert w["dashboard_shipped"] == 0
         # +1: isonome/praxis/tools.py (DEP-062 P0); +1: praxis/dispatch.py (DEP-063 P1)
         # +1: isonome/core/reflex_deadline.py (DEP-072 P0)
-        assert w["file_count"] == 114
+        assert w["file_count"] == 115
         assert any("isonome = isonome.cli:app" in ln for ln in w["entry_points"])
         assert w["has_py_typed"] is False
         joined = "\n".join(w["requires_dist"])

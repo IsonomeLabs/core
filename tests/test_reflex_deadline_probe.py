@@ -9,8 +9,9 @@ These tests pin:
 
 * the loop: ``await tick(); await sleep(tick_period)`` — period = work + sleep,
   a 25 ms JEPA turns the 100 Hz loop into ~25 Hz and no counter records it;
-* interpolation: a 5-waypoint chunk emits 400 of 500 commands, drops the last
-  waypoint, and exactly 1 command per tick is executed (0.25%);
+* interpolation: a 5-waypoint chunk emits 500 of 500 commands and reaches the
+  last waypoint; the ``ChunkCursor`` plays one command per tick — 500 executed
+  over 500 ticks ending on the last waypoint (DEP-073);
 * rate limit: none — two consecutive control steps may jump the full range
   (−1 → +1) and the enforcer is stateless;
 * the watchdog: config field 10 ms has no reader outside its own constructor,
@@ -146,26 +147,49 @@ class TestInterpolation:
     def test_ratio_defaults(self, interp: dict) -> None:
         assert interp["ratio"] == 100
 
-    def test_emits_fewer_commands_than_the_chunk_spans(self, interp: dict) -> None:
-        assert interp["emitted"] == 400
+    def test_emits_the_flat_command_count(self, interp: dict) -> None:
+        # DEP-073 fixed: n * ratio samples, no missing sample
+        assert interp["emitted"] == 500
         assert interp["flat_expected"] == 500
-        assert interp["missing"] == 100
+        assert interp["missing"] == 0
 
-    def test_last_waypoint_is_never_emitted(self, interp: dict) -> None:
+    def test_last_waypoint_is_emitted(self, interp: dict) -> None:
         assert interp["last_waypoint"] == 4.0
-        assert interp["last_emitted"] == pytest.approx(3.99)
-        assert interp["reaches_last_waypoint"] is False
+        assert interp["last_emitted"] == pytest.approx(4.0)
+        assert interp["reaches_last_waypoint"] is True
 
-    def test_only_first_command_is_executed(self, interp: dict) -> None:
+    def test_one_command_per_tick_of_the_stream(self, interp: dict) -> None:
         ex = interp["execution"]
         assert ex["act_calls_per_tick"] == 1
         assert ex["commands_executed_per_tick"] == 1
-        assert ex["commands_interpolated_per_tick"] == 400
-        assert ex["executed_fraction"] == pytest.approx(0.0025)
+        assert ex["commands_interpolated_per_tick"] == 500
+        assert ex["executed_fraction"] == pytest.approx(0.002)
 
-    def test_policy_at_10hz_still_emits_ratio_minus_one(self, interp: dict) -> None:
+    def test_cursor_plays_the_chunk_to_its_last_waypoint(self, interp: dict) -> None:
+        # DEP-073 exit question: 5 waypoints, 1 Hz policy, 100 Hz control
+        cursor = interp["cursor"]
+        assert cursor["interpolated_stream_len"] == 500
+        assert cursor["ticks"] == 500
+        assert cursor["act_calls"] == 500
+        assert cursor["commands_executed"] == 500
+        assert cursor["commands_per_tick"] == 1
+        assert cursor["first"] == pytest.approx(0.0)
+        assert cursor["last"] == pytest.approx(cursor["last_waypoint"])
+        assert cursor["reaches_last_waypoint"] is True
+        assert cursor["waypoints_hit"] == cursor["waypoints_expected"] == 5
+
+    def test_stream_is_interpolated_once_per_chunk(self, interp: dict) -> None:
+        cursor = interp["cursor"]
+        assert cursor["interpolations_for_chunk"] == 1
+        assert cursor["cursor_remaining_after_chunk"] == 0
+        assert cursor["cursor_refilled_on_next_tick"] is True
+        assert cursor["refilled_first"] == pytest.approx(0.0)
+
+    def test_policy_at_10hz_emits_ratio_samples_per_waypoint(
+        self, interp: dict
+    ) -> None:
         assert interp["policy10hz"]["ratio"] == 10
-        assert interp["policy10hz"]["emitted"] == 150
+        assert interp["policy10hz"]["emitted"] == 160
 
     def test_interpolation_cost_scales_with_emitted_commands(
         self, interp: dict
@@ -178,11 +202,14 @@ class TestInterpolation:
         assert interp["declared_budget_ms"] == 10.0
         assert interp["process_exceeds_declared_budget"] is True
 
-    def test_async_act_uses_command_zero(self) -> None:
+    def test_async_act_streams_from_the_chunk_cursor(self) -> None:
         from isonome.core.agent import Agent
 
         src = inspect.getsource(Agent._async_act)
-        assert "safe_commands[0]" in src
+        assert "self.chunk_cursor.next(" in src
+        assert "safe_commands[0]" not in src
+        tick_src = inspect.getsource(Agent.tick)
+        assert "if self.chunk_cursor.exhausted:" in tick_src
 
 
 # ---------------------------------------------------------------------------
@@ -217,12 +244,15 @@ class TestRateLimit:
         ]
         assert rate["config_has_velocity_bound"] is False
 
-    def test_interpolated_stream_is_smooth_but_unused(self, rate: dict) -> None:
-        # the interpolated steps are 0.02 apart; the stream is discarded
-        assert rate["interpolated_emitted"] == 100
+    def test_interpolated_stream_is_smooth_and_ends_at_the_waypoint(
+        self, rate: dict
+    ) -> None:
+        # interpolated steps are 0.02 apart; the stream now reaches the last
+        # waypoint and is played by the cursor (DEP-073)
+        assert rate["interpolated_emitted"] == 200
         assert rate["interpolated_step_delta_max"] == pytest.approx(0.02)
-        assert rate["interpolated_last_emitted"] == pytest.approx(0.98)
-        assert rate["interpolated_reaches_end"] is False
+        assert rate["interpolated_last_emitted"] == pytest.approx(1.0)
+        assert rate["interpolated_reaches_end"] is True
 
 
 # ---------------------------------------------------------------------------

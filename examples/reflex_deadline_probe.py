@@ -13,8 +13,9 @@ Five cells, all read-only:
   records each tick's work against ``ReflexConfig.max_latency_ms`` and flags
   every slow tick as an overrun (DEP-072, fixed — the schedule is unchanged);
 * B — interpolation: a 5-waypoint chunk at 1 Hz policy / 100 Hz control emits
-  400 commands (not 500), never reaches the last waypoint, duplicates the
-  boundary, and the agent executes exactly one of them per tick;
+  ``chunk_size * ratio`` commands (500), every waypoint including the last, and
+  the ``ChunkCursor`` plays one command per tick — 500 executed over 500 ticks
+  ending on the last waypoint (DEP-073, fixed);
 * C — rate limit: ``SafetyEnforcer`` clamps position only — two consecutive
   control steps may jump the whole range (−1 → +1) with ``was_clamped False``;
 * D — watchdog: ``ReflexWatchdog`` has no caller, its ``check()`` measures the
@@ -177,7 +178,7 @@ def loop_cell() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# cell B — interpolation: 400 of 500 emitted, last waypoint lost, 1 executed
+# cell B — interpolation: 500 of 500 emitted, last waypoint commanded, cursor
 # ---------------------------------------------------------------------------
 
 
@@ -207,7 +208,7 @@ async def _execution_async() -> dict[str, Any]:
     await agent.shutdown()
 
     rows = [int(c.shape[0]) for c in executed]
-    interpolated = agent.reflex._interpolator.ratio * (CHUNK_LEN - 1)
+    interpolated = agent.reflex._interpolator.ratio * CHUNK_LEN
     return {
         "chunk_len": CHUNK_LEN,
         "interpolator_ratio": agent.reflex._interpolator.ratio,
@@ -217,6 +218,82 @@ async def _execution_async() -> dict[str, Any]:
         "executed_fraction": round(
             (sum(rows) / interpolated) if interpolated else 0.0, 6
         ),
+    }
+
+
+async def _cursor_async() -> dict[str, Any]:
+    """DEP-073 exit question: 5 waypoints at 1 Hz / 100 Hz = 500 commands over 500 ticks."""
+    agent = _make_agent()
+    await agent.boot()
+    agent.mode = AgentMode.RUNTIME
+
+    chunk = (
+        torch.arange(CHUNK_LEN * 14, dtype=torch.float32).reshape(CHUNK_LEN, 14) * 0.01
+    )
+    mapped = agent.soma.naive_mapper.map(chunk)
+
+    async def fake_deliberate(raw: Any, prompt: str, advice: Any) -> Any:
+        return CanonicalActionChunk(actions=chunk, source="probe")
+
+    agent.jepa.deliberate = fake_deliberate  # type: ignore[method-assign]
+
+    executed: list[Any] = []
+    original_act = agent.soma.act
+
+    def record_act(cmd: CorrectedMotorCommand) -> None:
+        executed.append(cmd.commands.detach().clone())
+
+    agent.soma.act = record_act  # type: ignore[method-assign]
+
+    interpolations = 0
+    original_process = agent.reflex.process
+
+    def counting_process(corrected: CorrectedMotorCommand) -> list[Any]:
+        nonlocal interpolations
+        interpolations += 1
+        return original_process(corrected)
+
+    agent.reflex.process = counting_process  # type: ignore[method-assign]
+
+    ticks = CHUNK_LEN * agent.reflex._interpolator.ratio
+    for _ in range(ticks):
+        await agent.tick()
+
+    commands_executed = sum(int(c.shape[0]) for c in executed)
+    acts = len(executed)
+    remaining_at_chunk_end = agent.chunk_cursor.remaining
+    interpolations_for_chunk = interpolations
+    values = [round(float(c[0, 0]), 6) for c in executed]
+    expected = [round(float(v), 6) for v in mapped[:, 0]]
+    waypoints_hit = sum(1 for w in expected if any(abs(v - w) < 1e-6 for v in values))
+    last_waypoint = round(float(mapped[-1, 0]), 6)
+
+    # the tick after the stream is spent re-plans: the cursor refills
+    await agent.tick()
+    refilled_length = agent.chunk_cursor.chunk_length
+    refilled_first = round(float(executed[-1][0, 0]), 6)
+
+    agent.soma.act = original_act  # type: ignore[method-assign]
+    agent.reflex.process = original_process  # type: ignore[method-assign]
+    await agent.shutdown()
+
+    return {
+        "ticks": ticks,
+        "act_calls": acts,
+        "commands_executed": commands_executed,
+        "commands_per_tick": max((int(c.shape[0]) for c in executed), default=0),
+        "first": values[0],
+        "last": values[-1],
+        "last_waypoint": last_waypoint,
+        "reaches_last_waypoint": abs(values[-1] - last_waypoint) < 1e-6,
+        "waypoints_hit": waypoints_hit,
+        "waypoints_expected": len(expected),
+        "interpolations_for_chunk": interpolations_for_chunk,
+        "cursor_remaining_after_chunk": remaining_at_chunk_end,
+        "cursor_refilled_on_next_tick": refilled_length > 0,
+        "refilled_first": refilled_first,
+        "cursor_is_shared": agent.chunk_cursor is not None,
+        "interpolated_stream_len": CHUNK_LEN * agent.reflex._interpolator.ratio,
     }
 
 
@@ -273,6 +350,7 @@ def interpolation_cell() -> dict[str, Any]:
         ),
         "declared_budget_ms": MAX_LATENCY_MS,
         "execution": asyncio.run(_execution_async()),
+        "cursor": asyncio.run(_cursor_async()),
     }
 
 
