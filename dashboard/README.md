@@ -832,6 +832,66 @@ twin of `examples/mcp_surface_probe.py` cell `I` plus an AST read of
   `tool_count`, `names`, `names_match`, `catalog_size`), `flags`, `contract`,
   `contract_held`, `contract_total`, `open_items`.
 
+### ⚠ Tool Risk · Assigned, Not Declared (DEP-064 · iteration-070)
+
+`isonome/praxis/tools.py` declares what each tool may do (5 read-only,
+`write` mutating, `execute` destructive — the `_infer_tool` catch-all). Nothing
+reads those annotations: `cognition/reasoning.py::_compose_actions` sets `risk`
+from the node's **confidence** (`< 0.2` high, `< 0.4` moderate, else low) and
+`ActionOrchestrator.import_from_cognition` copies that string into
+`Action.risk`. So "delete the database" at confidence 0.9 imports as
+`tool_name=execute`, `risk=LOW` — even though `ActionRisk.CRITICAL`'s own
+comment names "delete database". That is **DEP-064**, open, and this panel is
+its static twin of `examples/mcp_surface_probe.py` cell `F` (the risk half)
+plus a live route through the real reasoning engine.
+
+- **Surface row**: `RISK LADDER` `5 classes · trivial → low → moderate → high →
+  critical` (read from `praxis/orchestrator.py`, comments included); `PLANNER
+  RULE` `conf lt 0.2 → high · conf lt 0.4 → moderate · else low` (AST of
+  `_compose_actions`, the two comparisons and the three literals);
+  `PLANNER ANNOTATION REFS` `0 (ignored)`; `ANNOTATIONS` `7 tools · 5
+  read-only · 1 mutating · 1 destructive (execute)`; `ANNOTATION CONSUMERS`
+  `0 outside declaration (praxis/tools.py)` (AST identifier scan of
+  `isonome/**/*.py` for `annotations`, `destructive`, `read_only`,
+  `idempotent`, `ToolAnnotations`, `*Hint`); `ACTION` `12 fields · annotation
+  field absent`.
+- **Measurement row**: `DELETE DB @ 0.9` `LOW · tool execute · annotated
+  destructive → UNDER`; `POLICY` `destructive ≥ HIGH · read-only ≤ TRIVIAL`
+  (DEP-064's proposal); `UNDER · CONFIDENCE` `6` (of 7 confidences);
+  `OVER · HYPOTHESES` `5` (read-only tools assigned LOW at confidence 0.9);
+  `LIVE PRAXIS` `7 tools · 1 destructive · 0 annotated action(s) · 0 under`;
+  `CONTRACT` `5/5`.
+- **Confidence table**: "delete the database" routed through
+  `RecursiveReasoningEngine._compose_actions` → `ActionOrchestrator`
+  `import_from_cognition` at seven confidences. 0.95 / 0.9 / 0.5 / 0.4 → LOW;
+  0.3 / 0.2 → MODERATE; 0.1 → HIGH. Verdict `UNDER` while the destructive tool
+  sits below HIGH (6 rows), `OK` at 0.1.
+- **Hypothesis table**: one phrase per tool at confidence 0.9. All seven → LOW.
+  Five read-only tools are `OVER` (a conservative misclassification — would be
+  TRIVIAL under the policy), `write` is `OK`, "delete the database" is `UNDER`.
+- **Flags**: `DEP-064 · RISK FROM CONFIDENCE, NOT THE TOOL` fires while
+  `under > 0` and no module outside `praxis/tools.py` reads the annotations;
+  `ANNOTATIONS HAVE NO CONSUMER` reports the unread channel. The badge reads
+  `OPEN · RISK FROM CONFIDENCE` (amber) while open and `CLOSED · ANNOTATION
+  DERIVED` once an annotation consumer exists. Open follow-ups reported, not
+  failed: DEP-065 per-tool grant, DEP-066 LLM tool slots, DEP-067
+  `AWAITING_INPUT`.
+- **Contract** (5 statements, `static + route`): the risk ladder is five classes
+  and CRITICAL's comment names "delete database"; the planner's rule is the two
+  confidence thresholds with 0 annotation refs and the 7 routes match it;
+  annotations are declared for the 7 tools (execute the one destructive);
+  "delete the database" routes to `execute` at all 7 confidences; the
+  observation is complete (7 + 7 routes, 7/7 tools reachable). A broken
+  statement turns the warning red and the contract table `FAIL` — the panel
+  does not treat the open DEP-064 as a contract failure.
+- **Honest scope**: it proves the planner rule, the declaration and the
+  mismatch; it does not implement the fix (annotation → risk derivation stays
+  DEP-064) and it does not read the delegation gate (that is DEP-065, cell F's
+  other half). `state["tool_risk"]` is the payload: `static` (full `analyze()`
+  result: `risk_classes`, `planner`, `annotations`, `consumers`, `action`,
+  `policy`), `measured`, `flags`, `contract`, `contract_held`,
+  `contract_total`, `open_items`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
