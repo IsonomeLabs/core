@@ -593,6 +593,91 @@ def _disagreement() -> dict[str, Any]:
 
 
 # ── the owner: who can act ───────────────────────────────────────────────
+def _cli_lookup(*args: str) -> tuple[int, dict[str, Any] | None, str]:
+    """Run the real ``isonome cache lookup``; return (rc, json_or_None, text)."""
+    from typer.testing import CliRunner
+
+    from isonome.cli import app as cli_app
+
+    result = CliRunner().invoke(cli_app, ["cache", "lookup", *args])
+    text = result.output
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    return result.exit_code, payload, text.strip()
+
+
+def _pin_channel() -> dict[str, Any]:
+    """Measure the read-path pin channel (DEP-070) through the real CLI.
+
+    Mirrors ``examples/stale_cert_probe.py::_pin_channel``: a certified entry
+    in a temp cache is read fresh under ``--max-age``, then backdated 24 h and
+    read again (default refusal, ``--allow-stale``, no bound).
+    """
+    from isonome.praxis.calibration_cache import (
+        CacheKey,
+        CalibrationCache,
+        CertifiedPolicyPackage,
+    )
+
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    cache = CalibrationCache(root_dir=tmp / "cache")
+    key = CacheKey(topology_hash=KEY_TOPOLOGY, task_type="reach", vla_version="openvla-test")
+    cache.put(
+        key,
+        CertifiedPolicyPackage(manifest={"certified": True, "success_rate": P0_CLAIM}),
+    )
+    base = ["--cache-root", str(cache.root), KEY_TOPOLOGY, "reach", "openvla-test"]
+    now = time.time()
+
+    fresh_rc, fresh, _fresh_text = _cli_lookup(*base, "--max-age", "3600")
+    fresh_keys = sorted(fresh.keys()) if fresh else []
+
+    meta_path = cache._entry_dir(key, "public") / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["created_at"] = now - 86400.0
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    stale_rc, _stale_payload, stale_text = _cli_lookup(*base, "--max-age", "3600")
+    allow_rc, allow_payload, _allow_text = _cli_lookup(
+        *base, "--max-age", "3600", "--allow-stale"
+    )
+    unbounded_rc, unbounded_payload, _unbounded_text = _cli_lookup(*base)
+
+    age = cache.entry_age(key, now=now, max_age=3600)
+    return {
+        "age_24h_s": 86400.0,
+        "payload_keys": fresh_keys,
+        "payload_has_age_s": "age_s" in fresh_keys,
+        "payload_has_stale": "stale" in fresh_keys,
+        "fresh_max_age_rc": fresh_rc,
+        "fresh_exact_match": bool(fresh and fresh.get("exact_match") is not None),
+        "fresh_stale": None if not fresh else fresh.get("stale"),
+        "stale_max_age_rc": stale_rc,
+        "stale_refusal_is_error_line": stale_text.startswith("error:"),
+        "stale_refusal_names_revision": "revision 1" in stale_text,
+        "stale_refusal_names_age": "age 86400s" in stale_text,
+        "stale_refusal_names_bound": "--max-age 3600s" in stale_text,
+        "stale_refusal_suggests_override": "--allow-stale" in stale_text,
+        "allow_stale_rc": allow_rc,
+        "allow_stale_exact_match": bool(
+            allow_payload and allow_payload.get("exact_match") is not None
+        ),
+        "allow_stale_stale_flag": None if not allow_payload else allow_payload.get("stale"),
+        "unbounded_rc": unbounded_rc,
+        "unbounded_stale_flag": None
+        if not unbounded_payload
+        else unbounded_payload.get("stale"),
+        "entry_age_s": None if age is None else round(age.age_s or 0.0, 6),
+        "entry_age_reason": None if age is None else age.reason,
+        "get_refuses_stale": cache.get(key, now=now, max_age=3600) is None,
+        "get_passes_fresh": cache.get(key, now=now, max_age=86400.0 * 2) is not None,
+        "is_stale_24h": cache.is_stale(key, now=now, max_age=3600),
+        "is_stale_unbounded": cache.is_stale(key, now=now),
+    }
+
+
 def _owner(root: pathlib.Path, facts: dict[str, Any]) -> dict[str, Any]:
     import inspect
 
@@ -644,10 +729,12 @@ def _owner(root: pathlib.Path, facts: dict[str, Any]) -> dict[str, Any]:
             "lookup_options": lookup_options,
             "lookup_has_max_age": any("age" in o for o in lookup_options),
             "lookup_has_json_flag": any("json" in o for o in lookup_options),
+            "lookup_has_allow_stale": any("stale" in o for o in lookup_options),
             "lookup_refusal_mentions_age": any(
                 t in lookup_src for t in ("max_age", "age_s", "stale", "now=")
             ),
         },
+        "pin_channel": _pin_channel(),
         "report": {
             "get_call_sites": get_sites,
             "lookup_payload_keys": payload_keys,
@@ -656,7 +743,12 @@ def _owner(root: pathlib.Path, facts: dict[str, Any]) -> dict[str, Any]:
             "payload_has_created_at": "created_at" in payload_keys,
             "meta_has_created_at": "created_at" in meta,
             "payload_has_evidence": "sim_metrics" in payload_keys,
-            "cli_refusal_condition": "uncertified only (is_certified_package false)",
+            "cli_refusal_condition": (
+                "uncertified, or stale under --max-age "
+                "(--allow-stale / --include-uncertified override)"
+                if any(t in lookup_src for t in ("max_age", "age_s", "stale", "now="))
+                else "uncertified only (is_certified_package false)"
+            ),
         },
         "joint": {
             "modules_importing_both_cache_and_calibrator": both,
@@ -707,15 +799,15 @@ def _contract(
             and measured["repeated_fixed_test"]["ever_alarm_rate"] > ALPHA
         ),
         "delay_orders_point_before_contract_and_e_before_window": bool(order_ok),
-        "no_pin_field_no_age_no_owner": (
+        "stale_is_a_read_path_predicate": (
             pin["owner_field_matches"] == []
-            and not report["payload_has_age"]
-            and not report["payload_has_created_at"]
-            and not pin["get_accepts_now_or_max_age"]
-            and not pin["lookup_has_max_age"]
-            and not pin["lookup_has_json_flag"]
-            and not pin["lookup_refusal_mentions_age"]
             and report["meta_has_created_at"]
+            and not report["payload_has_created_at"]
+            and pin["get_accepts_now_or_max_age"]
+            and report["payload_has_age"]
+            and pin["lookup_has_max_age"]
+            and pin["lookup_has_allow_stale"]
+            and pin["lookup_refusal_mentions_age"]
             and joint["modules_importing_both_count"] == 0
         ),
     }
@@ -766,14 +858,31 @@ def analyze(root: str | pathlib.Path) -> dict[str, Any]:
         and owner["joint"]["modules_importing_both_count"] == 0,
         "dep070": (
             not owner["pin"]["get_accepts_now_or_max_age"]
-            and not owner["report"]["payload_has_age"]
-            and owner["pin"]["owner_field_matches"] == []
+            or not owner["report"]["payload_has_age"]
+            or not owner["pin"]["lookup_has_max_age"]
+            or not owner["pin"]["lookup_has_allow_stale"]
+            or not owner["pin"]["lookup_refusal_mentions_age"]
+            or owner["pin"]["owner_field_matches"] != []
         ),
         "dep071": not claim["claim_carries_episodes"],
         "monitor_implemented": monitor["implemented"],
         "claim_carries_evidence": claim["claim_carries_episodes"],
         "age_on_read": owner["pin"]["get_accepts_now_or_max_age"],
+        "pin_channel_reads_age": bool(
+            owner["pin_channel"]["fresh_exact_match"]
+            and owner["pin_channel"]["stale_max_age_rc"] == 4
+            and owner["pin_channel"]["allow_stale_rc"] == 0
+        ),
     }
+    open_items = [
+        dep
+        for dep, is_open in (
+            ("DEP-069", flags["dep069"]),
+            ("DEP-070", flags["dep070"]),
+            ("DEP-071", flags["dep071"]),
+        )
+        if is_open
+    ]
     return {
         "available": True,
         "static": {"claim": claim, "monitor": monitor, "owner": owner},
@@ -782,7 +891,7 @@ def analyze(root: str | pathlib.Path) -> dict[str, Any]:
         "contract": contract,
         "contract_held": held,
         "contract_total": len(contract),
-        "open_items": list(OPEN_ITEMS),
+        "open_items": open_items,
     }
 
 

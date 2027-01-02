@@ -2698,7 +2698,8 @@
       <span title="median outcomes to alarm at 0.97 / 0.95 / 0.90 / 0.85 / 0.70, testing the contract threshold 0.99">DELAY (CONTRACT): <strong id="sc-delayk">--</strong></span>
       <span title="same drift points but testing the reported point estimate 0.994">DELAY (POINT): <strong id="sc-delayc">--</strong></span>
       <span title="a rolling-mean comparator over the calibrator's 200-outcome window, alarm at mean below p0 - 0.05">WINDOW FLOOR: <strong id="sc-window">--</strong></span>
-      <span title="CalibrationCache.get signature and the `cache lookup` options: is there a now/max_age, a --max-age, a --json?">PIN CHANNEL: <strong id="sc-pin">--</strong></span>
+      <span title="CalibrationCache.get signature and the `cache lookup` options: is there a now/max_age, a --max-age, a --allow-stale?">PIN CHANNEL: <strong id="sc-pin">--</strong></span>
+      <span title="the pin channel measured through the real CLI on a temp cache: fresh under --max-age, then backdated 24 h (refuse / --allow-stale)">PIN MEASURED: <strong id="sc-pinch">--</strong></span>
       <span title="cache.put / cache.get call sites inside the modules that import the cache, and loop modules with cache access">ENTRY POINTS: <strong id="sc-sites">--</strong></span>
       <span title="modules importing both the praxis cache and the calibrator — the join that does not exist">JOIN: <strong id="sc-joint">--</strong></span>
       <span title="the live reasoning calibrator's outcome stream read as a claim's evidence: log10 of the e-value at the contract threshold">LIVE e (0.99): <strong id="sc-live">--</strong></span>
@@ -6936,7 +6937,7 @@ function renderStaleCert(state) {
   const ids = ["sc-claim", "sc-carries", "sc-evidence", "sc-claimreaders", "sc-evidreaders",
                "sc-age", "sc-ownerfields", "sc-write", "sc-monitor", "sc-impl", "sc-null",
                "sc-fixed", "sc-delayk", "sc-delayc", "sc-window", "sc-pin", "sc-sites",
-               "sc-joint", "sc-live", "sc-contract"];
+               "sc-joint", "sc-live", "sc-contract", "sc-pinch"];
   const zero = () => {
     ids.forEach((id) => put(id, "--"));
   };
@@ -6983,7 +6984,11 @@ function renderStaleCert(state) {
   const er = c.evidence_readers || [];
   put("sc-evidreaders", er.length ? er.join(", ") : "0 readers");
   put("sc-age", (c.snapshot_has_age_field ? "present" : "none") +
-      " \u00b7 meta.created_at " + (c.meta_created_at_present ? "present, dropped by the read path" : "absent"));
+      " \u00b7 meta.created_at " + (c.meta_created_at_present
+        ? (pin.get_accepts_now_or_max_age
+            ? "present, read into age_s at lookup (max_age bound)"
+            : "present, dropped by the read path")
+        : "absent"));
   const ownf = c.owner_field_matches || [];
   put("sc-ownerfields", ownf.length ? ownf.join(", ") : "0 in meta + manifest");
   put("sc-write", (c.write_s === undefined ? "--" : String(c.write_s) + " s") +
@@ -7023,9 +7028,18 @@ function renderStaleCert(state) {
 
   put("sc-pin", "get(" + (pin.get_signature || []).join(",") + ") \u00b7 now/max_age " +
       (pin.get_accepts_now_or_max_age ? "yes" : "no") + " \u00b7 --max-age " +
-      (pin.lookup_has_max_age ? "yes" : "no") + " \u00b7 --json " +
+      (pin.lookup_has_max_age ? "yes" : "no") + " \u00b7 --allow-stale " +
+      (pin.lookup_has_allow_stale ? "yes" : "no") + " \u00b7 --json " +
       (pin.lookup_has_json_flag ? "yes" : "no") + " \u00b7 refusal mentions age " +
       (pin.lookup_refusal_mentions_age ? "yes" : "no"));
+  const pc = own.pin_channel || {};
+  const rc = (v) => (v === undefined || v === null ? "--" : String(v));
+  put("sc-pinch", "fresh rc " + rc(pc.fresh_max_age_rc) + " \u00b7 24 h rc " +
+      rc(pc.stale_max_age_rc) + " \u00b7 --allow-stale rc " + rc(pc.allow_stale_rc) +
+      " \u00b7 age " +
+      (pc.entry_age_s === undefined || pc.entry_age_s === null ? "--" : Number(pc.entry_age_s).toFixed(0) + " s") +
+      " \u00b7 payload age_s " + (pc.payload_has_age_s ? "yes" : "no") +
+      " \u00b7 refusal names age " + (pc.stale_refusal_names_age ? "yes" : "no"));
   put("sc-sites", String(refresh.put_call_site_count) + " put \u00b7 " +
       (report.get_call_sites || []).length + " get \u00b7 " +
       (refresh.loop_modules_with_cache_access || []).length + " loop module(s) with cache access");
@@ -7062,7 +7076,7 @@ function renderStaleCert(state) {
       "DEP-069 \u00b7 NO MONITOR, NO JOIN</span>" +
     '<span class="credit-flag ' + (flags.dep070 ? "credit-flag-active" : "credit-flag-clear") + '">' +
       (flags.dep070 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") +
-      "DEP-070 \u00b7 NO AGE, NO PIN CHANNEL</span>" +
+      (flags.dep070 ? "DEP-070 \u00b7 NO AGE, NO PIN CHANNEL" : "DEP-070 \u00b7 AGE READ, PIN ON THE READ PATH") + "</span>" +
     '<span class="credit-flag ' + (flags.dep071 ? "credit-flag-active" : "credit-flag-clear") + '">' +
       (flags.dep071 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") +
       "DEP-071 \u00b7 THE CLAIM CARRIES NO EVIDENCE</span>" +
@@ -7122,7 +7136,7 @@ function renderStaleCert(state) {
     loop_never_touches_the_cache: "LOOP \u00b7 0 loop modules import the cache \u2014 no tick can read or refresh a claim",
     monitor_is_anytime_valid_not_repeated: "MONITOR \u00b7 mixture e-process null ever-alarm \u2264 \u03b1 at both p0s; a repeated fixed z-test fires on 0.415 of stable streams",
     delay_orders_point_before_contract_and_e_before_window: "DELAY \u00b7 the point test alarms before the contract, the e-process before the window, at every drift",
-    no_pin_field_no_age_no_owner: "PIN \u00b7 no owner field, no age in the payload, no now/max_age, no --max-age/--json; meta.created_at exists and is dropped",
+    stale_is_a_read_path_predicate: "PIN \u00b7 no owner field; age read from meta.created_at at lookup (get now/max_age, payload age_s, --max-age/--allow-stale, refusal names age); raw created_at not echoed",
   };
   const keys = Object.keys(contract);
   cthead.innerHTML = "<tr>" +

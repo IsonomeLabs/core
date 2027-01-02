@@ -8,14 +8,20 @@ a repeated fixed z-test, and re-reads the owner facts from source (put/get call
 sites, signatures, CLI options, loop modules, cache+calibrator importers).
 
   DEP-069  no anytime-valid monitor in isonome/ and 0 modules import both the
-           cache and the calibrator — the join does not exist
-  DEP-070  no pin channel: get() takes no now/max_age, the payload has no age,
-           no field can hold an owner, lookup has no --max-age/--json
+           cache and the calibrator — the join does not exist   (still open)
+  DEP-070  the pin channel: was "no now/max_age, no age in the payload, no
+           field for an owner, no --max-age/--json" — CLOSED in iteration-073
+           (get(now=, max_age=), age_s in the payload, --max-age /
+           --allow-stale / --json, the refusal names the age and the revision;
+           still no stored pin field)
   DEP-071  the claim carries no evidence: episodes/successes/threshold live in
            sim_metrics.validation, read only by the unwired unified cache
+           (still open)
 
-All three are open: the flags are True, the contract statements hold in that
-state, and the panel is the observation a fix is read against.
+DEP-069 and DEP-071 remain open; DEP-070 is closed and the contract statement
+that described it now states the read-path predicate (a regression re-opens the
+flag and fails the statement).  The panel is the observation a fix is read
+against.
 """
 
 from __future__ import annotations
@@ -116,6 +122,7 @@ process.stdout.write(JSON.stringify({
   delayc: get("sc-delayc").textContent,
   window: get("sc-window").textContent,
   pin: get("sc-pin").textContent,
+  pinch: get("sc-pinch").textContent,
   sites: get("sc-sites").textContent,
   joint: get("sc-joint").textContent,
   live: get("sc-live").textContent,
@@ -239,13 +246,16 @@ class TestMatchesProbeCells:
         assert owner["pin"]["get_signature"] == cell["pin"]["get_signature"]
         assert owner["pin"]["put_signature"] == cell["pin"]["put_signature"]
         assert owner["pin"]["lookup_options"] == cell["pin"]["lookup_options"]
-        assert owner["pin"]["get_accepts_now_or_max_age"] is False
-        assert owner["pin"]["lookup_has_max_age"] is False
+        assert owner["pin"]["get_accepts_now_or_max_age"] is True
+        assert owner["pin"]["lookup_has_max_age"] is True
+        assert owner["pin"]["lookup_has_allow_stale"] is True
+        # --json is DEP-053's machine channel, not the pin channel
         assert owner["pin"]["lookup_has_json_flag"] is False
-        assert owner["report"]["payload_has_age"] is False
+        assert owner["report"]["payload_has_age"] is True
         assert owner["report"]["payload_has_created_at"] is False
         assert owner["report"]["meta_has_created_at"] is True
         assert owner["joint"]["modules_importing_both_count"] == 0
+        assert owner["pin_channel"] == cell["pin_channel"]
 
     def test_payload_keys_match_cell_D(self, block, probe_cells):
         owner = block["static"]["owner"]
@@ -296,12 +306,19 @@ class TestStaticFacts:
             "isonome/core/unified_calibration_cache.py"
         ]
 
-    def test_the_read_path_drops_created_at(self, block):
+    def test_the_read_path_reads_created_at_into_age_s(self, block):
         claim = block["static"]["claim"]
+        owner = block["static"]["owner"]
         assert claim["meta_created_at_present"] is True
+        # no stored age field on the snapshot: age is computed on read (DEP-070)
         assert claim["snapshot_has_age_field"] is False
-        assert block["static"]["owner"]["report"]["payload_has_created_at"] is False
-        assert block["static"]["owner"]["report"]["payload_has_age"] is False
+        assert owner["report"]["payload_has_created_at"] is False
+        assert owner["report"]["payload_has_age"] is True
+        pc = owner["pin_channel"]
+        assert pc["entry_age_s"] == 86400.0
+        assert pc["entry_age_reason"] == "max_age_exceeded"
+        assert pc["is_stale_24h"] is True
+        assert pc["get_refuses_stale"] is True
 
     def test_meta_has_created_at_and_nothing_that_could_hold_a_pin(self, block):
         claim = block["static"]["claim"]
@@ -337,22 +354,31 @@ class TestStaticFacts:
         assert mon["threshold_e"] == 1.0 / mon["alpha"]
         assert all(a < mon["p0_contract"] for a in mon["alternative_grid"])
 
-    def test_the_get_signature_takes_no_clock(self, block):
+    def test_the_get_signature_takes_a_clock(self, block):
         pin = block["static"]["owner"]["pin"]
-        assert pin["get_signature"] == ["self", "key", "namespace", "revision"]
-        assert pin["get_accepts_now_or_max_age"] is False
+        assert pin["get_signature"] == [
+            "self",
+            "key",
+            "namespace",
+            "revision",
+            "now",
+            "max_age",
+        ]
+        assert pin["get_accepts_now_or_max_age"] is True
 
-    def test_the_lookup_has_no_age_and_no_json(self, block):
+    def test_the_lookup_has_age_and_stale_flags(self, block):
         pin = block["static"]["owner"]["pin"]
-        assert pin["lookup_has_max_age"] is False
+        assert pin["lookup_has_max_age"] is True
+        assert pin["lookup_has_allow_stale"] is True
         assert pin["lookup_has_json_flag"] is False
-        assert pin["lookup_refusal_mentions_age"] is False
+        assert pin["lookup_refusal_mentions_age"] is True
         assert "--include-uncertified" in pin["lookup_options"]
+        assert pin["owner_field_matches"] == []
 
     def test_two_put_sites_and_one_get_site(self, block):
         owner = block["static"]["owner"]
         assert owner["refresh"]["put_call_site_count"] == 2
-        assert owner["report"]["get_call_sites"] == ["isonome/cli.py:567"]
+        assert owner["report"]["get_call_sites"] == ["isonome/cli.py:585"]
         assert owner["refresh"]["loop_modules_with_cache_access"] == []
 
     def test_the_join_does_not_exist(self, block):
@@ -441,17 +467,18 @@ class TestContract:
         assert block["contract_held"] == block["contract_total"] == 7
         assert all(block["contract"].values())
 
-    def test_flags_report_the_three_open_items(self, block):
+    def test_flags_report_dep070_closed_and_the_other_two_open(self, block):
         flags = block["flags"]
         assert flags["dep069"] is True
-        assert flags["dep070"] is True
+        assert flags["dep070"] is False
         assert flags["dep071"] is True
         assert flags["monitor_implemented"] is False
         assert flags["claim_carries_evidence"] is False
-        assert flags["age_on_read"] is False
+        assert flags["age_on_read"] is True
+        assert flags["pin_channel_reads_age"] is True
 
-    def test_open_items_are_the_three_blockers(self, block):
-        assert block["open_items"] == ["DEP-069", "DEP-070", "DEP-071"]
+    def test_open_items_are_the_two_remaining_blockers(self, block):
+        assert block["open_items"] == ["DEP-069", "DEP-071"]
 
     def _parts(self, block):
         st = block["static"]
@@ -557,31 +584,69 @@ class TestContract:
         claim, mon, owner, measured = self._parts(block)
         owner["pin"]["owner_field_matches"] = ["expires_at"]
         assert (
-            _contract(claim, mon, owner, measured)["no_pin_field_no_age_no_owner"]
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
             is False
         )
 
-    def test_a_now_parameter_fails_the_pin_statement(self, block):
+    def test_losing_the_now_parameter_fails_the_pin_statement(self, block):
         claim, mon, owner, measured = self._parts(block)
-        owner["pin"]["get_accepts_now_or_max_age"] = True
+        owner["pin"]["get_accepts_now_or_max_age"] = False
         assert (
-            _contract(claim, mon, owner, measured)["no_pin_field_no_age_no_owner"]
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
             is False
         )
 
-    def test_a_max_age_flag_fails_the_pin_statement(self, block):
+    def test_losing_the_max_age_flag_fails_the_pin_statement(self, block):
         claim, mon, owner, measured = self._parts(block)
-        owner["pin"]["lookup_has_max_age"] = True
+        owner["pin"]["lookup_has_max_age"] = False
         assert (
-            _contract(claim, mon, owner, measured)["no_pin_field_no_age_no_owner"]
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
             is False
         )
 
-    def test_a_refusal_that_mentions_age_fails_the_pin_statement(self, block):
+    def test_losing_the_allow_stale_flag_fails_the_pin_statement(self, block):
         claim, mon, owner, measured = self._parts(block)
-        owner["pin"]["lookup_refusal_mentions_age"] = True
+        owner["pin"]["lookup_has_allow_stale"] = False
         assert (
-            _contract(claim, mon, owner, measured)["no_pin_field_no_age_no_owner"]
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
+            is False
+        )
+
+    def test_a_refusal_that_forgets_age_fails_the_pin_statement(self, block):
+        claim, mon, owner, measured = self._parts(block)
+        owner["pin"]["lookup_refusal_mentions_age"] = False
+        assert (
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
+            is False
+        )
+
+    def test_a_payload_without_age_s_fails_the_pin_statement(self, block):
+        claim, mon, owner, measured = self._parts(block)
+        owner["report"]["payload_has_age"] = False
+        assert (
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
+            is False
+        )
+
+    def test_a_payload_that_echoes_created_at_fails_the_pin_statement(self, block):
+        claim, mon, owner, measured = self._parts(block)
+        owner["report"]["payload_has_created_at"] = True
+        assert (
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
             is False
         )
 
@@ -589,7 +654,9 @@ class TestContract:
         claim, mon, owner, measured = self._parts(block)
         owner["joint"]["modules_importing_both_count"] = 1
         assert (
-            _contract(claim, mon, owner, measured)["no_pin_field_no_age_no_owner"]
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
             is False
         )
 
@@ -597,7 +664,9 @@ class TestContract:
         claim, mon, owner, measured = self._parts(block)
         owner["report"]["meta_has_created_at"] = False
         assert (
-            _contract(claim, mon, owner, measured)["no_pin_field_no_age_no_owner"]
+            _contract(claim, mon, owner, measured)[
+                "stale_is_a_read_path_predicate"
+            ]
             is False
         )
 
@@ -615,9 +684,9 @@ class TestServerWiring:
         assert sc["available"] is True
         assert sc["contract_held"] == sc["contract_total"] == 7
         assert sc["flags"]["dep069"] is True
-        assert sc["flags"]["dep070"] is True
+        assert sc["flags"]["dep070"] is False
         assert sc["flags"]["dep071"] is True
-        assert len(sc["open_items"]) == 3
+        assert sc["open_items"] == ["DEP-069", "DEP-071"]
 
     def test_static_block_is_cached(self):
         _STALE_CERT_CACHE.clear()
@@ -764,7 +833,7 @@ class TestRender:
         assert rendered["evidreaders"] == "isonome/core/unified_calibration_cache.py"
         assert (
             rendered["age"]
-            == "none \u00b7 meta.created_at present, dropped by the read path"
+            == "none \u00b7 meta.created_at present, read into age_s at lookup (max_age bound)"
         )
         assert rendered["ownerfields"] == "0 in meta + manifest"
         assert "one real run, 20 episodes, threshold 0" in rendered["write"]
@@ -793,8 +862,14 @@ class TestRender:
     def test_owner_cells_render(self, rendered):
         assert (
             rendered["pin"]
-            == "get(self,key,namespace,revision) \u00b7 now/max_age no \u00b7 --max-age no "
-            "\u00b7 --json no \u00b7 refusal mentions age no"
+            == "get(self,key,namespace,revision,now,max_age) \u00b7 now/max_age yes "
+            "\u00b7 --max-age yes \u00b7 --allow-stale yes \u00b7 --json no "
+            "\u00b7 refusal mentions age yes"
+        )
+        assert (
+            rendered["pinch"]
+            == "fresh rc 0 \u00b7 24 h rc 4 \u00b7 --allow-stale rc 0 \u00b7 age 86400 s "
+            "\u00b7 payload age_s yes \u00b7 refusal names age yes"
         )
         assert (
             rendered["sites"]
@@ -807,11 +882,13 @@ class TestRender:
         assert "no alarm" in rendered["live"]
         assert "claim not attached, no age" in rendered["live"]
 
-    def test_flags_name_the_three_open_items(self, rendered):
+    def test_flags_name_the_open_items_and_the_closed_pin_channel(self, rendered):
         assert "DEP-069 \u00b7 NO MONITOR, NO JOIN" in rendered["flags"]
-        assert "DEP-070 \u00b7 NO AGE, NO PIN CHANNEL" in rendered["flags"]
+        assert "OPEN \u00b7 DEP-069" in rendered["flags"]
+        assert "CLEAR \u00b7 DEP-070 \u00b7 AGE READ, PIN ON THE READ PATH" in rendered["flags"]
         assert "DEP-071 \u00b7 THE CLAIM CARRIES NO EVIDENCE" in rendered["flags"]
-        assert rendered["flags"].count("credit-flag-active") == 4
+        assert "2 FOLLOW-UPS: DEP-069 \u00b7 DEP-071" in rendered["flags"]
+        assert rendered["flags"].count("credit-flag-active") == 3
 
     def test_claim_table_has_seven_rows(self, rendered):
         assert rendered["tbody"].count("<tr>") == 7
@@ -829,7 +906,7 @@ class TestRender:
         assert rendered["warningDisplay"] == "block"
         assert "DIRECTION 14 OPEN" in rendered["warning"]
         assert "carries no episodes, successes or threshold" in rendered["warning"]
-        assert "takes no now/max_age" in rendered["warning"]
+        assert "the read path has no age and no pin" not in rendered["warning"]
         assert "no anytime-valid monitor exists" in rendered["warning"]
         assert "gap 0.294" in rendered["warning"]
 
@@ -848,7 +925,7 @@ class TestRenderRegression:
         la = LiveAgent()
         payload = extract_agent_state(la.agent)
         broken = copy.deepcopy(block)
-        broken["contract"]["no_pin_field_no_age_no_owner"] = False
+        broken["contract"]["stale_is_a_read_path_predicate"] = False
         payload["stale_cert"] = {
             "available": True,
             "static": broken["static"],

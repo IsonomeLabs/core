@@ -166,11 +166,12 @@ class TestTreeMatchesProbe:
         assert cli["groups"] == cell["groups"] == ["cache"]
         assert cli["arguments_total"] == cell["arguments_total"] == 9
         # 29 in DEP-058: cache lookup --revision / --include-uncertified
-        assert cli["options_total"] == cell["options_total"] == 29
+        # 31 in DEP-070: cache lookup --max-age / --allow-stale
+        assert cli["options_total"] == cell["options_total"] == 31
         assert cli["options_with_short"] == cell["options_with_short"] == 19
-        assert cli["options_with_default"] == cell["options_with_default"] == 23
+        assert cli["options_with_default"] == cell["options_with_default"] == 24
         assert cli["options_required"] == cell["options_required"] == 1
-        assert cli["flags_total"] == cell["flags_total"] == 2
+        assert cli["flags_total"] == cell["flags_total"] == 3
         assert cli["commands_with_examples"] == cell["commands_with_examples"] == 0
         assert sorted(cli["arguments_missing_help"]) == sorted(cell["arguments_missing_help"])
         assert sorted(cli["options_missing_help"]) == sorted(cell["options_missing_help"])
@@ -180,7 +181,7 @@ class TestTreeMatchesProbe:
         assert set(probe_nodes) == set(cli["leaf_commands"])
         for cmd in cli["commands"]:
             assert cmd["help_chars"] == probe_nodes[cmd["path"]]["help_chars"], cmd["path"]
-        assert cli["help_chars_total"] == 1088
+        assert cli["help_chars_total"] == 1481
         assert cli["commands_with_docstring"] == 8
 
     def test_root_surface(self, cli):
@@ -471,9 +472,9 @@ class TestRender:
         assert out["commands"] == "8"
         assert out["groups"] == "cache"
         assert out["args"] == "2/9"
-        assert out["opts"] == "21/29"
+        assert out["opts"] == "23/31"
         assert out["examples"] == "0"
-        assert out["helpchars"] == "1088"
+        assert out["helpchars"] == "1481"
         assert out["exitcodes"] == "1 / 3 / 4 / 5"
         assert out["jsoncmds"] == "3"
         assert out["prosecmds"] == "5"
