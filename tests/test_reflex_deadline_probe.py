@@ -84,9 +84,13 @@ class TestLoop:
     def test_period_is_work_plus_sleep(self, loop: dict) -> None:
         assert loop["period_exceeds_sleep_s"] is True
         for work, period in zip(loop["work_ms"], loop["periods_ms"]):
-            # measured seconds are ~ work + 10 ms sleep, with scheduler slop
+            # measured seconds are ~ work + 10 ms sleep, with scheduler slop.
+            # The upper bound is loose on purpose: one GC pause or a busy host
+            # adds tens of ms to a single period (measured 56.86 ms for a
+            # 31.34 ms work tick on a loaded sandbox).  The pin is that the
+            # period tracks the work — not a hard deadline.
             assert period >= work + 9.0
-            assert period <= work + 25.0
+            assert period <= work + 40.0
 
     def test_effective_rate_collapses(self, loop: dict) -> None:
         assert loop["effective_hz"] < 40.0
@@ -112,6 +116,15 @@ class TestLoop:
         assert idle["period_s"] is None  # first tick has no previous start
         assert idle["budget_s"] == pytest.approx(0.01)
         assert idle["work_s"] < 0.01
+
+    def test_cold_first_tick_is_recorded_separately(self, loop: dict) -> None:
+        # DEP-080: the first tick of a fresh process pays one-time warm-up and
+        # can exceed the 10 ms budget; cell A records it and resets the monitor
+        # so the idle tick is measured steady-state (the summary holds 6 ticks).
+        assert loop["cold_first_tick_ms"] > 0.0
+        assert loop["cold_first_overrun"] in (True, False)
+        assert loop["summary"]["ticks"] == 6
+        assert loop["idle_tick_ms"] < loop["slow_jepa_ms"]
 
     def test_summary_reads_the_counters(self, loop: dict) -> None:
         summary = loop["summary"]
@@ -406,37 +419,50 @@ class TestWatchdog:
 
 
 class TestEmergencyStop:
-    def test_two_distinct_classes(self, estop: dict) -> None:
-        assert estop["same_class"] is False
-        assert estop["reflex_stop_is_safety_stop"] is False
-        assert estop["reflex_stop_module"] == "isonome.core.layers.reflex"
+    def test_one_estop_class(self, estop: dict) -> None:
+        assert estop["same_class"] is True
+        assert estop["reflex_stop_is_safety_stop"] is True
+        assert estop["reflex_stop_module"] == "isonome.core.safety"
         assert estop["safety_stop_module"] == "isonome.core.safety"
 
-    def test_reflex_kill_raises_the_reflex_class(self, estop: dict) -> None:
+    def test_reflex_kill_raises_the_one_class(self, estop: dict) -> None:
         assert estop["kill_raised"] == "EmergencyStop"
+        assert estop["caught_by_agent_run_handler"] is True
 
-    def test_agent_run_handler_does_not_catch_it(self, estop: dict) -> None:
-        assert estop["caught_by_agent_run_handler"] is False
-
-    def test_safe_stop_keeps_the_loop_spinning(self, estop: dict) -> None:
+    def test_safe_stop_ends_the_loop(self, estop: dict) -> None:
         ss = estop["safe_stop"]
         assert ss["mode_during_run_after_estop"] == ["safe_stop"]
-        assert ss["tick_calls"] > 2
-        assert ss["stopped"] is False
+        assert ss["tick_calls"] == 2
+        assert ss["stopped"] is True
 
-    def test_safe_stop_sends_no_zero_command(self, estop: dict) -> None:
+    def test_safe_stop_sends_exactly_one_zero_command(self, estop: dict) -> None:
         ss = estop["safe_stop"]
-        assert ss["acts_after_estop"] == 0
-        assert ss["zero_command_sent_after_estop"] is False
+        assert ss["acts_total"] == 2
+        assert ss["acts_after_estop"] == 1
+        assert ss["zero_commands_after_estop"] == 1
+        assert ss["zero_command_sent_after_estop"] is True
+        assert ss["stop_delivered_latch"] is True
 
-    def test_safe_stop_mode_is_lost_at_shutdown(self, estop: dict) -> None:
-        assert estop["safe_stop"]["mode_after_run"] == "idle"
+    def test_safe_stop_mode_survives_shutdown(self, estop: dict) -> None:
+        assert estop["safe_stop"]["mode_after_run"] == "safe_stop"
 
-    def test_run_catches_the_safety_class_only(self) -> None:
+    def test_reflex_kill_is_caught_and_stops_the_body(self, estop: dict) -> None:
+        rk = estop["reflex_kill"]
+        assert rk["escaped_run"] is None
+        assert rk["tick_calls"] == 1
+        assert rk["stopped"] is True
+        assert rk["zero_command_sent"] is True
+        assert rk["mode_after_run"] == "safe_stop"
+
+    def test_run_catches_the_unified_class(self) -> None:
         from isonome.core.agent import Agent
 
         src = inspect.getsource(Agent.run)
         assert "except EmergencyStop:" in src
-        # the handler is bound to isonome.core.safety.EmergencyStop at import
+        assert "_deliver_stop" in src
+        # the handler is bound to isonome.core.safety.EmergencyStop, the class
+        # reflex.py now re-exports
         agent_src = (REPO / "isonome" / "core" / "agent.py").read_text()
         assert "from isonome.core.safety import" in agent_src
+        reflex_src = (REPO / "isonome" / "core" / "layers" / "reflex.py").read_text()
+        assert "from isonome.core.safety import EmergencyStop" in reflex_src

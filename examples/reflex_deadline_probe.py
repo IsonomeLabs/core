@@ -27,9 +27,12 @@ Five cells, all read-only:
   ``ReflexConfig.max_latency_ms``; the measured quantity is a latency (elapsed
   reflex work), a miss fires once and latches a zero ``MotorCommand`` (DEP-075,
   fixed — delivering the stop is DEP-076);
-* E — e-stop: ``isonome.core.layers.reflex.EmergencyStop`` is a different
-  class from ``isonome.core.safety.EmergencyStop``, and ``Agent.run`` catches
-  only the latter — a reflex kill propagates out of the loop.
+* E — e-stop: one ``EmergencyStop`` class; ``SAFE_STOP`` now exits the loop
+  (no tick after it), sends the body exactly one zero command, and survives
+  ``shutdown()``; a reflex kill is caught by ``Agent.run`` instead of escaping
+  it (DEP-076, fixed).  A missed deadline still only latches the stop — the
+  delivery policy is DEP-080 (a warm-up tick misses the 10 ms budget at 35.8 ms
+  against 1.01 ms steady-state).
 
 Run: ``python examples/reflex_deadline_probe.py`` (~8 s, read-only).
 """
@@ -111,6 +114,17 @@ async def _loop_async() -> dict[str, Any]:
     agent = _make_agent()
     await agent.boot()
     agent.mode = AgentMode.RUNTIME
+
+    # Cold start: the first tick of a fresh process pays one-time warm-up
+    # (torch kernels, lazily imported modules).  Measured 35.8 ms against the
+    # 10 ms budget → overrun true — a *cold* tick is not the steady-state idle
+    # tick, so it is recorded and then the monitor is reset (DEP-080).
+    t_cold = time.perf_counter()
+    await agent.tick()
+    cold_ms = (time.perf_counter() - t_cold) * 1000.0
+    cold_report = agent.deadline.last_report
+    agent.deadline.reset()
+
     t0 = time.perf_counter()
     await agent.tick()
     idle_ms = (time.perf_counter() - t0) * 1000.0
@@ -153,6 +167,8 @@ async def _loop_async() -> dict[str, Any]:
     return {
         "tick_period_s": agent.reflex.tick_period,
         "target_hz": round(1.0 / agent.reflex.tick_period, 1),
+        "cold_first_tick_ms": round(cold_ms, 3),
+        "cold_first_overrun": bool(cold_report.overrun) if cold_report else None,
         "idle_tick_ms": round(idle_ms, 3),
         "idle_report": idle_report.to_dict() if idle_report else None,
         "idle_overrun": bool(idle_report.overrun) if idle_report else None,
@@ -631,12 +647,17 @@ def watchdog_cell() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# cell E — two EmergencyStop classes, one caught
+# cell E — one EmergencyStop class; SAFE_STOP stops the loop and the body
 # ---------------------------------------------------------------------------
 
 
+def _is_zero(cmd: Any) -> bool:
+    """True when the command the body received is all zeros."""
+    return float(cmd.commands.abs().max()) == 0.0
+
+
 async def _safe_stop_async() -> dict[str, Any]:
-    """What the governor's e-stop does to the running loop."""
+    """What the governor's e-stop does to the running loop (DEP-076)."""
     agent = _make_agent()
     await agent.boot()
     agent.mode = AgentMode.RUNTIME
@@ -661,16 +682,51 @@ async def _safe_stop_async() -> dict[str, Any]:
         mode_during.append(str(agent.mode.value))
 
     await asyncio.gather(agent.run(duration_s=0.12), observe())
-    acts_after_estop = len(acts) - 1  # tick 1 executed before the stop
+    after = acts[1:]  # tick 1 executed one planned command before the stop
     return {
         "tick_calls": len(calls),
-        "acts_after_estop": max(acts_after_estop, 0),
-        "zero_command_sent_after_estop": any(
-            float(c.command.abs().max()) == 0.0 for c in acts[1:]
-        ),
+        "acts_total": len(acts),
+        "acts_after_estop": len(after),
+        "zero_commands_after_estop": sum(1 for c in after if _is_zero(c)),
+        "zero_command_sent_after_estop": any(_is_zero(c) for c in after),
         "mode_during_run_after_estop": mode_during,
         "mode_after_run": str(agent.mode.value),
+        "stop_delivered_latch": agent._stop_delivered,
         "stopped": len(calls) <= 2,
+    }
+
+
+async def _reflex_kill_async() -> dict[str, Any]:
+    """`reflex.kill()` during a run: the loop must exit, the body gets a zero."""
+    agent = _make_agent()
+    await agent.boot()
+    agent.mode = AgentMode.RUNTIME
+
+    acts: list[Any] = []
+    agent.soma.act = lambda cmd: acts.append(cmd)  # type: ignore[method-assign]
+
+    calls: list[int] = []
+    original_tick = agent.tick
+
+    async def killing_tick() -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            agent.reflex.kill()
+        await original_tick()
+
+    agent.tick = killing_tick  # type: ignore[method-assign]
+    escaped: str | None = None
+    try:
+        await agent.run(duration_s=0.12)
+    except BaseException as exc:  # noqa: BLE001
+        escaped = type(exc).__name__
+    return {
+        "tick_calls": len(calls),
+        "escaped_run": escaped,
+        "acts_total": len(acts),
+        "zero_command_sent": bool(acts) and _is_zero(acts[-1]),
+        "mode_after_run": str(agent.mode.value),
+        "stopped": len(calls) == 1,
     }
 
 
@@ -697,6 +753,7 @@ def estop_cell() -> dict[str, Any]:
         "kill_raised": type(raised).__name__ if raised else None,
         "caught_by_agent_run_handler": caught_by_run,
         "safe_stop": asyncio.run(_safe_stop_async()),
+        "reflex_kill": asyncio.run(_reflex_kill_async()),
     }
 
 
