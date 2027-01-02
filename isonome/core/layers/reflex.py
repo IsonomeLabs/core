@@ -9,6 +9,7 @@ from typing import Iterator, List
 import torch
 
 from isonome.core.layers.base import LayerBase
+from isonome.core.safety import EmergencyStop
 from isonome.core.state import (
     CorrectedMotorCommand,
     JointLimits,
@@ -164,12 +165,6 @@ class SafetyEnforcer:
             emergency_stop=False,
             clamp_reason=clamp_reason,
         )
-
-
-class EmergencyStop(Exception):
-    """Bypasses all layers and stops the robot immediately."""
-
-    pass
 
 
 class ReflexLayer(LayerBase):

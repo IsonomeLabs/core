@@ -98,6 +98,9 @@ class Agent:
 
         # Safety
         self.safety = SafetyGovernor(self)
+        # One stop per agent lifetime (DEP-076): the zero command is delivered
+        # once, then latched so a second e-stop path cannot re-send it.
+        self._stop_delivered = False
 
         # Timing state
         self._last_cortex_tick = 0.0
@@ -141,7 +144,11 @@ class Agent:
         self._running = False
         for layer in (self.plasticity, self.cortex, self.jepa, self.reflex, self.soma):
             await layer.shutdown()
-        self.mode = AgentMode.IDLE
+        # An e-stop is sticky (DEP-076): a clean shutdown returns to IDLE, but a
+        # SAFE_STOP must stay readable as SAFE_STOP — "we stopped because
+        # something tripped" is not the same state as "we were told to stop".
+        if self.mode is not AgentMode.SAFE_STOP:
+            self.mode = AgentMode.IDLE
 
     async def load_kernel(self, path: Optional[Path] = None) -> None:
         """Load a calibrated kernel, transitioning through CALIBRATING."""
@@ -198,8 +205,10 @@ class Agent:
             if self.chunk_cursor.exhausted:
                 # Armed deadline (DEP-075): record the start of the reflex work
                 # and check the end against ReflexConfig.max_latency_ms.  A miss
-                # latches a zero stop command on the watchdog; delivering it is
-                # the e-stop path (DEP-076), so this tick only records the miss.
+                # latches a zero stop command on the watchdog and is logged; it
+                # does not stop the agent by itself — a warm-up tick measures
+                # 35.8 ms against a 10 ms budget and 1.01 ms steady-state
+                # (measured, DEP-080), so the delivery policy is not one miss.
                 self.reflex_watchdog.record_tick()
                 safe_commands = self.reflex.process(corrected_chunk)
                 if not self.reflex_watchdog.check():
@@ -220,6 +229,36 @@ class Agent:
             self.cortex.buffer.add(canonical_chunk, execution_result, raw_state)
         finally:
             self.deadline.end()
+
+    async def _deliver_stop(self) -> bool:
+        """Deliver the one zero command that stops the body (DEP-076).
+
+        The stop command itself is the watchdog's latch (it already holds the
+        body width from the URDF mapper and refuses to invent one): this method
+        only sends it, once.  A second call is a no-op — an e-stop is a latch,
+        not a repeat.  Without a body width the stop cannot be built; that is
+        logged (``agent_stop_not_delivered``) and nothing is sent.
+        """
+        if self._stop_delivered:
+            return False
+        try:
+            stop = self.reflex_watchdog.emergency_stop()
+        except ValueError as exc:
+            self._logger.critical("agent_stop_not_delivered", extra={"error": str(exc)})
+            return False
+        cmd = CorrectedMotorCommand(
+            commands=stop.command.unsqueeze(0),
+            robot_hash=self.soma._robot_hash(),
+        )
+        if self._body_bridge is not None and self._body_bridge.is_connected:
+            await self._body_bridge.act(cmd)
+        else:
+            self.soma.act(cmd)
+        self._stop_delivered = True
+        self._logger.critical(
+            "agent_stop_delivered", extra={"dof": int(stop.command.shape[-1])}
+        )
+        return True
 
     async def _async_perceive(self) -> RawSensorState:
         """Async wrapper around soma.perceive() or the body bridge."""
@@ -267,15 +306,23 @@ class Agent:
         self.mode = AgentMode.RUNTIME
         start = time.monotonic()
         try:
-            while self._running:
+            while self._running and self.mode != AgentMode.SAFE_STOP:
                 if duration_s and (time.monotonic() - start) >= duration_s:
                     break
                 await self.tick()
                 await asyncio.sleep(self.reflex.tick_period)
         except EmergencyStop:
+            # One EmergencyStop class (DEP-076): `SafetyGovernor.emergency_stop`
+            # and `ReflexLayer.kill` now raise/enter the same state, so a reflex
+            # kill lands here instead of escaping the loop.
             self._logger.critical("agent_emergency_stop")
             self.mode = AgentMode.SAFE_STOP
         except asyncio.CancelledError:
             pass
         finally:
+            if self.mode is AgentMode.SAFE_STOP:
+                # Stop the body before shutting the layers down (DEP-076); the
+                # delivery is a latch, so a stop already sent in tick() or by
+                # the watchdog is not repeated.
+                await self._deliver_stop()
             await self.shutdown()
