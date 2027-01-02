@@ -900,13 +900,17 @@ The claim `CalibrationPipeline.run` writes is a point estimate.
 `manifest = {certified: true, success_rate: 0.994, iterations: 2}` — no
 `episodes`, no `successes`, no `threshold`, no `measured_at` — and the evidence
 behind it lives in `sim_metrics.validation`, read only by the unwired
-`core/unified_calibration_cache.py`. The read path drops `meta.created_at`
-(`get(self, key, namespace, revision)` takes no `now`/`max_age`), the lookup
-payload has no `age_s`, no field in meta or manifest can hold an owner, and
-`cache lookup` has no `--max-age` and no `--json`. So "is this certification
-still good?" is undecidable from the claim, and no role in the framework owns
-the answer. Direction 14's answer: **issuer owns claim + expiry, verifier owns
-refusal as a read-path predicate (`age_s` / `E_t`), refresh is issuer-only** —
+`core/unified_calibration_cache.py`. No field in meta or manifest can hold an
+owner, pin or expiry (12 owner tokens over 11 field names = 0). Since
+iteration-073 (DEP-070 resolved) the age is a **read-path predicate**:
+`get(self, key, namespace, revision, now, max_age)` takes a clock and a bound,
+`cache lookup` has `--max-age` / `--allow-stale`, the payload carries `age_s`
+and `stale`, and the refusal names the age, the revision and the bound —
+`meta.created_at` is read, not stored, and the raw `created_at` is not echoed.
+So "is this certification still good?" is now answerable **by a caller who
+passes a bound** — and undecidable from the claim alone. Direction 14's
+answer: **issuer owns claim + expiry, verifier owns refusal as a read-path
+predicate (`age_s` / `E_t`), refresh is issuer-only** —
 and the verifier needs a monitor, an anytime-valid mixture e-process
 (`CertificationMonitor`) over the claim's own outcome stream testing the
 **contract** threshold (0.99), not the reported point estimate (0.994). The
@@ -933,9 +937,9 @@ happens for the claim; its wall time is `write_s`).
   from the manifest`; `EVIDENCE` `sim_metrics.validation: episodes 20 ·
   successes 0 · threshold 0`; `CLAIM READERS` `isonome/cli.py`;
   `EVIDENCE READERS` `isonome/core/unified_calibration_cache.py`; `AGE FIELD`
-  `none · meta.created_at present, dropped by the read path`; `OWNER FIELDS`
-  `0 in meta + manifest`; `WRITE` `1.5 s · one real run, 20 episodes,
-  threshold 0`.
+  `none · meta.created_at present, read into age_s at lookup (max_age bound)`;
+  `OWNER FIELDS` `0 in meta + manifest`; `WRITE` `1.5 s · one real run,
+  20 episodes, threshold 0`.
 - **Surface row 2 (the monitor + the owner)**: `MONITOR` `α 0.05 · threshold e
   20 · 6 alternatives · horizon 2000 · p0 0.994 / 0.99`; `IN SOURCE`
   `0 identifiers (no monitor in isonome/)`; `NULL EVER-ALARM` `0.025 (claim
@@ -943,10 +947,13 @@ happens for the claim; its wall time is `write_s`).
   0.062 if tested once at the end`; `DELAY (CONTRACT)` `274 / 72 / 24 / 11 / 5
   outcomes`; `DELAY (POINT)` `129 / 68 / 15 / 10 / 4 outcomes`; `WINDOW FLOOR`
   `floor 200 · at 0.97 alarm rate 0.66 · median 1166`; `PIN CHANNEL`
-  `get(self,key,namespace,revision) · now/max_age no · --max-age no · --json
-  no · refusal mentions age no`; `ENTRY POINTS` `2 put · 1 get · 0 loop
-  module(s) with cache access`; `JOIN` `0 module(s) import cache +
-  calibrator`; `LIVE e (0.99)` the live reasoning calibrator's last-window
+  `get(self,key,namespace,revision,now,max_age) · now/max_age yes · --max-age
+  yes · --allow-stale yes · --json no · refusal mentions age yes`; `PIN
+  MEASURED` `fresh rc 0 · 24 h rc 4 · --allow-stale rc 0 · age 86400 s ·
+  payload age_s yes · refusal names age yes` (each arm runs the real CLI on a
+  temp cache; `--json` is DEP-053, not this item); `ENTRY POINTS` `2 put ·
+  1 get · 0 loop module(s) with cache access`; `JOIN` `0 module(s) import cache
+  + calibrator`; `LIVE e (0.99)` the live reasoning calibrator's last-window
   e-value; `CONTRACT` `7/7`.
 - **Claim table** (7 rows): `certified`, `success_rate`, `iterations`,
   `episodes`, `successes`, `threshold`, `measured_at` × claim (manifest) |
@@ -955,19 +962,23 @@ happens for the claim; its wall time is `write_s`).
   both.
 - **Delay table** (5 rows): drift p × e median at the point 0.994 × e median
   at the contract 0.99 × window median × window alarm rate.
-- **Flags**: `DEP-069 · NO MONITOR, NO JOIN`, `DEP-070 · NO AGE, NO PIN
-  CHANNEL`, `DEP-071 · THE CLAIM CARRIES NO EVIDENCE` — all three **True**
-  (open); the badge reads `OPEN · AGE IS NOT THE PREDICATE` and the warning
-  restates the three findings with the calibrator's gap (0.7 window against a
-  0.994 claim, gap 0.294). Follow-ups reported, not failed: DEP-069, DEP-070,
-  DEP-071.
+- **Flags**: `DEP-069 · NO MONITOR, NO JOIN` **True**, `DEP-070 · AGE READ,
+  PIN ON THE READ PATH` **False** (cleared by iteration-073), `DEP-071 · THE
+  CLAIM CARRIES NO EVIDENCE` **True**; `open_items` is derived from the flags
+  (`["DEP-069", "DEP-071"]`). The badge reads `OPEN · AGE IS NOT THE PREDICATE`
+  and the warning restates the remaining findings with the calibrator's gap
+  (0.7 window against a 0.994 claim, gap 0.294). Follow-ups reported, not
+  failed: DEP-069, DEP-071.
 - **Contract** (7 statements, `static + measured`): the claim is a point
   estimate without n; evidence lives in `sim_metrics.validation` with one
   reader; entry points are two put / one get; the loop never touches the
   cache; the monitor is anytime-valid (both null rates ≤ α, fixed test > α);
-  delay orders point before contract and e before window; no pin field, no age,
-  no owner. A fix that lands fails the statement it addresses — the panel is
-  the observation a fix is read against, not a failure.
+  delay orders point before contract and e before window;
+  `stale_is_a_read_path_predicate` (no owner field, `now`/`max_age` on `get`,
+  payload `age_s`, `--max-age` / `--allow-stale`, refusal names age, raw
+  `created_at` not echoed, 0 modules import both cache and calibrator). A fix
+  that lands fails the statement it addresses — the panel is the observation a
+  fix is read against, not a failure.
 - **Live read**: the reasoning calibrator's last 200 predictions turned into
   the same e-value at the contract threshold (`log10_e_contract`,
   `alarm_contract`) and at the reference claim (`log10_e_claim`), plus
@@ -978,8 +989,8 @@ happens for the claim; its wall time is `write_s`).
   contract_total, open_items}`. The claim is a real pipeline write, but with
   the cheap config (20 episodes, threshold 0.0, mock validator) so
   `success_rate` is 0.0, not the 0.994 of the DEP-058 run — the structure
-  (manifest vs evidence, no age, no owner) is the measurement, not the number.
-  70 tests in `tests/dashboard/test_stale_cert_viz.py`.
+  (manifest vs evidence, no owner field, age read at lookup) is the measurement,
+  not the number. 73 tests in `tests/dashboard/test_stale_cert_viz.py`.
 
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
