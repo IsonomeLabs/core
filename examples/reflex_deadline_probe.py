@@ -54,7 +54,7 @@ from isonome.core.agent import Agent
 from isonome.core.config import AppConfig, BridgeConfig, ReflexConfig, SomaConfig
 from isonome.core.layers.reflex import EmergencyStop as ReflexEmergencyStop
 from isonome.core.layers.reflex import DofMismatchError, ReflexLayer, SafetyEnforcer
-from isonome.core.safety import AgentMode, ReflexWatchdog
+from isonome.core.safety import AgentMode, DeliveryPolicy, ReflexWatchdog
 from isonome.core.safety import EmergencyStop as SafetyEmergencyStop
 from isonome.core.state import (
     CanonicalActionChunk,
@@ -556,10 +556,12 @@ def rate_limit_cell() -> dict[str, Any]:
 
 
 async def _watchdog_tick_async() -> dict[str, Any]:
-    """One agent tick whose reflex work takes 20 ms (over the 10 ms budget)."""
+    """The agent tick: a cold first miss is warm-up, the second delivers (DEP-080)."""
     agent = _make_agent()
     await agent.boot()
     agent.mode = AgentMode.RUNTIME
+    acts: list[Any] = []
+    agent.soma.act = lambda cmd: acts.append(cmd.commands.detach().clone())
     original = agent.reflex.process
 
     def slow_process(chunk: Any) -> Any:
@@ -567,20 +569,72 @@ async def _watchdog_tick_async() -> dict[str, Any]:
         return original(chunk)
 
     agent.reflex.process = slow_process  # type: ignore[method-assign]
+
+    # observation 1 — the warm-up: one slow tick must not stop the agent
     await agent.tick()
-    watchdog = agent.reflex_watchdog
-    stop = watchdog.stop_command
-    out = {
-        "budget_from_config_ms": watchdog.max_latency_ms,
-        "dof_from_urdf": watchdog.dof,
-        "latency_ms": round(watchdog.last_latency_ms or 0.0, 2),
-        "tripped": watchdog.tripped,
-        "fires": watchdog.fires,
-        "misses": watchdog.misses,
-        "stop_command": stop.command.tolist() if stop is not None else None,
+    w = agent.reflex_watchdog
+    first = {
+        "latency_ms": round(w.last_latency_ms or 0.0, 2),
+        "tripped": w.tripped,
+        "fires": w.fires,
+        "misses": w.misses,
+        "policy_observations": agent.stop_policy.observations,
+        "policy_consecutive": agent.stop_policy.consecutive,
+        "stop_delivered": agent._stop_delivered,
+        "mode_after_tick": str(agent.mode.value),
+        "acts": len(acts),
     }
+
+    # observations 2 and 3 — the next two chunk loads, both over budget
+    agent.chunk_cursor.reset()  # the next chunk load is the next observation
+    await agent.tick()
+    agent.chunk_cursor.reset()
+    before = len(acts)
+    await agent.tick()
+    delivery = {
+        "observations_until_stop": agent.stop_policy.delivered_at,
+        "policy_observations": agent.stop_policy.observations,
+        "policy_consecutive": agent.stop_policy.consecutive,
+        "policy_delivered": agent.stop_policy.delivered,
+        "stop_delivered": agent._stop_delivered,
+        "mode_after_tick": str(agent.mode.value),
+        "acts_total": len(acts),
+        "acts_in_delivery_tick": len(acts) - before,
+        "latency_ms": round(w.last_latency_ms or 0.0, 2),
+        "misses": w.misses,
+        "fires": w.fires,
+        "stop_command_len": None if w.stop_command is None else len(w.stop_command.command.tolist()),
+    }
+
+    # re-arm: clear the latch, then a healthy tick must run again
+    agent.reflex.process = original  # type: ignore[method-assign]
+    cleared = agent.clear_stop()
+    mode_after_clear = str(agent.mode.value)
+    agent.chunk_cursor.reset()
+    before = len(acts)
+    await agent.tick()
+    rearm = {
+        "cleared": cleared,
+        "mode_after_clear": mode_after_clear,
+        "tick_after_clear_acts": len(acts) - before,
+        "mode_after_rearm_tick": str(agent.mode.value),
+        "watchdog_tripped": w.tripped,
+        "stop_delivered_latch": agent._stop_delivered,
+        "policy_delivered": agent.stop_policy.delivered,
+        "policy_observations": agent.stop_policy.observations,
+    }
+    policy = agent.stop_policy.summarize()
     await agent.shutdown()
-    return out
+    return {
+        "budget_from_config_ms": w.max_latency_ms,
+        "dof_from_urdf": w.dof,
+        "first_observation": first,
+        "delivery": delivery,
+        "rearm": rearm,
+        "policy": policy,
+        "policy_type": type(agent.stop_policy).__name__,
+        "policy_module": type(agent.stop_policy).__module__,
+    }
 
 
 def watchdog_cell() -> dict[str, Any]:
@@ -643,6 +697,10 @@ def watchdog_cell() -> dict[str, Any]:
         "stop_command": emergency.command.tolist(),
         "is_emergency_after_failed_estop": watchdog.is_emergency,
         "agent_tick": asyncio.run(_watchdog_tick_async()),
+        # DEP-080 — the delivery decision and its re-arm, outside the agent
+        "delivery_policy": DeliveryPolicy().summarize(),
+        "delivery_policy_module": DeliveryPolicy.__module__,
+        "delivery_policy_hits": _source_hits(r"stop_policy|clear_stop"),
     }
 
 

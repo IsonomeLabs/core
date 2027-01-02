@@ -1026,10 +1026,14 @@ spinning for the rest of the `run()` (11 ticks), no zero command sent, and a
 `shutdown()` that reset the mode to `idle`; iteration-078 unifies the class in
 `isonome.core.safety` (reflex re-exports it), breaks `Agent.run` on `SAFE_STOP`,
 delivers **one** zero command through a latch (`_stop_delivered`), and keeps
-`SAFE_STOP` sticky through shutdown. The loop now closes on the stop, but a
-**missed deadline still only latches it** — the tick plays its command, and the
-delivery/re-arm policy is **DEP-080** (a cold first tick measures ~35.8 ms
-against a 10 ms budget, ~1 ms steady state). This panel is the observation
+`SAFE_STOP` sticky through shutdown. **DEP-080** was that latched stop never
+being delivered — the tick played its command — because a cold first tick
+measures ~35.8 ms against a 10 ms budget (~1 ms steady state) so one miss
+cannot be a stop; iteration-079 adds `DeliveryPolicy` in `isonome.core.safety`
+(one observation = one armed `record_tick`/`check` pair, so one chunk load): the
+first observation is a warm-up that cannot deliver, the second **consecutive**
+over-budget observation delivers **one** zero command and sets `SAFE_STOP`, and
+`Agent.clear_stop()` is the re-arm path. This panel is the observation
 those fixes are read against: the static twin of probe cells A–E, re-derived
 (a real slow tick through `Agent.tick`, a 5-waypoint chunk over 500 control
 ticks, one `SafetyEnforcer` step, a 20 ms reflex work against the watchdog
@@ -1068,9 +1072,11 @@ budget, the e-stop path through a real `run()`).
   "rate+position"`), the no-`dt` `ValueError`, and both layer streams
   (`layer_rate_limited` 200 commands, 199 clamped, step 0.01; `layer_legacy`
   unchanged at step 0.02, 0 clamped).
-- **Watchdog row** (DEP-075, iteration-077): `WATCHDOG` `armed by tick ·
-  budget 10 ms · reflex 21 ms → tripped true · fires 1 · stop 7×zero · healthy
-  fires 0 · emergency_stop() → MotorCommand · 1 callers` — the static side is
+- **Watchdog row** (DEP-075, iteration-077; DEP-080, iteration-079): `WATCHDOG`
+  `armed by tick · budget 10 ms · warm-up miss ~22 ms → tripped true ·
+  delivered false · mode runtime · 2 consecutive misses → one zero 7×stop on
+  observation 3 · mode safe_stop · clear_stop → runtime · healthy fires 0 ·
+  emergency_stop() → MotorCommand · 1 callers` — the static side is
   `watchdog_callers` (a source grep for `ReflexWatchdog|reflex_watchdog`
   excluding the defining module, the two shims and `__init__` → `agent.py`),
   and the measured side is cell D: a healthy check inside the budget is quiet
@@ -1091,11 +1097,19 @@ budget, the e-stop path through a real `run()`).
   still `safe_stop` after `shutdown()`. A `reflex.kill()` in the loop is caught
   the same way (probe cell E `reflex_kill`: 1 tick, `escaped_run null`, one
   zero command, `safe_stop`).
-- **Open item** (DEP-080, reported as a flag): a missed deadline latches the
-  stop but the tick still plays its command — the `agent_tick` cell reads
-  `stop_delivered false` and `mode_after_tick runtime` while `tripped true` and
-  `fires 1`. Delivery needs a policy (how many misses, which clock) and a
-  re-arm path, so it is a decision and not a patch.
+- **Delivery row** (DEP-080, iteration-079): `DELIVERY` `1 warm-up (runtime,
+  plays its command) → 2 consecutive over-budget observations → 1 zero stop on
+  observation 3 · mode safe_stop · clear_stop → runtime` — cell D drives a real
+  `Agent`: the first slow tick (`~22 ms`) trips the watchdog (`tripped true`,
+  `fires 1`, `misses 1`) and is the policy warm-up (`observations 1`,
+  `consecutive 0`, `stop_delivered false`, `mode runtime`, 1 act = the planned
+  command). The next two chunk loads are over budget too; the second of them
+  (observation 3) is the decision (`consecutive 2`, `delivered_at 3`): one zero
+  command goes out *instead of* the tick's planned command (`acts_total 3`,
+  `acts_in_delivery_tick 1`, 7-wide stop) and the mode is `safe_stop`.
+  `Agent.clear_stop()` clears the latch, the watchdog trip and the policy
+  streak, returns `runtime`, and a healthy tick acts again (1 act,
+  `mode runtime`, `watchdog_tripped false`, `policy_observations 1`).
 - **Live row**: `LIVE` `none — the dashboard demo is IsonomeAgent (no reflex
   loop): deadline monitor absent`. The monitor lives on
   `isonome.core.agent.Agent`; the dashboard's demo agent is the pillar-level
@@ -1109,11 +1123,11 @@ budget, the e-stop path through a real `run()`).
   `DEP-073 · CHUNK CURSOR — ONE COMMAND PER TICK`,
   `DEP-074 · RATE BOUND — max_velocity PER TICK, DOF REFUSED`,
   `DEP-075 · WATCHDOG ARMED — ONE-SHOT ZERO STOP` and
-  `DEP-076 · ONE ESTOP CLASS — LOOP EXITS, ZERO SENT, MODE KEPT` read **CLEAR**
-  (a regression re-opens them and fails a contract statement). The one still
-  open is `DEP-080 · LATCHED STOP NOT DELIVERED — A MISS STILL PLAYS ITS
-  COMMAND`, reported as a flag, not a failure.
-- **Contract** (13 statements, `static + measured cells A–E`): the watchdog is
+  `DEP-076 · ONE ESTOP CLASS — LOOP EXITS, ZERO SENT, MODE KEPT` and
+  `DEP-080 · DELIVERY POLICY — 2ND CONSECUTIVE MISS DELIVERS ONE ZERO,
+  clear_stop RE-ARMS` read **CLEAR** (a regression re-opens them and fails a
+  contract statement). No open follow-up remains: `open_items []`.
+- **Contract** (15 statements, `static + measured cells A–E`): the watchdog is
   armed by the tick (one caller, the attribute and the record/check pair in
   `Agent.tick`, budget 10 ms from config, dof 7 from the URDF, a 20 ms reflex
   work trips it once); the miss fires once with a zero stop (healthy quiet, the
@@ -1137,8 +1151,16 @@ budget, the e-stop path through a real `run()`).
   `isonome.core.safety`, re-exported by reflex, caught by `Agent.run`, no
   other `class EmergencyStop` in the package); the e-stop stops the loop with
   one zero (2 ticks, 2 acts, one zero command after the stop, mode `safe_stop`
-  after the run, `stop_delivered true`). All 13 hold; a break turns the warning
-  on.
+  after the run, `stop_delivered true`); a miss delivers a stop after warm-up
+  (the first observation is warm-up: `observations 1`, `consecutive 0`,
+  `stop_delivered false`, `mode runtime`, 1 act; the second consecutive
+  over-budget observation is the decision: `consecutive_misses 2`,
+  `warmup_ticks 1`, `delivered_at 3`, `consecutive 2`, one zero command on
+  observation 3 with `acts_total 3` and `acts_in_delivery_tick 1`, `mode
+  safe_stop`, `fires 1`, `misses 3`); the stop can be cleared (`clear_stop`
+  clears the latch, the trip and the streak, `mode runtime`, the next healthy
+  tick acts, `watchdog_tripped false`, `policy_observations 1`). All 15 hold; a
+  break turns the warning on.
 - **Honest scope**: cells A/B are wall-clock measurements (a slow machine
   widens the work band but cannot make 26 ms < 10 ms or an idle tick over
   budget); the rate-limit and e-stop cells are single-step reads, not a

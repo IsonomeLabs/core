@@ -391,11 +391,68 @@ class TestWatchdog:
         tick = watchdog["agent_tick"]
         assert tick["budget_from_config_ms"] == 10.0
         assert tick["dof_from_urdf"] == 7
-        assert tick["latency_ms"] > 10.0
-        assert tick["tripped"] is True
-        assert tick["fires"] == 1
-        assert tick["misses"] == 1
-        assert tick["stop_command"] == [0.0] * 7
+        first = tick["first_observation"]
+        assert first["latency_ms"] > 10.0
+        assert first["tripped"] is True
+        assert first["fires"] == 1
+        assert first["misses"] == 1
+
+    def test_the_first_miss_is_warmup_and_does_not_deliver(self, watchdog: dict) -> None:
+        # DEP-080: one slow tick is the delivery policy's warm-up — the stop is
+        # latched on the watchdog, the planned command is played, mode RUNTIME.
+        first = watchdog["agent_tick"]["first_observation"]
+        assert first["policy_observations"] == 1
+        assert first["policy_consecutive"] == 0
+        assert first["stop_delivered"] is False
+        assert first["mode_after_tick"] == "runtime"
+        assert first["acts"] == 1
+
+    def test_the_second_consecutive_miss_delivers_one_zero_command(
+        self, watchdog: dict
+    ) -> None:
+        tick = watchdog["agent_tick"]
+        delivery = tick["delivery"]
+        assert delivery["observations_until_stop"] == 3
+        assert delivery["policy_observations"] == 3
+        assert delivery["policy_consecutive"] == 2
+        assert delivery["policy_delivered"] is True
+        assert delivery["stop_delivered"] is True
+        assert delivery["mode_after_tick"] == "safe_stop"
+        assert delivery["misses"] == 3
+        assert delivery["fires"] == 1  # still one latch, one stop
+        assert delivery["stop_command_len"] == 7
+        # three ticks: two planned commands played, then the stop alone
+        assert delivery["acts_total"] == 3
+        assert delivery["acts_in_delivery_tick"] == 1
+
+    def test_clear_stop_rearms_the_tick(self, watchdog: dict) -> None:
+        rearm = watchdog["agent_tick"]["rearm"]
+        assert rearm["cleared"] is True
+        assert rearm["mode_after_clear"] == "runtime"
+        assert rearm["tick_after_clear_acts"] == 1
+        assert rearm["mode_after_rearm_tick"] == "runtime"
+        assert rearm["watchdog_tripped"] is False
+        assert rearm["stop_delivered_latch"] is False
+        assert rearm["policy_delivered"] is False
+        assert rearm["policy_observations"] == 1  # a fresh warm-up
+
+    def test_the_delivery_policy_defaults_and_wiring(self, watchdog: dict) -> None:
+        tick = watchdog["agent_tick"]
+        assert tick["policy_type"] == "DeliveryPolicy"
+        assert tick["policy_module"] == "isonome.core.safety"
+        assert watchdog["delivery_policy"] == {
+            "consecutive_misses": 2,
+            "warmup_ticks": 1,
+            "observations": 0,
+            "consecutive": 0,
+            "warmup_remaining": 1,
+            "delivered": False,
+            "delivered_at": None,
+        }
+        assert watchdog["delivery_policy_hits"] == [
+            "isonome/core/agent.py",
+            "isonome/core/safety.py",
+        ]
 
     def test_motor_command_has_no_emergency_stop_field(self) -> None:
         from isonome.core.state import MotorCommand

@@ -385,12 +385,13 @@ class TestOpenFollowUps:
 
     def test_the_tick_arms_the_watchdog(self, block):
         tick = block["measured"]["watchdog"]["agent_tick"]
+        first = tick["first_observation"]
         assert tick["budget_from_config_ms"] == BUDGET_MS
-        assert tick["dof_from_urdf"] == tick["stop_command_len"] == 7
-        assert tick["tripped"] is True
-        assert tick["fires"] == 1
-        assert tick["misses"] == 1
-        assert tick["latency_ms"] > BUDGET_MS
+        assert tick["dof_from_urdf"] == tick["delivery"]["stop_command_len"] == 7
+        assert first["tripped"] is True
+        assert first["fires"] == 1
+        assert first["misses"] == 1
+        assert first["latency_ms"] > BUDGET_MS
         assert block["static"]["agent_has_watchdog_attr"] is True
         assert block["static"]["tick_arms_watchdog"] is True
 
@@ -408,13 +409,49 @@ class TestOpenFollowUps:
         assert ss["stop_delivered"] is True
         assert block["flags"]["dep076"] is False
 
-    def test_missed_deadline_latches_but_does_not_deliver(self, block):
-        # DEP-080: a miss latches the stop but the tick still plays its
-        # command — the delivery/re-arm policy is a decision, not a patch.
+    def test_the_first_miss_is_warmup_and_does_not_deliver(self, block):
+        # DEP-080: one slow tick is the delivery policy's warm-up — the stop is
+        # latched on the watchdog, the tick still plays its command, RUNTIME.
+        first = block["measured"]["watchdog"]["agent_tick"]["first_observation"]
+        assert first["policy_observations"] == 1
+        assert first["policy_consecutive"] == 0
+        assert first["stop_delivered"] is False
+        assert first["mode_after_tick"] == "runtime"
+        assert first["acts"] == 1
+
+    def test_two_consecutive_misses_deliver_one_zero_command(self, block):
         tick = block["measured"]["watchdog"]["agent_tick"]
-        assert tick["stop_delivered"] is False
-        assert tick["mode_after_tick"] == "runtime"
-        assert block["flags"]["dep080"] is True
+        delivery = tick["delivery"]
+        assert delivery["observations_until_stop"] == 3
+        assert delivery["policy_observations"] == 3
+        assert delivery["policy_consecutive"] == 2
+        assert delivery["policy_delivered"] is True
+        assert delivery["stop_delivered"] is True
+        assert delivery["mode_after_tick"] == "safe_stop"
+        assert delivery["acts_total"] == 3
+        assert delivery["acts_in_delivery_tick"] == 1
+        assert delivery["fires"] == 1
+        assert delivery["misses"] == 3
+        assert delivery["stop_command_len"] == 7
+        assert tick["policy_type"] == "DeliveryPolicy"
+        assert tick["policy_module"] == "isonome.core.safety"
+        assert block["static"]["agent_has_stop_policy_attr"] is True
+        assert block["static"]["tick_observes_delivery_policy"] is True
+        assert block["static"]["tick_delivers_on_decision"] is True
+        assert block["static"]["safety_defines_delivery_policy"] is True
+
+    def test_clear_stop_rearms(self, block):
+        rearm = block["measured"]["watchdog"]["agent_tick"]["rearm"]
+        assert rearm["cleared"] is True
+        assert rearm["mode_after_clear"] == "runtime"
+        assert rearm["tick_after_clear_acts"] == 1
+        assert rearm["mode_after_rearm_tick"] == "runtime"
+        assert rearm["watchdog_tripped"] is False
+        assert rearm["stop_delivered_latch"] is False
+        assert rearm["policy_delivered"] is False
+        assert rearm["policy_observations"] == 1
+        assert block["static"]["agent_has_clear_stop"] is True
+        assert block["flags"]["dep080"] is False
 
 
 class TestContractAndFlags:
@@ -423,26 +460,28 @@ class TestContractAndFlags:
         assert block["flags"]["dep073"] is False
         assert block["flags"]["dep074"] is False
         assert block["flags"]["dep075"] is False
+        assert block["flags"]["dep076"] is False
+        assert block["flags"]["dep080"] is False
         assert block["flags"]["report_is_read_only"] is True
 
-    def test_contract_is_eleven_of_eleven(self, block):
+    def test_contract_is_fifteen_of_fifteen(self, block):
         contract = block["contract"]
-        assert len(contract) == 13
+        assert len(contract) == 15
         assert all(contract.values()), contract
-        assert block["contract_held"] == block["contract_total"] == 13
+        assert block["contract_held"] == block["contract_total"] == 15
         assert "estop_is_one_class" in contract
         assert "estop_stops_the_loop_with_one_zero" in contract
+        assert "miss_delivers_a_stop_after_warmup" in contract
+        assert "stop_can_be_cleared" in contract
 
-    def test_open_items_are_the_one_follow_up(self, block):
-        items = block["open_items"]
-        assert len(items) == 1
-        assert items[0].startswith("DEP-080")
+    def test_no_open_follow_ups_remain(self, block):
+        assert block["open_items"] == []
 
     def test_missing_root_is_unavailable(self, tmp_path):
         res = analyze(tmp_path)
         assert res["available"] is False
         assert res["contract"] == {}
-        assert len(res["open_items"]) == 1
+        assert res["open_items"] == []
 
 
 # ── server wiring ─────────────────────────────────────────────────────
@@ -467,7 +506,7 @@ class TestServerWiring:
         second = _reflex_deadline_state()
         assert first is second
         assert first["available"] is True
-        assert first["contract_held"] == 13
+        assert first["contract_held"] == 15
 
     def test_state_for_without_a_deadline_monitor(self, block):
         payload = _reflex_deadline_state_for(object())
@@ -475,7 +514,7 @@ class TestServerWiring:
         assert payload["live"] == {"reflex": None}
         assert payload["flags"]["dep072"] is False
         assert payload["flags"]["dep074"] is False
-        assert payload["contract_total"] == 13
+        assert payload["contract_total"] == 15
 
     def test_state_for_reads_the_live_counters(self, block):
         payload = _reflex_deadline_state_for(_StubAgent())
@@ -531,8 +570,8 @@ def out(block, tmp_path_factory) -> dict:
 class TestPanelHtml:
     def test_badge_and_contract(self, out):
         assert out["badge"] == "HOLDING"
-        assert out["contract"] == "13/13"
-        assert out["ctbody"].count("PASS") == 13
+        assert out["contract"] == "15/15"
+        assert out["ctbody"].count("PASS") == 15
         assert "FAIL" not in out["ctbody"]
         assert out["warningDisplay"] == "none"
 
@@ -585,9 +624,13 @@ class TestPanelHtml:
     def test_watchdog_row_reads_cell_d(self, out):
         assert out["watchdog"].startswith("armed by tick")
         assert "budget 10 ms" in out["watchdog"]
+        assert "warm-up miss" in out["watchdog"]
         assert "tripped true" in out["watchdog"]
-        assert "fires 1" in out["watchdog"]
-        assert "stop 7\u00d7zero" in out["watchdog"]
+        assert "delivered false" in out["watchdog"]
+        assert "mode runtime" in out["watchdog"]
+        assert "one zero 7\u00d7stop on observation 3" in out["watchdog"]
+        assert "mode safe_stop" in out["watchdog"]
+        assert "clear_stop \u2192 runtime" in out["watchdog"]
         assert "healthy fires 0" in out["watchdog"]
         assert "emergency_stop() \u2192 MotorCommand" in out["watchdog"]
         assert "1 callers" in out["watchdog"]
@@ -600,16 +643,17 @@ class TestPanelHtml:
         assert "zero commands after the stop 1" in out["estop"]
         assert "mode after run safe_stop" in out["estop"]
 
-    def test_flags_show_five_clear_and_one_open(self, out):
-        assert out["flags"].count("credit-flag-clear") == 5
-        assert out["flags"].count("credit-flag-active") == 2
+    def test_flags_show_all_six_clear(self, out):
+        assert out["flags"].count("credit-flag-clear") == 7
+        assert out["flags"].count("credit-flag-active") == 0
         assert "CLEAR \u00b7 DEP-072" in out["flags"]
         assert "CLEAR \u00b7 DEP-073" in out["flags"]
         assert "CLEAR \u00b7 DEP-074" in out["flags"]
         assert "CLEAR \u00b7 DEP-075" in out["flags"]
         assert "CLEAR \u00b7 DEP-076" in out["flags"]
-        assert "OPEN \u00b7 DEP-080" in out["flags"]
-        assert "1 OPEN FOLLOW-UPS" in out["flags"]
+        assert "CLEAR \u00b7 DEP-080" in out["flags"]
+        assert "2ND CONSECUTIVE MISS DELIVERS ONE ZERO" in out["flags"]
+        assert "0 OPEN FOLLOW-UPS" in out["flags"]
 
     def test_tick_table_has_six_rows(self, out):
         assert out["tbody"].count("<tr>") == 6
@@ -625,8 +669,10 @@ class TestPanelHtml:
         assert "DofMismatchError" in out["note"]
         assert "DEP-075 fixed, iteration-077" in out["note"]
         assert "DEP-076 fixed, iteration-078" in out["note"]
-        assert "DEP-080" in out["note"]
-        assert "latch" in out["note"]
+        assert "DEP-080 fixed, iteration-079" in out["note"]
+        assert "DeliveryPolicy" in out["note"]
+        assert "warm-up" in out["note"]
+        assert "clear_stop" in out["note"]
 
 
 @pytest.mark.skipif(not _node_available(), reason="node is not installed")

@@ -7114,10 +7114,16 @@ function renderReflexDeadline(state) {
   const est = m.estop || {};
   const wdCallers = s.watchdog_callers || [];
   const wdTick = wd.agent_tick || {};
+  const wdFirst = wdTick.first_observation || {};
+  const wdDeliver = wdTick.delivery || {};
+  const wdRearm = wdTick.rearm || {};
   put("rd-watchdog", "armed by tick \u00b7 budget " + String(wdTick.budget_from_config_ms) +
-      " ms \u00b7 reflex " + String(wdTick.latency_ms) + " ms \u2192 tripped " +
-      String(wdTick.tripped) + " \u00b7 fires " + String(wdTick.fires) +
-      " \u00b7 stop " + String(wdTick.stop_command_len) + "\u00d7zero \u00b7 healthy fires " +
+      " ms \u00b7 warm-up miss " + String(wdFirst.latency_ms) + " ms \u2192 tripped " +
+      String(wdFirst.tripped) + " \u00b7 delivered " + String(wdFirst.stop_delivered) +
+      " \u00b7 mode " + String(wdFirst.mode_after_tick) + " \u00b7 2 consecutive misses \u2192 one zero " +
+      String(wdDeliver.stop_command_len) + "\u00d7stop on observation " +
+      String(wdDeliver.observations_until_stop) + " \u00b7 mode " + String(wdDeliver.mode_after_tick) +
+      " \u00b7 clear_stop \u2192 " + String(wdRearm.mode_after_clear) + " \u00b7 healthy fires " +
       String((wd.healthy || {}).fires) + " \u00b7 emergency_stop() \u2192 " +
       String(wd.emergency_stop_returned) + " \u00b7 " + String(wdCallers.length) + " callers");
   const estopRun = est.safe_stop || {};
@@ -7142,7 +7148,7 @@ function renderReflexDeadline(state) {
     chip(!!flags.dep074, "DEP-074", "RATE BOUND \u2014 max_velocity PER TICK, DOF REFUSED") +
     chip(!!flags.dep075, "DEP-075", "WATCHDOG UNARMED \u2014 NO CALLER") +
     chip(!!flags.dep076, "DEP-076", "ONE ESTOP CLASS \u2014 LOOP EXITS, ZERO SENT, MODE KEPT") +
-    chip(!!flags.dep080, "DEP-080", "LATCHED STOP NOT DELIVERED \u2014 A MISS STILL PLAYS ITS COMMAND") +
+    chip(!!flags.dep080, "DEP-080", "DELIVERY POLICY \u2014 2ND CONSECUTIVE MISS DELIVERS ONE ZERO, clear_stop RE-ARMS") +
     '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
     String(openItems.length) + " OPEN FOLLOW-UPS" + (openItems.length ? ": " +
     escapeHtml(openItems.join(" \u00b7 ")) : "") + "</span>";
@@ -7179,6 +7185,8 @@ function renderReflexDeadline(state) {
     cursor_reaches_last_waypoint: "WAYPOINTS \u00b7 5/5 hit, last == waypoint 4.0, cursor remaining 0, next tick re-plans",
     watchdog_is_armed_by_the_tick: "WATCHDOG \u00b7 Agent.tick arms it around reflex.process with the 10 ms config budget and the 7-joint URDF dof; a 20 ms reflex work trips it once",
     watchdog_miss_fires_once_with_a_zero_stop: "WATCHDOG STOP \u00b7 a healthy check is quiet; the first miss fires once (fires 1, misses 1), a second check does not re-fire, and emergency_stop() latches a zero MotorCommand",
+    miss_delivers_a_stop_after_warmup: "DELIVERY \u00b7 the first observation (warm-up) does not deliver \u2014 the tick plays its command, mode runtime; the second consecutive over-budget observation delivers one zero command on observation 3 and the mode becomes safe_stop",
+    stop_can_be_cleared: "RE-ARM \u00b7 Agent.clear_stop() clears the latch, the watchdog trip and the policy streak, returns the mode to runtime, and the next healthy tick plays a command again",
     rate_bound_clamps_the_delta: "RATE \u00b7 JointLimits.max_velocity * dt bounds the per-tick delta; legacy arm unchanged (delta 2.0, was_clamped false); bounded step clamps with reason rate and keeps the previous command",
     dof_mismatch_is_refused: "DOF \u00b7 a 4-dof command against 2-wide limits raises DofMismatchError instead of returning 5.0 unclamped; per-joint bound; rate+position both bind; a bound without dt is refused",
     estop_is_one_class: "ESTOP CLASS \u00b7 one EmergencyStop in isonome.core.safety; reflex.py re-exports it and Agent.run catches it",
@@ -7234,9 +7242,12 @@ function renderReflexDeadline(state) {
     "(DEP-075 fixed, iteration-077). " +
     "Cell E: one EmergencyStop class \\u2014 SAFE_STOP exits the loop after the current tick, the body receives " +
     "exactly one zero command, the mode survives shutdown, and a reflex.kill() is caught by run() instead of " +
-    "escaping it (DEP-076 fixed, iteration-078). A missed deadline still only latches the stop and the tick " +
-    "plays its command: the delivery policy is DEP-080 (a cold first tick measures 35.8 ms against the 10 ms " +
-    "budget, 1.01 ms steady state). " +
+    "escaping it (DEP-076 fixed, iteration-078). " +
+    "Cell D continued: the watchdog latched a stop and nothing delivered it; DeliveryPolicy (isonome.core.safety) " +
+    "now decides \\u2014 the first observation is a warm-up (a cold first tick measures 35.8 ms against the 10 ms " +
+    "budget, 1.01 ms steady state), the second consecutive over-budget observation delivers exactly one zero " +
+    "command and sets SAFE_STOP, and Agent.clear_stop() re-arms (DEP-080 fixed, iteration-079). One observation " +
+    "is one armed record/check pair, so with the chunk cursor it is one chunk load. " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 

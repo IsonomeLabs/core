@@ -95,13 +95,9 @@ _RATE_LIMIT_TOKENS = re.compile(
     r"velocity_limit|max_velocity|rate_limit|max_delta|joint_velocity"
 )
 
-OPEN_ITEMS = (
-    (
-        "DEP-080 the watchdog's latched stop is never delivered — a cold tick "
-        "misses the 10 ms budget (35.8 ms vs 1.01 ms steady state), so delivery "
-        "needs a policy and a re-arm path"
-    ),
-)
+#: DEP-080 closed in iteration-079: the delivery policy and the re-arm path
+#: are the two contract statements below, so no open item remains.
+OPEN_ITEMS: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +221,17 @@ def _static(root: pathlib.Path) -> dict[str, Any]:
         ),
         "async_act_uses_cursor": "self.chunk_cursor.next(" in act_src,
         "async_act_reads_first_command": "safe_commands[0]" in act_src,
+        # DEP-080 — the delivery policy and its re-arm
+        "agent_has_stop_policy_attr": "self.stop_policy = DeliveryPolicy()" in agent_src,
+        "tick_observes_delivery_policy": "self.stop_policy.observe(" in tick_src,
+        "tick_delivers_on_decision": "await self._deliver_stop()" in tick_src,
+        "agent_has_clear_stop": "def clear_stop(" in agent_src,
+        "safety_defines_delivery_policy": "class DeliveryPolicy" in _source(
+            root, WATCHDOG_MODULE
+        ),
+        "delivery_policy_tokens": sorted(
+            set(re.findall(r"DeliveryPolicy|stop_policy|clear_stop", agent_src))
+        ),
     }
 
 
@@ -649,7 +656,7 @@ def _watchdog() -> dict[str, Any]:
 
 
 async def _watchdog_tick_async(root: pathlib.Path) -> dict[str, Any]:
-    """One agent tick with 20 ms of reflex work against the 10 ms budget."""
+    """The agent tick: warm-up miss, then two over-budget chunk loads (DEP-080)."""
     import time
 
     from isonome.core.safety import AgentMode
@@ -658,6 +665,8 @@ async def _watchdog_tick_async(root: pathlib.Path) -> dict[str, Any]:
     await agent.boot()
     try:
         agent.mode = AgentMode.RUNTIME
+        acts: list[Any] = []
+        agent.soma.act = lambda cmd: acts.append(cmd.commands.detach().clone())  # type: ignore[method-assign]
         original = agent.reflex.process
 
         def slow_process(chunk: Any) -> Any:
@@ -665,22 +674,70 @@ async def _watchdog_tick_async(root: pathlib.Path) -> dict[str, Any]:
             return original(chunk)
 
         agent.reflex.process = slow_process  # type: ignore[method-assign]
-        await agent.tick()
         w = agent.reflex_watchdog
-        stop = w.stop_command
-        return {
-            "budget_from_config_ms": w.max_latency_ms,
-            "dof_from_urdf": w.dof,
+
+        # observation 1 — warm-up: one slow tick must not stop the agent
+        await agent.tick()
+        first = {
             "latency_ms": round(w.last_latency_ms or 0.0, 2),
-            # DEP-080 boundary: a miss latches the stop but the tick still
-            # plays its command; the stop is not delivered and the mode is not
-            # SAFE_STOP (measured, so the open item clears itself when it lands)
-            "stop_delivered": agent._stop_delivered,
-            "mode_after_tick": str(agent.mode.value),
             "tripped": w.tripped,
             "fires": w.fires,
             "misses": w.misses,
+            "policy_observations": agent.stop_policy.observations,
+            "policy_consecutive": agent.stop_policy.consecutive,
+            "stop_delivered": agent._stop_delivered,
+            "mode_after_tick": str(agent.mode.value),
+            "acts": len(acts),
+        }
+
+        # observations 2 and 3 — the next two chunk loads, both over budget
+        agent.chunk_cursor.reset()
+        await agent.tick()
+        agent.chunk_cursor.reset()
+        before = len(acts)
+        await agent.tick()
+        stop = w.stop_command
+        delivery = {
+            "observations_until_stop": agent.stop_policy.delivered_at,
+            "policy_observations": agent.stop_policy.observations,
+            "policy_consecutive": agent.stop_policy.consecutive,
+            "policy_delivered": agent.stop_policy.delivered,
+            "stop_delivered": agent._stop_delivered,
+            "mode_after_tick": str(agent.mode.value),
+            "acts_total": len(acts),
+            "acts_in_delivery_tick": len(acts) - before,
+            "latency_ms": round(w.last_latency_ms or 0.0, 2),
+            "misses": w.misses,
+            "fires": w.fires,
             "stop_command_len": None if stop is None else len(stop.command.tolist()),
+        }
+
+        # re-arm: clear the latch, a healthy tick must run again
+        agent.reflex.process = original  # type: ignore[method-assign]
+        cleared = agent.clear_stop()
+        mode_after_clear = str(agent.mode.value)
+        agent.chunk_cursor.reset()
+        before = len(acts)
+        await agent.tick()
+        rearm = {
+            "cleared": cleared,
+            "mode_after_clear": mode_after_clear,
+            "tick_after_clear_acts": len(acts) - before,
+            "mode_after_rearm_tick": str(agent.mode.value),
+            "watchdog_tripped": w.tripped,
+            "stop_delivered_latch": agent._stop_delivered,
+            "policy_delivered": agent.stop_policy.delivered,
+            "policy_observations": agent.stop_policy.observations,
+        }
+        return {
+            "budget_from_config_ms": w.max_latency_ms,
+            "dof_from_urdf": w.dof,
+            "first_observation": first,
+            "delivery": delivery,
+            "rearm": rearm,
+            "policy": agent.stop_policy.summarize(),
+            "policy_type": type(agent.stop_policy).__name__,
+            "policy_module": type(agent.stop_policy).__module__,
         }
     finally:
         await agent.shutdown()
@@ -760,17 +817,59 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
     idle = loop.get("idle_report") or {}
     estop = measured.get("estop") or {}
     estop_run = estop.get("safe_stop") or {}
+    first = wd_tick.get("first_observation") or {}
+    delivery = wd_tick.get("delivery") or {}
+    rearm = wd_tick.get("rearm") or {}
+    policy = wd_tick.get("policy") or {}
     return {
         "watchdog_is_armed_by_the_tick": bool(
             static.get("watchdog_callers") == [AGENT_MODULE]
             and static.get("agent_has_watchdog_attr")
             and static.get("tick_arms_watchdog")
             and wd_tick.get("budget_from_config_ms") == static.get("budget_ms")
-            and wd_tick.get("dof_from_urdf") == wd_tick.get("stop_command_len")
-            and wd_tick.get("tripped") is True
-            and wd_tick.get("fires") == 1
-            and wd_tick.get("misses") == 1
-            and (wd_tick.get("latency_ms") or 0.0) > static.get("budget_ms", 0.0)
+            and wd_tick.get("dof_from_urdf") == delivery.get("stop_command_len")
+            and first.get("tripped") is True
+            and first.get("fires") == 1
+            and first.get("misses") == 1
+            and (first.get("latency_ms") or 0.0) > static.get("budget_ms", 0.0)
+        ),
+        "miss_delivers_a_stop_after_warmup": bool(
+            # the first observation is warm-up: it must not stop the agent
+            static.get("agent_has_stop_policy_attr")
+            and static.get("tick_observes_delivery_policy")
+            and static.get("tick_delivers_on_decision")
+            and static.get("safety_defines_delivery_policy")
+            and wd_tick.get("policy_type") == "DeliveryPolicy"
+            and wd_tick.get("policy_module") == "isonome.core.safety"
+            and first.get("policy_observations") == 1
+            and first.get("policy_consecutive") == 0
+            and first.get("stop_delivered") is False
+            and first.get("mode_after_tick") == "runtime"
+            and first.get("acts") == 1
+            # the second consecutive over-budget observation is the decision
+            and policy.get("consecutive_misses") == 2
+            and policy.get("warmup_ticks") == 1
+            and delivery.get("observations_until_stop") == 3
+            and delivery.get("policy_observations") == 3
+            and delivery.get("policy_consecutive") == 2
+            and delivery.get("policy_delivered") is True
+            and delivery.get("stop_delivered") is True
+            and delivery.get("mode_after_tick") == "safe_stop"
+            and delivery.get("acts_total") == 3
+            and delivery.get("acts_in_delivery_tick") == 1
+            and delivery.get("fires") == 1
+            and delivery.get("misses") == 3
+        ),
+        "stop_can_be_cleared": bool(
+            static.get("agent_has_clear_stop")
+            and rearm.get("cleared") is True
+            and rearm.get("mode_after_clear") == "runtime"
+            and rearm.get("tick_after_clear_acts") == 1
+            and rearm.get("mode_after_rearm_tick") == "runtime"
+            and rearm.get("watchdog_tripped") is False
+            and rearm.get("stop_delivered_latch") is False
+            and rearm.get("policy_delivered") is False
+            and rearm.get("policy_observations") == 1
         ),
         "watchdog_miss_fires_once_with_a_zero_stop": bool(
             watchdog.get("check_immediately_after_record") is True
@@ -887,7 +986,6 @@ def pytest_approx(value: Any) -> float | None:
 def _flags(
     static: dict[str, Any], measured: dict[str, Any], contract: dict[str, bool]
 ) -> dict[str, bool]:
-    wd_tick = (measured.get("watchdog") or {}).get("agent_tick") or {}
     return {
         # defect present = the two fixed items regressed
         "dep072": not (
@@ -911,11 +1009,14 @@ def _flags(
             contract.get("estop_is_one_class")
             and contract.get("estop_stops_the_loop_with_one_zero")
         ),
-        # DEP-080 is open while a missed deadline only latches the stop: the
-        # tick still plays its command (measured).  It closes itself when the
-        # delivery lands and the mode becomes safe_stop.
-        "dep080": not bool(wd_tick.get("stop_delivered"))
-        and wd_tick.get("mode_after_tick") == "runtime",
+        # DEP-080 (iteration-079): the delivery policy delivers on the second
+        # consecutive over-budget observation (not the cold first one) and
+        # Agent.clear_stop re-arms.  The defect is present when either half
+        # regresses.
+        "dep080": not (
+            contract.get("miss_delivers_a_stop_after_warmup")
+            and contract.get("stop_can_be_cleared")
+        ),
         "report_is_read_only": bool(contract.get("report_is_read_only")),
     }
 
@@ -987,7 +1088,7 @@ def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
     held = sum(1 for v in contract.values() if v)
     open_items = [
         item
-        for dep, item in zip(("dep080",), OPEN_ITEMS, strict=True)
+        for dep, item in zip(("dep080",), OPEN_ITEMS)
         if flags.get(dep)
     ]
     return {
