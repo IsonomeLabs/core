@@ -2727,6 +2727,45 @@
     </div>
     <div class="fleet-note" id="sc-note"></div>
   </div>
+  <!-- Reflex path · deadline (direction 15 / DEP-072, DEP-073) -->
+  <div class="panel panel-wide" id="rd-panel">
+    <div class="panel-title">REFLEX PATH &middot; DEADLINE
+      <span class="desc-badge" id="rd-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="rd-summary">
+      <span title="ReflexConfig.max_latency_ms and the tick period it is compared against">BUDGET: <strong id="rd-budget">--</strong></span>
+      <span title="modules under isonome/ whose source reads max_latency_ms (config.py excluded)">READERS: <strong id="rd-readers">--</strong></span>
+      <span title="fields of the frozen ReflexDeadlineReport dataclass">REPORT FIELDS: <strong id="rd-fields">--</strong></span>
+      <span title="does Agent.run read the deadline? tokens found in the run loop, and the sleep line">RUN LOOP: <strong id="rd-run">--</strong></span>
+      <span title="the first tick, before any sleep: work, overrun and period">IDLE TICK: <strong id="rd-idle">--</strong></span>
+      <span title="five ticks with a 25 ms deliberate(): work against the 10 ms budget">SLOW TICK: <strong id="rd-slow">--</strong></span>
+      <span title="start-to-start period after the slow ticks: work + sleep, and the slip over the 10 ms period">PERIOD: <strong id="rd-period">--</strong></span>
+      <span title="agent.deadline.summarize(): lifetime ticks, overrun count, fraction">SUMMARY: <strong id="rd-summarytxt">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="rd-summary2">
+      <span title="lifetime max work_s on the monitor vs the declared budget">MAX WORK: <strong id="rd-maxwork">--</strong></span>
+      <span title="5-waypoint chunk at 1 Hz policy / 100 Hz control, played over 500 ticks">CURSOR: <strong id="rd-cursor">--</strong></span>
+      <span title="waypoints reached in the executed stream out of the 5 the chunk carries">WAYPOINTS: <strong id="rd-waypoints">--</strong></span>
+      <span title="cursor remaining when the stream is spent, and whether the next tick re-plans">CURSOR REFILL: <strong id="rd-refill">--</strong></span>
+      <span title="the live agent's own deadline counters — the dashboard demo uses IsonomeAgent, which has no reflex loop">LIVE: <strong id="rd-live">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="rd-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="rd-warning" style="display:none;"></div>
+    <div class="credit-flags" id="rd-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="rd-table">
+        <thead id="rd-thead"></thead>
+        <tbody id="rd-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="rd-contract-table">
+        <thead id="rd-contract-thead"></thead>
+        <tbody id="rd-contract-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="rd-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3275,6 +3314,7 @@ function render(state) {
   renderToolSurface(state);
   renderToolRisk(state);
   renderStaleCert(state);
+  renderReflexDeadline(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -6919,6 +6959,195 @@ function renderToolRisk(state) {
     "read-only ≤ TRIVIAL, confidence kept as a floor. Annotations read by: " +
     (outside.length ? outside.join(", ") : "no module outside praxis/tools.py yet") + ". " +
     "Open follow-ups reported, not failed: " + (openItems.length ? openItems.join(" · ") : "none") + ".";
+}
+
+function renderReflexDeadline(state) {
+  const rd = state && state.reflex_deadline;
+  const badge = document.getElementById("rd-badge");
+  const warn = document.getElementById("rd-warning");
+  const flagsEl = document.getElementById("rd-flags");
+  const note = document.getElementById("rd-note");
+  const thead = document.getElementById("rd-thead");
+  const tbody = document.getElementById("rd-tbody");
+  const cthead = document.getElementById("rd-contract-thead");
+  const ctbody = document.getElementById("rd-contract-tbody");
+  const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const ids = ["rd-budget", "rd-readers", "rd-fields", "rd-run", "rd-idle", "rd-slow",
+               "rd-period", "rd-summarytxt", "rd-maxwork", "rd-cursor", "rd-waypoints",
+               "rd-refill", "rd-live", "rd-contract"];
+  const zero = () => { ids.forEach((id) => put(id, "--")); };
+
+  if (!rd || !rd.available) {
+    badge.textContent = rd ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    warn.textContent = "";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = ""; tbody.innerHTML = "";
+    cthead.innerHTML = ""; ctbody.innerHTML = "";
+    note.textContent = rd ? (rd.error || "isonome/core/reflex_deadline.py must exist at this root.")
+                          : "No reflex_deadline block in this tick.";
+    return;
+  }
+
+  const s = rd.static || {};
+  const m = rd.measured || {};
+  const loop = m.loop || {};
+  const cursor = m.cursor || {};
+  const flags = rd.flags || {};
+  const contract = rd.contract || {};
+  const contractTotal = rd.contract_total || Object.keys(contract).length;
+  const openItems = rd.open_items || [];
+  const live = (rd.live || {}).reflex;
+  const rows = loop.rows || [];
+  const works = loop.work_ms || [];
+  const periods = loop.periods_ms || [];
+  const idle = loop.idle_report || {};
+  const sum = loop.summary || {};
+
+  badge.textContent = contractTotal && rd.contract_held === contractTotal ? "HOLDING" : "CHECK";
+  badge.className = "desc-badge";
+
+  put("rd-budget", String(s.budget_ms) + " ms = " + String(s.budget_s) + " s \u00b7 tick " +
+      String(s.tick_period_s) + " s (" + String(s.tick_hz) + " Hz) \u00b7 policy " +
+      String(s.policy_hz) + " Hz / control " + String(s.control_hz) + " Hz");
+  const readers = s.max_latency_readers || [];
+  put("rd-readers", readers.length ? readers.length + " \u00b7 " + readers.join(", ")
+                                   : "0 readers (max_latency_ms has no consumer)");
+  put("rd-fields", (s.report_fields || []).length ? (s.report_fields || []).join(", ") : "--");
+  const toks = s.run_loop_deadline_tokens || [];
+  put("rd-run", toks.length
+      ? "tokens in Agent.run: " + toks.join(", ")
+      : "unchanged \u00b7 sleep(self.reflex.tick_period) " +
+        (s.run_sleeps_on_tick_period ? "present" : "MISSING") +
+        " \u00b7 0 deadline tokens \u00b7 begin/end in tick " +
+        (s.tick_wraps_work_in_begin_end ? "present" : "MISSING"));
+  put("rd-idle", String(loop.idle_tick_ms) + " ms \u00b7 overrun " + String(loop.idle_overrun) +
+      " \u00b7 period " +
+      (idle.period_s === null || idle.period_s === undefined
+        ? "none (first tick \u2014 no previous start)"
+        : (Number(idle.period_s) * 1000).toFixed(2) + " ms") +
+      " \u00b7 work " + (idle.work_s === undefined ? "--" : (Number(idle.work_s) * 1000).toFixed(2) + " ms"));
+  const wmin = works.length ? Math.min.apply(null, works) : null;
+  const wmax = works.length ? Math.max.apply(null, works) : null;
+  put("rd-slow", works.length + " ticks at " + String(loop.slow_jepa_ms) + " ms \u00b7 work " +
+      (wmin === null ? "--" : wmin + "\u2013" + wmax + " ms") + " \u00b7 overrun " +
+      String(loop.slow_overrun_count) + "/" + String(loop.slow_ticks) +
+      " \u00b7 flags " + (loop.slow_overrun_flags || []).map((f) => f ? "T" : "F").join(""));
+  put("rd-period", (periods.length ? periods.join(", ") : "--") + " ms \u00b7 effective " +
+      String(loop.effective_hz) + " Hz vs target " + String(loop.target_hz) +
+      " \u00b7 slip " + String(loop.slip_ms_over_period) + " ms over the " +
+      String(s.tick_period_s * 1000) + " ms period");
+  put("rd-summarytxt", "ticks " + String(sum.ticks) + " \u00b7 overrun " +
+      String(sum.overrun_count) + " \u00b7 fraction " +
+      (sum.overrun_fraction === undefined ? "--" : Number(sum.overrun_fraction).toFixed(3)) +
+      " \u00b7 mean work " +
+      (sum.mean_work_s === undefined ? "--" : (Number(sum.mean_work_s) * 1000).toFixed(2) + " ms"));
+  put("rd-maxwork", (String(Number(loop.max_work_s) * 1000).slice(0, 5)) + " ms vs budget " +
+      String(s.budget_ms) + " ms");
+  put("rd-cursor", String(cursor.ticks) + " ticks \u00b7 " + String(cursor.act_calls) +
+      " acts \u00b7 " + String(cursor.commands_executed) + " commands \u00b7 " +
+      String(cursor.commands_per_tick) + "/tick \u00b7 interpolations for the chunk " +
+      String(cursor.interpolations_for_chunk));
+  put("rd-waypoints", String(cursor.waypoints_hit) + "/" + String(cursor.waypoints_expected) +
+      " waypoints \u00b7 last " + String(cursor.last) + " vs waypoint " +
+      String(cursor.last_waypoint) + " \u00b7 reaches " + String(cursor.reaches_last_waypoint));
+  put("rd-refill", "remaining " + String(cursor.cursor_remaining_after_chunk) +
+      " \u00b7 next tick re-plans " + String(cursor.cursor_refilled_on_next_tick) +
+      " \u00b7 cursor shared " + String(cursor.cursor_is_shared));
+  put("rd-live", live
+      ? "tick " + String(live.tick) + " \u00b7 overrun_count " + String(live.overrun_count) +
+        " \u00b7 max_work_s " + String(live.max_work_s) + " \u00b7 budget_s " + String(live.budget_s)
+      : "none \u2014 the dashboard demo is IsonomeAgent (no reflex loop): deadline monitor absent");
+  put("rd-contract", String(rd.contract_held) + "/" + String(contractTotal));
+
+  const chip = (flag, name, text) =>
+    '<span class="credit-flag ' + (flag ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flag ? "OPEN \u00b7 " : "CLEAR \u00b7 ") + name + " \u00b7 " + text + "</span>";
+  flagsEl.innerHTML =
+    chip(!!flags.dep072, "DEP-072", "LOOP IS WORK + SLEEP \u2014 OVERRUNS COUNTED") +
+    chip(!!flags.dep073, "DEP-073", "CHUNK CURSOR \u2014 ONE COMMAND PER TICK") +
+    chip(!!flags.dep074, "DEP-074", "NO RATE BOUND \u2014 POSITION BOX ONLY") +
+    chip(!!flags.dep075, "DEP-075", "WATCHDOG UNWIRED \u2014 0 CALLERS") +
+    chip(!!flags.dep076, "DEP-076", "TWO ESTOP CLASSES \u2014 KILL ESCAPES run()") +
+    '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    String(openItems.length) + " OPEN FOLLOW-UPS" + (openItems.length ? ": " +
+    escapeHtml(openItems.join(" \u00b7 ")) : "") + "</span>";
+
+  thead.innerHTML = "<tr>" +
+    '<th title="tick ordinal on the deadline monitor">tick</th>' +
+    '<th title="measured duration of the tick (begin \u2192 end), ms">work ms</th>' +
+    '<th title="start-to-start interval that ended when this tick began; the first tick has none">period ms</th>' +
+    '<th title="ReflexConfig.max_latency_ms / 1000">budget ms</th>' +
+    '<th title="work_s &gt; budget_s (strict)">overrun</th>' +
+    "</tr>";
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="credit-dim">No tick reports.</td></tr>';
+  } else {
+    tbody.innerHTML = rows.map(function(r) {
+      return "<tr>" +
+        "<td>" + escapeHtml(String(r.tick)) + " &middot; " + escapeHtml(String(r.label || "")) + "</td>" +
+        "<td>" + escapeHtml(String(r.work_ms)) + "</td>" +
+        '<td class="credit-dim">' + (r.period_ms === null || r.period_ms === undefined ? "\u2014" : escapeHtml(String(r.period_ms))) + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(String(r.budget_ms)) + "</td>" +
+        '<td class="' + (r.overrun ? "credit-bad" : "credit-ok") + '">' +
+          (r.overrun ? "OVERRUN" : "in budget") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const labels = {
+    budget_is_declared_and_read: "BUDGET \u00b7 ReflexDeadlineMonitor.from_config reads max_latency_ms (10 ms) and the monitor's budget_s is 0.01",
+    report_is_read_only: "READ-ONLY \u00b7 5 frozen report fields; Agent.run has 0 deadline tokens and still sleeps on tick_period; tick wraps its work in begin/end",
+    idle_tick_is_not_an_overrun: "IDLE \u00b7 the first tick is under budget, overrun false, period null; every slow tick is above it",
+    every_slow_tick_is_flagged: "SLOW \u00b7 all 5 ticks at 25 ms carry overrun true; overrun_count 5; max_work_s > budget",
+    period_is_work_plus_sleep: "PERIOD \u00b7 every period exceeds the 10 ms sleep, effective Hz < 100, slip > 0",
+    cursor_executes_one_command_per_tick: "CURSOR \u00b7 500 ticks, 500 acts, 500 commands, 1 per tick, 1 interpolation for the chunk, _async_act reads cursor.next()",
+    cursor_reaches_last_waypoint: "WAYPOINTS \u00b7 5/5 hit, last == waypoint 4.0, cursor remaining 0, next tick re-plans"
+  };
+  const keys = Object.keys(contract);
+  cthead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the source/static facts and on the measured cells">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    ctbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    ctbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + measured cells A/B</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const warnings = [];
+  const failed = keys.filter((k) => !contract[k]);
+  if (failed.length) {
+    warnings.push("REFLEX DEADLINE CONTRACT: " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") + ".");
+  }
+  if (rd.error) warnings.push("MEASURE FAILED: " + rd.error);
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  note.textContent = "Static twin of examples/reflex_deadline_probe.py cells A\u2013E (direction 15). " +
+    "Cell A: the loop is await tick(); await sleep(tick_period), so the period is work + sleep \u2014 with a " +
+    "25 ms deliberate() the " + String(s.tick_hz) + " Hz reflex tick runs at " + String(loop.effective_hz) +
+    " Hz; the read-only ReflexDeadlineMonitor records work against max_latency_ms (" + String(s.budget_ms) +
+    " ms) and flags every slow tick, without moving the sleep (DEP-072 fixed, iteration-074). " +
+    "Cell B: a 5-waypoint chunk at 1 Hz / 100 Hz emits n\u00b7ratio samples ending on the last waypoint, and " +
+    "ChunkCursor plays one command per control tick \u2014 500 executed over 500 ticks (DEP-073 fixed, iteration-075). " +
+    "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
 function renderStaleCert(state) {

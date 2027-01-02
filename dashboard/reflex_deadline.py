@@ -1,0 +1,652 @@
+"""Static + measured twin of ``examples/reflex_deadline_probe.py`` (direction 15).
+
+The architecture claims a reflex layer at 1 kHz with joint clamping, velocity
+limits and an emergency stance.  The probe asked what the reflex path's
+deadline actually is.  Two of its five findings are fixed and two are carried
+by this panel as the observation a regression is read against:
+
+  DEP-072  the loop was work + sleep — a 25 ms JEPA turned the 100 Hz reflex
+           loop into ~25 Hz and nothing counted the slip.  FIXED (iteration-074):
+           ``isonome/core/reflex_deadline.py`` records each tick's work against
+           ``ReflexConfig.max_latency_ms`` (10 ms), flags ``overrun =
+           work_s > budget_s``, counts it, and keeps a bounded report window.
+           Read-only: the schedule in ``Agent.run`` is unchanged.
+  DEP-073  the interpolated stream was computed and thrown away — 400 commands
+           per tick interpolated, 1 executed, the last waypoint never emitted.
+           FIXED (iteration-075): ``ChunkCursor`` plays one command per control
+           tick, the interpolator emits ``n * ratio`` samples ending on the last
+           waypoint, and a chunk is re-planned only when the cursor is spent.
+
+Still open, reported as flags not failures:
+
+  DEP-074  ``SafetyEnforcer`` clamps position only (−1 → +1 at delta 2.0,
+           ``was_clamped False``) and skips the clamp on a dof mismatch
+  DEP-075  ``ReflexWatchdog`` has 0 callers, measures a period not a latency,
+           and its ``emergency_stop()`` raises ``ValidationError``
+  DEP-076  two ``EmergencyStop`` classes — a reflex kill escapes ``Agent.run``
+
+The panel re-derives the probe's measurements rather than restating them:
+cell A is a real ``Agent`` tick with a 25 ms ``deliberate()``, cell B a real
+5-waypoint chunk played over 500 control ticks, cell C one ``SafetyEnforcer``
+step across the joint box, cell D one watchdog interval, cell E the class
+identity.  Cells A and B are the exit questions — with a 10 ms budget, does
+every slow tick carry ``overrun true`` and every idle tick ``overrun false``?
+Does a 5-waypoint chunk at 1 Hz / 100 Hz execute 500 commands over 500 ticks
+ending on waypoint 4.0?
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import dataclasses
+import logging
+import pathlib
+import re
+from typing import Any
+
+TICK_HZ = 100.0  # ReflexConfig.frequency_hz default
+POLICY_HZ = 1.0  # ReflexConfig.policy_freq_hz default
+CONTROL_HZ = 100.0  # ReflexConfig.control_freq_hz default
+BUDGET_MS = 10.0  # ReflexConfig.max_latency_ms default
+SLOW_JEPA_S = 0.025  # a slow deliberate() (VLA inference)
+LOOP_TICKS = 5
+CHUNK_LEN = 5
+DOF = 2
+
+DEADLINE_MODULE = "isonome/core/reflex_deadline.py"
+CURSOR_MODULE = "isonome/core/chunk_cursor.py"
+AGENT_MODULE = "isonome/core/agent.py"
+CONFIG_MODULE = "isonome/core/config.py"
+WATCHDOG_MODULE = "isonome/safety/reflex_watchdog.py"
+CORE_EXPORTS = "isonome/core/__init__.py"
+
+EXPECTED_REPORT_FIELDS = ("budget_s", "overrun", "period_s", "tick", "work_s")
+EXPECTED_EXPORTS = ("ReflexDeadlineMonitor", "ReflexDeadlineReport", "ChunkCursor")
+
+#: tokens that would mean the loop itself reads the deadline (the report must
+#: stay read-only: no branch in ``Agent.run`` may depend on an overrun)
+_DEADLINE_TOKENS = re.compile(r"deadline|overrun|slip|budget|max_latency")
+_RATE_LIMIT_TOKENS = re.compile(
+    r"velocity_limit|max_velocity|rate_limit|max_delta|joint_velocity"
+)
+
+OPEN_ITEMS = (
+    "DEP-074 SafetyEnforcer has no rate bound (position clamp only; dof mismatch fails open)",
+    "DEP-075 ReflexWatchdog has 0 callers, measures an interval, emergency_stop() raises",
+    "DEP-076 two EmergencyStop classes — a reflex kill escapes Agent.run",
+)
+
+
+# ---------------------------------------------------------------------------
+# source helpers
+# ---------------------------------------------------------------------------
+
+
+def _source(root: pathlib.Path, rel: str) -> str:
+    try:
+        return (root / rel).read_text()
+    except OSError:
+        return ""
+
+
+def _source_hits(
+    root: pathlib.Path, pattern: str, subdir: str = "isonome"
+) -> list[str]:
+    """Files under ``subdir`` whose text mentions ``pattern`` (code grep)."""
+    hits: list[str] = []
+    base = root / subdir
+    if not base.exists():
+        return hits
+    for path in sorted(base.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        if re.search(pattern, text):
+            hits.append(str(path.relative_to(root)))
+    return hits
+
+
+def _method_source(rel_source: str, cls: str, method: str) -> str:
+    """Source of ``def method`` inside ``class cls`` (AST line range)."""
+    try:
+        tree = ast.parse(rel_source)
+    except SyntaxError:
+        return ""
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == cls:
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                    item.name == method
+                ):
+                    return ast.get_source_segment(rel_source, item) or ""
+    return ""
+
+
+def _report_fields() -> list[str]:
+    try:
+        from isonome.core.reflex_deadline import ReflexDeadlineReport
+    except ImportError:
+        return []
+    return sorted(f.name for f in dataclasses.fields(ReflexDeadlineReport))
+
+
+def _config_budget_ms() -> float:
+    try:
+        from isonome.core.config import ReflexConfig
+    except ImportError:
+        return BUDGET_MS
+    try:
+        return float(ReflexConfig().max_latency_ms)
+    except Exception:  # noqa: BLE001 - fall back to the documented default
+        return BUDGET_MS
+
+
+# ---------------------------------------------------------------------------
+# static facts
+# ---------------------------------------------------------------------------
+
+
+def _static(root: pathlib.Path) -> dict[str, Any]:
+    agent_src = _source(root, AGENT_MODULE)
+    run_src = _method_source(agent_src, "Agent", "run")
+    tick_src = _method_source(agent_src, "Agent", "tick")
+    act_src = _method_source(agent_src, "Agent", "_async_act")
+    exports = _source(root, CORE_EXPORTS)
+
+    readers = [
+        p
+        for p in _source_hits(root, r"max_latency_ms")
+        if not p.endswith(CONFIG_MODULE)
+    ]
+    watchdog_callers = [
+        p
+        for p in _source_hits(root, r"ReflexWatchdog|reflex_watchdog")
+        if p not in {WATCHDOG_MODULE, "isonome/safety/__init__.py"}
+    ]
+
+    budget_ms = _config_budget_ms()
+    return {
+        "budget_ms": budget_ms,
+        "budget_s": budget_ms / 1000.0,
+        "tick_hz": TICK_HZ,
+        "tick_period_s": 1.0 / TICK_HZ,
+        "policy_hz": POLICY_HZ,
+        "control_hz": CONTROL_HZ,
+        "deadline_module_present": (root / DEADLINE_MODULE).exists(),
+        "cursor_module_present": (root / CURSOR_MODULE).exists(),
+        "report_fields": _report_fields(),
+        "expected_report_fields": list(EXPECTED_REPORT_FIELDS),
+        "exports": {name: name in exports for name in EXPECTED_EXPORTS},
+        "max_latency_readers": readers,
+        "watchdog_callers": watchdog_callers,
+        "run_loop_deadline_tokens": sorted(set(_DEADLINE_TOKENS.findall(run_src))),
+        "run_sleeps_on_tick_period": "asyncio.sleep(self.reflex.tick_period)"
+        in run_src,
+        "run_catches_safety_estop": "except EmergencyStop" in run_src,
+        "tick_wraps_work_in_begin_end": (
+            "self.deadline.begin()" in tick_src and "self.deadline.end()" in tick_src
+        ),
+        "agent_has_deadline_attr": "self.deadline = ReflexDeadlineMonitor" in agent_src,
+        "agent_has_chunk_cursor_attr": "self.chunk_cursor = ChunkCursor" in agent_src,
+        "async_act_uses_cursor": "self.chunk_cursor.next(" in act_src,
+        "async_act_reads_first_command": "safe_commands[0]" in act_src,
+    }
+
+
+# ---------------------------------------------------------------------------
+# measured cells
+# ---------------------------------------------------------------------------
+
+
+def _make_agent(root: pathlib.Path) -> Any:
+    from isonome.core.agent import Agent
+    from isonome.core.config import AppConfig, BridgeConfig, SomaConfig
+
+    cfg = AppConfig(
+        agent_name="dashboard_reflex_deadline",
+        soma=SomaConfig(urdf_path=str(root / "examples" / "robot_arm.urdf")),
+        bridge=BridgeConfig(engine="none"),
+    )
+    return Agent(cfg)
+
+
+async def _loop_async(root: pathlib.Path) -> dict[str, Any]:
+    """Cell A — the loop: period = work + sleep; the deadline report counts it."""
+    from isonome.core.safety import AgentMode
+
+    agent = _make_agent(root)
+    await agent.boot()
+    try:
+        agent.mode = AgentMode.RUNTIME
+        t0 = _perf_counter()
+        await agent.tick()
+        idle_ms = (_perf_counter() - t0) * 1000.0
+        idle_report = agent.deadline.last_report
+
+        original = agent.jepa.deliberate
+
+        async def slow_deliberate(raw: Any, prompt: str, advice: Any) -> Any:
+            await asyncio.sleep(SLOW_JEPA_S)
+            return await original(raw, prompt, advice)
+
+        agent.jepa.deliberate = slow_deliberate  # type: ignore[method-assign]
+
+        for _ in range(LOOP_TICKS):
+            await agent.tick()
+            await asyncio.sleep(agent.reflex.tick_period)
+
+        reports = list(agent.deadline.reports)
+        slow_reports = reports[1:]
+        works = [r.work_s for r in slow_reports]
+        periods = [r.period_s for r in slow_reports[1:] if r.period_s is not None]
+        summary = agent.deadline.summarize()
+        budget_s = agent.deadline.budget_s
+        overrun_count = agent.deadline.overrun_count
+        max_work_s = agent.deadline.max_work_s
+        tick_period_s = agent.reflex.tick_period
+    finally:
+        await agent.shutdown()
+
+    mean_period = sum(periods) / len(periods) if periods else 0.0
+    return {
+        "tick_period_s": tick_period_s,
+        "target_hz": round(1.0 / tick_period_s, 1) if tick_period_s else None,
+        "budget_s": budget_s,
+        "idle_tick_ms": round(idle_ms, 3),
+        "idle_report": idle_report.to_dict() if idle_report else None,
+        "idle_overrun": bool(idle_report.overrun) if idle_report else None,
+        "slow_jepa_ms": SLOW_JEPA_S * 1000.0,
+        "work_ms": [round(w * 1000.0, 2) for w in works],
+        "periods_ms": [round(p * 1000.0, 2) for p in periods],
+        "effective_hz": round(1.0 / mean_period, 2) if mean_period else None,
+        "period_exceeds_sleep_s": all(p > tick_period_s for p in periods)
+        if periods
+        else False,
+        "slip_ms_over_period": round((mean_period - tick_period_s) * 1000.0, 2),
+        "slow_ticks": len(slow_reports),
+        "slow_overrun_flags": [r.overrun for r in slow_reports],
+        "slow_overrun_count": sum(1 for r in slow_reports if r.overrun),
+        "overrun_count": overrun_count,
+        "max_work_s": round(max_work_s, 4),
+        "summary": summary,
+        # one row per tick: the idle tick (no period yet) then the slow ticks
+        "rows": [
+            {
+                "label": "idle" if i == 0 else "slow 25 ms",
+                "tick": r.tick,
+                "work_ms": round(r.work_s * 1000.0, 3),
+                "period_ms": round(r.period_s * 1000.0, 3)
+                if r.period_s is not None
+                else None,
+                "budget_ms": round(r.budget_s * 1000.0, 3),
+                "overrun": bool(r.overrun),
+            }
+            for i, r in enumerate([idle_report, *slow_reports])
+            if r is not None
+        ],
+    }
+
+
+async def _cursor_async(root: pathlib.Path) -> dict[str, Any]:
+    """Cell B — 5 waypoints at 1 Hz / 100 Hz: 500 commands over 500 ticks."""
+    import torch
+
+    from isonome.core.safety import AgentMode
+    from isonome.core.state import CanonicalActionChunk, CorrectedMotorCommand
+
+    agent = _make_agent(root)
+    await agent.boot()
+    try:
+        agent.mode = AgentMode.RUNTIME
+        chunk = (
+            torch.arange(CHUNK_LEN * 14, dtype=torch.float32).reshape(CHUNK_LEN, 14)
+            * 0.01
+        )
+        mapped = agent.soma.naive_mapper.map(chunk)
+
+        async def fake_deliberate(raw: Any, prompt: str, advice: Any) -> Any:
+            return CanonicalActionChunk(actions=chunk, source="dashboard")
+
+        agent.jepa.deliberate = fake_deliberate  # type: ignore[method-assign]
+
+        executed: list[Any] = []
+        original_act = agent.soma.act
+
+        def record_act(cmd: CorrectedMotorCommand) -> None:
+            executed.append(cmd.commands.detach().clone())
+
+        agent.soma.act = record_act  # type: ignore[method-assign]
+
+        interpolations = 0
+        original_process = agent.reflex.process
+
+        def counting_process(corrected: CorrectedMotorCommand) -> list[Any]:
+            nonlocal interpolations
+            interpolations += 1
+            return original_process(corrected)
+
+        agent.reflex.process = counting_process  # type: ignore[method-assign]
+
+        ratio = agent.reflex._interpolator.ratio
+        ticks = CHUNK_LEN * ratio
+        for _ in range(ticks):
+            await agent.tick()
+
+        commands_executed = sum(int(c.shape[0]) for c in executed)
+        acts = len(executed)
+        remaining_at_chunk_end = agent.chunk_cursor.remaining
+        interpolations_for_chunk = interpolations
+        values = [round(float(c[0, 0]), 6) for c in executed]
+        expected = [round(float(v), 6) for v in mapped[:, 0]]
+        waypoints_hit = sum(
+            1 for w in expected if any(abs(v - w) < 1e-6 for v in values)
+        )
+        last_waypoint = round(float(mapped[-1, 0]), 6)
+
+        # the tick after the stream is spent re-plans: the cursor refills
+        await agent.tick()
+        refilled_length = agent.chunk_cursor.chunk_length
+        refilled_first = round(float(executed[-1][0, 0]), 6)
+
+        cursor_is_shared = agent.chunk_cursor is not None
+    finally:
+        with contextlib.suppress(Exception):
+            agent.soma.act = original_act  # type: ignore[method-assign]
+            agent.reflex.process = original_process  # type: ignore[method-assign]
+        await agent.shutdown()
+
+    return {
+        "ticks": ticks,
+        "act_calls": acts,
+        "commands_executed": commands_executed,
+        "commands_per_tick": max((int(c.shape[0]) for c in executed), default=0),
+        "first": values[0] if values else None,
+        "last": values[-1] if values else None,
+        "last_waypoint": last_waypoint,
+        "reaches_last_waypoint": bool(values)
+        and abs(values[-1] - last_waypoint) < 1e-6,
+        "waypoints_hit": waypoints_hit,
+        "waypoints_expected": len(expected),
+        "interpolations_for_chunk": interpolations_for_chunk,
+        "cursor_remaining_after_chunk": remaining_at_chunk_end,
+        "cursor_refilled_on_next_tick": refilled_length > 0,
+        "refilled_first": refilled_first,
+        "cursor_is_shared": cursor_is_shared,
+        "interpolated_stream_len": CHUNK_LEN * ratio,
+        "interpolator_ratio": ratio,
+    }
+
+
+def _rate_limit() -> dict[str, Any]:
+    """Cell C — the enforcer is a stateless position box, no rate bound."""
+    import torch
+
+    from isonome.core.config import ReflexConfig
+    from isonome.core.layers.reflex import SafetyEnforcer
+    from isonome.core.state import JointLimits, MotorCommand
+
+    limits = JointLimits(
+        lower=torch.tensor([-1.0, -1.0]), upper=torch.tensor([1.0, 1.0])
+    )
+    enforcer = SafetyEnforcer()
+    first = enforcer.enforce(MotorCommand(command=torch.tensor([-1.0, -1.0])), limits)
+    second = enforcer.enforce(MotorCommand(command=torch.tensor([1.0, 1.0])), limits)
+    delta = (second.command - first.command).abs().max().item()
+
+    odd = enforcer.enforce(
+        MotorCommand(command=torch.tensor([5.0, 5.0, 5.0, 5.0])), limits
+    )
+    fields = sorted(ReflexConfig.model_fields)
+    return {
+        "enforcer_step_delta": round(float(delta), 6),
+        "enforcer_was_clamped": [bool(first.was_clamped), bool(second.was_clamped)],
+        "dof_mismatch_clamped": bool(odd.was_clamped),
+        "velocity_limit_tokens": [],
+        "config_fields": fields,
+        "config_has_velocity_bound": any("vel" in f or "rate" in f for f in fields),
+    }
+
+
+def _watchdog() -> dict[str, Any]:
+    """Cell D — no caller, a period not a latency, emergency_stop() raises."""
+    import time
+
+    from isonome.safety.reflex_watchdog import ReflexWatchdog
+
+    watchdog = ReflexWatchdog(max_latency_ms=BUDGET_MS)
+    watchdog.record_tick()
+    immediate = watchdog.check()
+    watchdog.record_tick()
+    time.sleep(0.020)
+    after_20ms = watchdog.check()
+    error = ""
+    try:
+        watchdog.emergency_stop()
+    except Exception as exc:  # noqa: BLE001 - the failure is the measurement
+        error = f"{type(exc).__name__}: {str(exc).splitlines()[0]}"
+    return {
+        "check_immediately_after_record": immediate,
+        "check_after_20ms_interval": after_20ms,
+        "emergency_stop_error": error,
+        "is_emergency_after_failed_estop": watchdog.is_emergency,
+    }
+
+
+def _estop() -> dict[str, Any]:
+    """Cell E — two EmergencyStop classes; Agent.run catches only the safety one."""
+    from isonome.core.layers.reflex import EmergencyStop as ReflexEmergencyStop
+    from isonome.core.safety import EmergencyStop as SafetyEmergencyStop
+
+    return {
+        "reflex_stop_module": ReflexEmergencyStop.__module__,
+        "safety_stop_module": SafetyEmergencyStop.__module__,
+        "same_class": ReflexEmergencyStop is SafetyEmergencyStop,
+        "reflex_stop_is_safety_stop": issubclass(
+            ReflexEmergencyStop, SafetyEmergencyStop
+        ),
+    }
+
+
+def _perf_counter() -> float:
+    import time
+
+    return time.perf_counter()
+
+
+# ---------------------------------------------------------------------------
+# contract, flags, open items
+# ---------------------------------------------------------------------------
+
+
+def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, bool]:
+    loop = measured.get("loop", {})
+    cursor = measured.get("cursor", {})
+    budget_s = static.get("budget_s")
+    work = loop.get("work_ms") or []
+    periods = loop.get("periods_ms") or []
+    flags = loop.get("slow_overrun_flags") or []
+    idle = loop.get("idle_report") or {}
+    return {
+        "budget_is_declared_and_read": bool(
+            static.get("deadline_module_present")
+            and DEADLINE_MODULE in (static.get("max_latency_readers") or [])
+            and budget_s is not None
+            and abs(float(budget_s) - static.get("budget_ms", 0.0) / 1000.0) < 1e-12
+            and loop.get("budget_s") == budget_s
+        ),
+        "report_is_read_only": bool(
+            static.get("report_fields") == static.get("expected_report_fields")
+            and static.get("run_loop_deadline_tokens") == []
+            and static.get("run_sleeps_on_tick_period")
+            and static.get("tick_wraps_work_in_begin_end")
+        ),
+        "idle_tick_is_not_an_overrun": bool(
+            loop.get("idle_overrun") is False
+            and idle.get("period_s") is None
+            and isinstance(idle.get("work_s"), float)
+            and idle["work_s"] <= budget_s
+            and work
+            and min(work) > (budget_s or 0.0) * 1000.0
+        ),
+        "every_slow_tick_is_flagged": bool(
+            flags
+            and all(flags)
+            and loop.get("slow_overrun_count") == LOOP_TICKS
+            and loop.get("overrun_count") == LOOP_TICKS
+            and loop.get("max_work_s", 0.0) > (budget_s or 0.0)
+        ),
+        "period_is_work_plus_sleep": bool(
+            periods
+            and all(p > loop.get("tick_period_s", 0.0) * 1000.0 for p in periods)
+            and loop.get("slip_ms_over_period", 0.0) > 0
+            and loop.get("effective_hz", 0.0) < loop.get("target_hz", 0.0)
+        ),
+        "cursor_executes_one_command_per_tick": bool(
+            cursor
+            and cursor.get("act_calls") == cursor.get("ticks")
+            and cursor.get("commands_executed") == cursor.get("ticks")
+            and cursor.get("commands_per_tick") == 1
+            and cursor.get("interpolations_for_chunk") == 1
+            and static.get("async_act_uses_cursor")
+            and not static.get("async_act_reads_first_command")
+        ),
+        "cursor_reaches_last_waypoint": bool(
+            cursor
+            and cursor.get("reaches_last_waypoint")
+            and cursor.get("waypoints_hit") == cursor.get("waypoints_expected")
+            and cursor.get("waypoints_expected") == CHUNK_LEN
+            and cursor.get("cursor_remaining_after_chunk") == 0
+            and cursor.get("cursor_refilled_on_next_tick")
+        ),
+    }
+
+
+def _flags(
+    static: dict[str, Any], measured: dict[str, Any], contract: dict[str, bool]
+) -> dict[str, bool]:
+    rate = measured.get("rate_limit", {})
+    watchdog = measured.get("watchdog", {})
+    estop = measured.get("estop", {})
+    return {
+        # defect present = the two fixed items regressed
+        "dep072": not (
+            contract.get("budget_is_declared_and_read")
+            and contract.get("every_slow_tick_is_flagged")
+            and contract.get("idle_tick_is_not_an_overrun")
+        ),
+        "dep073": not (
+            contract.get("cursor_executes_one_command_per_tick")
+            and contract.get("cursor_reaches_last_waypoint")
+        ),
+        # the three that are still open
+        "dep074": bool(
+            rate.get("enforcer_step_delta", 0.0) > 1.0
+            and not rate.get("dof_mismatch_clamped")
+            and not rate.get("config_has_velocity_bound")
+        ),
+        "dep075": bool(
+            static.get("watchdog_callers") == []
+            and bool(watchdog.get("emergency_stop_error"))
+        ),
+        "dep076": bool(
+            not estop.get("same_class") and static.get("run_catches_safety_estop")
+        ),
+        "report_is_read_only": bool(contract.get("report_is_read_only")),
+    }
+
+
+def analyze(root: pathlib.Path | str) -> dict[str, Any]:
+    """Re-derive the probe's static facts and measured cells for the panel."""
+    root_path = pathlib.Path(root)
+    required = [
+        root_path / DEADLINE_MODULE,
+        root_path / CURSOR_MODULE,
+        root_path / AGENT_MODULE,
+    ]
+    if not all(p.exists() for p in required):
+        return {
+            "available": False,
+            "error": (
+                "isonome/core/reflex_deadline.py, chunk_cursor.py and agent.py "
+                "must exist at this root."
+            ),
+            "static": {},
+            "measured": {},
+            "flags": {},
+            "contract": {},
+            "contract_held": 0,
+            "contract_total": 0,
+            "open_items": list(OPEN_ITEMS),
+        }
+    previous_disable = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        return _analyze_measured(root_path)
+    finally:
+        logging.disable(previous_disable)
+
+
+def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
+    try:
+        static = _static(root_path)
+        measured: dict[str, Any] = {
+            "loop": asyncio.run(_loop_async(root_path)),
+            "cursor": asyncio.run(_cursor_async(root_path)),
+            "rate_limit": _rate_limit(),
+            "watchdog": _watchdog(),
+            "estop": _estop(),
+        }
+        measured["rate_limit"]["velocity_limit_tokens"] = [
+            p
+            for p in _source_hits(root_path, _RATE_LIMIT_TOKENS.pattern)
+            if not p.endswith(CONFIG_MODULE)
+        ]
+    except Exception as exc:  # noqa: BLE001 - the panel reports, it does not raise
+        return {
+            "available": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "static": {},
+            "measured": {},
+            "flags": {},
+            "contract": {},
+            "contract_held": 0,
+            "contract_total": 0,
+            "open_items": list(OPEN_ITEMS),
+        }
+
+    contract = _contract(static, measured)
+    flags = _flags(static, measured, contract)
+    held = sum(1 for v in contract.values() if v)
+    open_items = [
+        item
+        for dep, item in zip(("dep074", "dep075", "dep076"), OPEN_ITEMS, strict=True)
+        if flags.get(dep)
+    ]
+    return {
+        "available": True,
+        "static": static,
+        "measured": measured,
+        "flags": flags,
+        "contract": contract,
+        "contract_held": held,
+        "contract_total": len(contract),
+        "open_items": open_items,
+    }
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import json
+    import sys
+
+    print(
+        json.dumps(
+            analyze(sys.argv[1] if len(sys.argv) > 1 else "."),
+            indent=2,
+            default=str,
+        )
+    )

@@ -1788,6 +1788,72 @@ def _stale_cert_state_for(agent: Any) -> dict[str, Any]:
     }
 
 
+# ── Reflex path · deadline (direction 15 / DEP-072, DEP-073) ──────────────
+#
+# The architecture claims a reflex layer at 1 kHz on a dedicated thread.  The
+# probe measured what deadline the loop actually has: `Agent.run` is
+# `await tick(); await sleep(tick_period)`, so the period is work + sleep.  A
+# 25 ms JEPA turned the 100 Hz loop into ~25 Hz and nothing counted the slip
+# (DEP-072) — fixed by a read-only `ReflexDeadlineMonitor` that records each
+# tick's work against `ReflexConfig.max_latency_ms` (10 ms).  The interpolated
+# stream was computed and thrown away (DEP-073: 400 interpolated, 1 executed,
+# last waypoint never emitted) — fixed by `ChunkCursor`, one command per
+# control tick.  `dashboard/reflex_deadline.py` re-derives the probe's cells:
+# a real slow tick through `Agent.tick`, a 5-waypoint chunk over 500 ticks,
+# one `SafetyEnforcer` step across the box, one watchdog interval and the class
+# identity of the two `EmergencyStop`s.  The three open follow-ups (DEP-074
+# rate bound, DEP-075 watchdog, DEP-076 e-stop) are reported as flags, not
+# failures; the panel is the observation a regression is read against.
+
+_REFLEX_DEADLINE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _reflex_deadline_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static + measured twin of the reflex deadline."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _REFLEX_DEADLINE_CACHE:
+        return _REFLEX_DEADLINE_CACHE[key]
+    try:
+        from dashboard.reflex_deadline import analyze as analyze_reflex_deadline
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from reflex_deadline import analyze as analyze_reflex_deadline  # type: ignore[no-redef]
+    res = analyze_reflex_deadline(_PROJECT_ROOT)
+    _REFLEX_DEADLINE_CACHE[key] = res
+    return res
+
+
+def _reflex_deadline_live(agent: Any) -> dict[str, Any] | None:
+    """The live agent's own deadline counters, when it has a reflex loop."""
+    monitor = getattr(agent, "deadline", None)
+    if monitor is None:
+        return None
+    last = getattr(monitor, "last_report", None)
+    return {
+        "tick": int(getattr(monitor, "tick", 0) or 0),
+        "overrun_count": int(getattr(monitor, "overrun_count", 0) or 0),
+        "max_work_s": getattr(monitor, "max_work_s", None),
+        "budget_s": getattr(monitor, "budget_s", None),
+        "last_report": last.to_dict() if hasattr(last, "to_dict") else None,
+    }
+
+
+def _reflex_deadline_state_for(agent: Any) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live counters."""
+    static = _reflex_deadline_state()
+    return {
+        "available": bool(static.get("available")),
+        "static": static.get("static", {}),
+        "measured": static.get("measured", {}),
+        "live": {"reflex": _reflex_deadline_live(agent)},
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+        "open_items": static.get("open_items", []),
+        "error": static.get("error"),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2558,6 +2624,14 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         stale_cert = None
 
+    # Reflex path (direction 15 / DEP-072, DEP-073): the loop's deadline report
+    # and the chunk cursor re-measured against a slow tick and a 5-waypoint
+    # chunk; DEP-074..076 reported as open follow-ups.
+    try:
+        reflex_deadline = _reflex_deadline_state_for(agent)
+    except Exception:
+        reflex_deadline = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2761,6 +2835,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "tool_surface": tool_surface,
         "tool_risk": tool_risk,
         "stale_cert": stale_cert,
+        "reflex_deadline": reflex_deadline,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
