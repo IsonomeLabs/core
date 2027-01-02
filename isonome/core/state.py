@@ -10,7 +10,7 @@ import warnings
 from enum import Enum
 from typing import TYPE_CHECKING, Any, List, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from isonome.utils.optional_deps import torch as _torch
 
@@ -147,20 +147,46 @@ class Discrepancy(BaseModel):
     
 class JointLimits(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
-    """Per-joint safety limits."""
+    """Per-joint safety limits.
+
+    ``max_velocity`` is a per-joint *rate* bound in command units per second
+    (DEP-074).  ``None`` (the default) means "no rate bound": only the
+    stateless position box is enforced, byte-identical to the pre-074 enforcer.
+    """
     
     lower: TensorLike
     upper: TensorLike
+    max_velocity: TensorLike | None = None
     
-    @field_validator("lower", "upper", mode="before")
+    @field_validator("lower", "upper", "max_velocity", mode="before")
     @classmethod
-    def _validate_tensor(cls, v: Any) -> torch.Tensor:
+    def _validate_tensor(cls, v: Any) -> torch.Tensor | None:
+        if v is None:
+            return None
         return _torch().as_tensor(v)
+
+    @model_validator(mode="after")
+    def _validate_rate_bound(self) -> "JointLimits":
+        """A declared rate bound must be usable: right dof, non-negative."""
+        if self.max_velocity is not None:
+            if self.max_velocity.shape != self.lower.shape:
+                raise ValueError(
+                    f"max_velocity shape {tuple(self.max_velocity.shape)} must "
+                    f"match the limits' dof {tuple(self.lower.shape)}"
+                )
+            if bool((self.max_velocity < 0).any()):
+                raise ValueError("max_velocity must be non-negative")
+        return self
         
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         d = super().model_dump(**kwargs)
         d["lower"] = self.lower.tolist()
         d["upper"] = self.upper.tolist()
+        if self.max_velocity is None:
+            # keep the pre-074 payload shape when no rate bound is declared
+            d.pop("max_velocity", None)
+        else:
+            d["max_velocity"] = self.max_velocity.tolist()
         return d
         
         
@@ -213,11 +239,17 @@ class LegacyMotorCommand(BaseModel):
     
 class SafeMotorCommand(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
-    """Motor command after safety enforcement."""
+    """Motor command after safety enforcement.
+
+    ``clamp_reason`` names *which* bound changed the command, so a failed check
+    is visible rather than reported as a bare flag (DEP-074): ``"position"``,
+    ``"rate"`` or ``"rate+position"``; ``None`` when nothing was clamped.
+    """
     
     command: TensorLike
     was_clamped: bool = False
     emergency_stop: bool = False
+    clamp_reason: str | None = None
     
     @field_validator("command", mode="before")
     @classmethod
