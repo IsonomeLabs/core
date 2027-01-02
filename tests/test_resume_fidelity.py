@@ -336,8 +336,8 @@ class TestLifecycleAndStart:
 
 
 class TestInventory:
-    def test_nine_of_seventy_seven_stat_keys_differ(self, inventory):
-        assert inventory["flat_stat_keys"] == 77
+    def test_nine_of_eighty_two_stat_keys_differ(self, inventory):
+        assert inventory["flat_stat_keys"] == 82
         assert inventory["differing_keys"] == 9
 
     def test_differing_keys_are_the_two_remaining_groups(self, inventory):

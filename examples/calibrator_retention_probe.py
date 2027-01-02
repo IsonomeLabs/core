@@ -203,7 +203,12 @@ class CusumAlarm:
 
 
 class WindowedCalibrator(ConfidenceCalibrator):
-    """Probe-local calibrator whose metrics read the prediction window."""
+    """Probe-local calibrator whose metrics read the prediction window.
+
+    Pre-fix twin: this is what DEP-060 asked the production class to become.
+    Kept so the instrument that measured the defect can still measure the
+    hand-built estimator next to the production one.
+    """
 
     def compute_ece(self) -> float:  # type: ignore[override]
         est = WindowEstimator(
@@ -224,6 +229,25 @@ class WindowedCalibrator(ConfidenceCalibrator):
         for c, ok in self._predictions:
             est.record(c, ok)
         return est.bias()
+
+
+class LifetimeCalibrator(ConfidenceCalibrator):
+    """The pre-fix estimator as a twin: lifetime histogram, lifetime guard.
+
+    Ignores the ``window=`` argument (so the gate's windowed read falls back
+    to the lifetime histogram) and reports ``n_eff == total_predictions``.
+    It is the control arm of cell D: the same stream, the old estimator.
+    """
+
+    def compute_ece(self, window: int | bool | None = None) -> float:  # type: ignore[override]
+        return super().compute_ece()
+
+    def compute_bias(self, window: int | bool | None = None) -> float:  # type: ignore[override]
+        return super().compute_bias()
+
+    @property
+    def n_eff(self) -> int:
+        return self.total_predictions
 
 
 # ---------------------------------------------------------------------------
@@ -267,11 +291,17 @@ def surface_cell() -> dict[str, Any]:
     from isonome.cognition.reasoning import CalibrationBin
 
     metrics = {}
-    for name in ("compute_ece", "compute_mce", "compute_bias", "calibrate_confidence"):
+    for name in (
+        "compute_ece",
+        "compute_mce",
+        "compute_bias",
+        "calibrate_confidence",
+    ):
         used = _attrs_used(ConfidenceCalibrator, name)
         metrics[name] = {
             "reads_bins": "_bins" in used,
             "reads_predictions": "_predictions" in used,
+            "calls_window_helper": "_window_bins" in used,
         }
     rd_src = _attrs_used(ConfidenceCalibrator, "reliability_diagram")
 
@@ -313,7 +343,7 @@ def surface_cell() -> dict[str, Any]:
         "serialized_predictions_len": len(payload["predictions"]),
         "serialized_bin_counts": [b["count"] for b in payload["bins"]],
         "window_is_read_by_any_metric": any(
-            m["reads_predictions"] for m in metrics.values()
+            m["reads_predictions"] or m["calls_window_helper"] for m in metrics.values()
         ),
         "bins_have_no_time_field": "created_at" not in bin_fields
         and "timestamp" not in bin_fields
@@ -516,39 +546,50 @@ def _gate_flip(cal: Any, lifetime: int, max_outcomes: int = 4000) -> dict[str, A
 def gate_cell() -> dict[str, Any]:
     lifetime = 1000
     prod = _warm(lifetime)
-    windowed = WindowedCalibrator(num_bins=NUM_BINS, window_size=200)
-    _feed(windowed, lifetime, accuracy=0.9)
+    legacy = LifetimeCalibrator(num_bins=NUM_BINS, window_size=200)
+    _feed(legacy, lifetime, accuracy=0.9)
     prod_row = _gate_flip(prod, lifetime)
-    win_row = _gate_flip(windowed, lifetime)
+    legacy_row = _gate_flip(legacy, lifetime)
 
-    # the guard is lifetime-counted: a windowed estimator with a full history and
-    # an empty recent window still passes `total_predictions < 10`
-    empty = WindowedCalibrator(num_bins=NUM_BINS, window_size=200)
+    # delay vs lifetime for the production (windowed) gate: flat or N/8?
+    by_lifetime = {
+        f"N{n}": _gate_flip(_warm(n), n)["outcomes_to_decision_flip"]
+        for n in (200, 1000, 5000)
+    }
+
+    # guard: a full lifetime history and an empty window
+    empty = ConfidenceCalibrator(num_bins=NUM_BINS, window_size=200)
     _feed(empty, 500, accuracy=0.9)
     empty._predictions.clear()
+    empty_gate = DelegationGate(calibrator=empty)
+    legacy_empty = LifetimeCalibrator(num_bins=NUM_BINS, window_size=200)
+    _feed(legacy_empty, 500, accuracy=0.9)
+    legacy_empty._predictions.clear()
+    legacy_empty_gate = DelegationGate(calibrator=legacy_empty)
     guard = {
         "total_predictions": empty.total_predictions,
-        "window_len": len(empty._predictions),
-        "calibrated_mode": DelegationGate(calibrator=empty)
-        .compute_calibration_mode()
-        .name,
-        "passes_min_predictions_guard": empty.total_predictions
-        >= DelegationGate(calibrator=empty).min_predictions,
-        "windowed_ece_on_empty_window": round(empty.compute_ece(), 6),
-        "windowed_ece_looks_perfect": empty.compute_ece() <= 0.05,
+        "window_len": empty.n_eff,
+        "production_mode": empty_gate.compute_calibration_mode().name,
+        "production_passes_guard": empty.n_eff >= empty_gate.min_predictions,
+        "windowed_ece_on_empty_window": round(empty.compute_ece(window=True), 6),
+        "legacy_mode": legacy_empty_gate.compute_calibration_mode().name,
+        "legacy_passes_guard": legacy_empty.total_predictions
+        >= legacy_empty_gate.min_predictions,
+        "legacy_lifetime_ece": round(legacy_empty.compute_ece(), 6),
     }
     return {
         "lifetime": lifetime,
-        "all_time_gate": prod_row,
-        "window_gate": win_row,
+        "legacy_estimator_gate": legacy_row,
+        "production_gate": prod_row,
+        "outcomes_to_mode_flip_by_lifetime": by_lifetime,
         "decision_flip_ratio": (
             round(
-                prod_row["outcomes_to_decision_flip"]
-                / win_row["outcomes_to_decision_flip"],
+                legacy_row["outcomes_to_decision_flip"]
+                / prod_row["outcomes_to_decision_flip"],
                 1,
             )
-            if prod_row["outcomes_to_decision_flip"]
-            and win_row["outcomes_to_decision_flip"]
+            if legacy_row["outcomes_to_decision_flip"]
+            and prod_row["outcomes_to_decision_flip"]
             else None
         ),
         "lifetime_guard_ignores_window": guard,
@@ -641,6 +682,12 @@ def restart_cell() -> dict[str, Any]:
         "bins_survive_restart": sum(b.count for b in restored._bins) == 1300,
         "window_survives_restart": len(restored._predictions) == 200,
         "ece_survives_restart": abs(restored.compute_ece() - cal.compute_ece()) < 1e-12,
+        "n_eff_before_restart": cal.n_eff,
+        "n_eff_after_restart": restored.n_eff,
+        "window_ece_survives_restart": abs(
+            restored.compute_ece(window=True) - cal.compute_ece(window=True)
+        )
+        < 1e-12,
         "poison_survives_restart": restored.is_overconfident
         and gate.compute_calibration_mode().name != "MODERATE",
         "payload_bytes": len(json.dumps(payload)),
@@ -719,9 +766,64 @@ def quantization_cell() -> dict[str, Any]:
     }
 
 
+def window_behaviour_cell() -> dict[str, Any]:
+    """Does the windowed path exist, read the window, and agree with the probe?
+
+    DEP-060 fix measurement: ``compute_ece(window=True)`` / ``compute_bias(
+    window=True)`` over ``_predictions``, ``n_eff`` as its sample size, the
+    same midpoint convention as the lifetime path, exact agreement below one
+    window, and equality with the probe-local ``WindowEstimator``.
+    """
+    cal = ConfidenceCalibrator(num_bins=NUM_BINS, window_size=200)
+    _feed(cal, 5, accuracy=0.0)
+    _feed(cal, 250, accuracy=1.0)
+
+    short = ConfidenceCalibrator(num_bins=NUM_BINS, window_size=200)
+    _feed(short, 10, accuracy=0.9)
+
+    capped = ConfidenceCalibrator(num_bins=NUM_BINS, window_size=50)
+    _feed(capped, 200, accuracy=0.9)
+
+    est = WindowEstimator(window=200, num_bins=NUM_BINS, midpoint=True)
+    for c, ok in cal._predictions:
+        est.record(c, ok)
+
+    return {
+        "stream_window_len": cal.n_eff,
+        "stream_total_predictions": cal.total_predictions,
+        "lifetime_ece_5fail_250ok": round(cal.compute_ece(), 6),
+        "window_ece_5fail_250ok": round(cal.compute_ece(window=True), 6),
+        "lifetime_bias_5fail_250ok": round(cal.compute_bias(), 6),
+        "window_bias_5fail_250ok": round(cal.compute_bias(window=True), 6),
+        "window_differs_from_lifetime": cal.compute_ece(window=True)
+        != cal.compute_ece(),
+        "window_ece_equals_probe_estimator": cal.compute_ece(window=True) == est.ece(),
+        "window_bias_equals_probe_estimator": cal.compute_bias(window=True)
+        == est.bias(),
+        "short_window_equals_lifetime": short.compute_ece(window=True)
+        == short.compute_ece(),
+        "short_bias_equals_lifetime": short.compute_bias(window=True)
+        == short.compute_bias(),
+        "n_eff_short": short.n_eff,
+        "n_eff_caps_at_window": capped.n_eff,
+        "window_size_of_capped": capped.window_size,
+        "n_eff_is_not_total_predictions": capped.n_eff != capped.total_predictions,
+        "state_window_n_eff": cal.calibration_state(window=True)["n_eff"],
+        "state_window_ece": round(cal.calibration_state(window=True)["ece"], 6),
+        "state_window_bias": round(cal.calibration_state(window=True)["bias"], 6),
+        "state_lifetime_n_eff": cal.calibration_state()["n_eff"],
+        "state_matches_metrics": cal.calibration_state(window=True)["ece"]
+        == cal.compute_ece(window=True)
+        and cal.calibration_state(window=True)["bias"] == cal.compute_bias(window=True),
+        "window_k_reads_last_k": cal.compute_ece(window=10)
+        == ConfidenceCalibrator.from_dict(cal.to_dict()).compute_ece(window=10),
+    }
+
+
 def run() -> dict[str, Any]:
     return {
         "A_surface": surface_cell(),
+        "A_window": window_behaviour_cell(),
         "B_drift": drift_cell(),
         "C_delay": delay_cell(),
         "D_gate": gate_cell(),

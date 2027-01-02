@@ -166,7 +166,45 @@ class DelegationMode(Enum):
     # — delegate at metacognitive_risk_threshold
 
 
-def _calibrator_bias(calibrator: Any) -> float:
+def _calibrator_n_eff(calibrator: Any) -> int:
+    """Effective sample size of the calibrator's retention-bearing statistic.
+
+    Reads the ``n_eff`` property when the calibrator has one (the prediction
+    window, DEP-060). Older wrappers and test doubles only expose
+    ``total_predictions``; the guard falls back to it so the gate still works
+    against them.
+    """
+    value = getattr(calibrator, "n_eff", None)
+    if value is not None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            pass
+    return int(getattr(calibrator, "total_predictions", 0) or 0)
+
+
+def _calibrator_ece(calibrator: Any, *, window: bool = True) -> float:
+    """ECE of a calibrator, preferring the windowed estimator (DEP-060).
+
+    ``compute_ece(window=True)`` is the authority channel; a double whose
+    ``compute_ece`` takes no keyword is read all-time so the gate does not
+    crash when it meets one.
+    """
+    compute = getattr(calibrator, "compute_ece", None)
+    if not callable(compute):
+        return 0.0
+    if window:
+        try:
+            return float(compute(window=True))
+        except TypeError:
+            pass
+    try:
+        return float(compute())
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+
+
+def _calibrator_bias(calibrator: Any, *, window: bool = True) -> float:
     """Bias of a calibrator, tolerating both attribute and method APIs.
 
     ``ConfidenceCalibrator`` exposes ``compute_bias()`` (iter-0xx) while test
@@ -174,17 +212,38 @@ def _calibrator_bias(calibrator: Any) -> float:
     directly raised AttributeError mid-check for every real calibrator once it
     had enough predictions — a delegation gate that crashes when it first has
     data is worse than no gate at all.
+
+    ``window=True`` (default) asks for the prediction window (DEP-060) so the
+    direction is read from the same clock as the ECE.
     """
     value = getattr(calibrator, "bias", None)
     if value is not None:
         return float(value)
     compute = getattr(calibrator, "compute_bias", None)
     if callable(compute):
+        if window:
+            try:
+                return float(compute(window=True))
+            except TypeError:
+                pass
         try:
             return float(compute())
         except Exception:  # pragma: no cover - defensive
             return 0.0
     return 0.0
+
+
+def _calibrator_overconfident(calibrator: Any) -> bool:
+    """Over-confident on the same clock the gate read its ECE from (R4).
+
+    When the calibrator publishes its ``drift_threshold`` the decision is the
+    windowed bias against that threshold; a double without one falls back to
+    its own ``is_overconfident`` flag.
+    """
+    threshold = getattr(calibrator, "drift_threshold", None)
+    if threshold is None:
+        return bool(getattr(calibrator, "is_overconfident", False))
+    return _calibrator_bias(calibrator, window=True) > float(threshold)
 
 
 #: Structural metacognitive dimensions the delegation gate can act on.
@@ -498,22 +557,28 @@ class DelegationGate:
         This is the calibration channel on its own — it never escalates to
         METACOGNITIVELY_BLIND.  Use :meth:`compute_mode` for the effective
         mode that also consults the metacognitive profile.
+
+        Reads one clock (DEP-060, rule R4): the prediction window. The guard
+        is the window's ``n_eff``, the magnitude is ``compute_ece(window=True)``
+        and the direction is ``compute_bias(window=True)``. A calibrator with
+        a lifetime history and an empty window is UNCALIBRATED, not
+        WELL_CALIBRATED.
         """
         if self._calibrator is None:
             return DelegationMode.UNCALIBRATED
 
-        if self._calibrator.total_predictions < self._min_predictions:
+        if _calibrator_n_eff(self._calibrator) < self._min_predictions:
             return DelegationMode.UNCALIBRATED
 
-        ece = self._calibrator.compute_ece()
+        ece = _calibrator_ece(self._calibrator)
 
         if ece <= 0.05:
             return DelegationMode.WELL_CALIBRATED
         elif ece <= self._ece_threshold:
             return DelegationMode.MODERATE
         else:
-            # Poorly calibrated — determine direction
-            if self._calibrator.is_overconfident:
+            # Poorly calibrated — determine direction (same window as the ECE)
+            if _calibrator_overconfident(self._calibrator):
                 return DelegationMode.OVERCONFIDENT
             else:
                 return DelegationMode.UNDERCONFIDENT
@@ -606,7 +671,7 @@ class DelegationGate:
             reason = "trivial risk — always execute directly"
         elif mode == DelegationMode.UNCALIBRATED:
             decision = DelegationDecision.EXECUTE
-            reason = f"insufficient calibration data ({self._calibrator.total_predictions if self._calibrator else 0} < {self._min_predictions})"
+            reason = f"insufficient calibration data ({_calibrator_n_eff(self._calibrator) if self._calibrator else 0} < {self._min_predictions})"
         elif mode == DelegationMode.WELL_CALIBRATED:
             decision = DelegationDecision.EXECUTE
             reason = f"well-calibrated (ECE ≤ 0.05) — gate open"
@@ -679,9 +744,9 @@ class DelegationGate:
         bias = 0.0
         if (
             self._calibrator is not None
-            and self._calibrator.total_predictions >= self._min_predictions
+            and _calibrator_n_eff(self._calibrator) >= self._min_predictions
         ):
-            ece = self._calibrator.compute_ece()
+            ece = _calibrator_ece(self._calibrator)
             bias = _calibrator_bias(self._calibrator)
 
         action_id = action.id
@@ -852,9 +917,12 @@ class DelegationGate:
         bias = 0.0
         n_preds = 0
         if self._calibrator is not None:
-            ece = self._calibrator.compute_ece()
+            ece = _calibrator_ece(self._calibrator)
             bias = _calibrator_bias(self._calibrator)
             n_preds = self._calibrator.total_predictions
+            n_eff = _calibrator_n_eff(self._calibrator)
+        else:
+            n_eff = 0
 
         return {
             "total_checks": self._total_checks,
@@ -867,6 +935,7 @@ class DelegationGate:
             "ece": round(ece, 4),
             "bias": round(bias, 4),
             "calibrator_predictions": n_preds,
+            "calibrator_n_eff": n_eff,
             "ece_threshold": self._ece_threshold,
             "ece_threshold_initial": self._ece_threshold_initial,
             "min_predictions": self._min_predictions,

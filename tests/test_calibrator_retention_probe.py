@@ -20,12 +20,18 @@ from examples.calibrator_retention_probe import (
     recovery_cell,
     restart_cell,
     surface_cell,
+    window_behaviour_cell,
 )
 
 
 @pytest.fixture(scope="module")
 def surface() -> dict:
     return surface_cell()
+
+
+@pytest.fixture(scope="module")
+def window() -> dict:
+    return window_behaviour_cell()
 
 
 @pytest.fixture(scope="module")
@@ -65,23 +71,36 @@ class TestSurface:
         assert surface["window_size_default"] == 200
         assert surface["bins"] == 10
 
-    def test_every_metric_reads_bins_and_not_the_window(self, surface: dict) -> None:
+    def test_every_metric_reads_bins(self, surface: dict) -> None:
         for name, reads in surface["metrics"].items():
             assert reads["reads_bins"] is True, name
-            assert reads["reads_predictions"] is False, name
         assert surface["reliability_diagram_reads_bins"] is True
 
-    def test_no_metric_reads_the_prediction_window(self, surface: dict) -> None:
-        assert surface["window_is_read_by_any_metric"] is False
+    def test_ece_and_bias_reach_the_window_through_the_helper(
+        self, surface: dict
+    ) -> None:
+        # DEP-060 fix: compute_ece/compute_bias take `window=` and build the
+        # windowed histogram in `_window_bins`; compute_mce and
+        # calibrate_confidence are still lifetime-only (reliability map).
+        for name in ("compute_ece", "compute_bias"):
+            assert surface["metrics"][name]["calls_window_helper"] is True, name
+        for name in ("compute_mce", "calibrate_confidence"):
+            assert surface["metrics"][name]["calls_window_helper"] is False, name
 
-    def test_only_record_and_serialization_touch_the_window(
+    def test_the_prediction_window_is_now_read(self, surface: dict) -> None:
+        assert surface["window_is_read_by_any_metric"] is True
+
+    def test_the_window_readers_are_the_helper_n_eff_and_serialization(
         self, surface: dict
     ) -> None:
         assert surface["methods_reading_predictions"] == [
             "__init__",
+            "_window_bins",
             "from_dict",
+            "n_eff",
             "record",
             "to_dict",
+            "window_size",
         ]
         # the substring trap: `_total_predictions` must not count as the window
         assert "adjust_weights" not in surface["methods_reading_predictions"]
@@ -96,6 +115,50 @@ class TestSurface:
         assert "predictions" in surface["serialized_keys"]
         assert "bins" in surface["serialized_keys"]
         assert surface["serialized_predictions_len"] == 10
+
+
+class TestWindow:
+    """A_window: the windowed estimator the DEP-060 fix added."""
+
+    def test_window_scores_the_recent_window_not_the_lifetime(
+        self, window: dict
+    ) -> None:
+        # 5 failures then 250 successes: the lifetime histogram keeps the
+        # failures, the 200-window holds only successes.
+        assert window["stream_window_len"] == 200
+        assert window["stream_total_predictions"] == 255
+        assert window["lifetime_ece_5fail_250ok"] == 0.030392
+        assert window["window_ece_5fail_250ok"] == 0.05
+        assert window["lifetime_bias_5fail_250ok"] == -0.030392
+        assert window["window_bias_5fail_250ok"] == -0.05
+        assert window["window_differs_from_lifetime"] is True
+
+    def test_the_midpoint_convention_is_unchanged(self, window: dict) -> None:
+        # same convention as the lifetime path == the probe's own estimator
+        assert window["window_ece_equals_probe_estimator"] is True
+        assert window["window_bias_equals_probe_estimator"] is True
+
+    def test_below_one_window_the_two_paths_agree_exactly(self, window: dict) -> None:
+        assert window["short_window_equals_lifetime"] is True
+        assert window["short_bias_equals_lifetime"] is True
+        assert window["n_eff_short"] == 10
+
+    def test_n_eff_is_the_window_length_not_the_lifetime_count(
+        self, window: dict
+    ) -> None:
+        assert window["n_eff_caps_at_window"] == 50
+        assert window["window_size_of_capped"] == 50
+        assert window["n_eff_is_not_total_predictions"] is True
+
+    def test_calibration_state_reads_one_store(self, window: dict) -> None:
+        assert window["state_window_n_eff"] == 200
+        assert window["state_window_ece"] == 0.05
+        assert window["state_window_bias"] == -0.05
+        assert window["state_lifetime_n_eff"] == 255
+        assert window["state_matches_metrics"] is True
+
+    def test_window_k_reads_the_last_k_outcomes(self, window: dict) -> None:
+        assert window["window_k_reads_last_k"] is True
 
 
 class TestDrift:
@@ -185,10 +248,15 @@ class TestDelay:
 
 
 class TestGate:
-    """D: the delegation gate's regime transitions under each estimator."""
+    """D: the delegation gate's regime transitions under each estimator.
 
-    def test_all_time_gate_flips_after_126_outcomes(self, gate: dict) -> None:
-        row = gate["all_time_gate"]
+    The control arm is ``LifetimeCalibrator`` (the pre-fix estimator: lifetime
+    histogram, lifetime guard). The production arm is ``ConfidenceCalibrator``
+    as fixed for DEP-060: windowed ECE/bias, guard on ``n_eff``.
+    """
+
+    def test_legacy_gate_flips_after_126_outcomes(self, gate: dict) -> None:
+        row = gate["legacy_estimator_gate"]
         assert row["before"] == {
             "mode": "WELL_CALIBRATED",
             "decision": "EXECUTE",
@@ -200,26 +268,50 @@ class TestGate:
         assert row["after"]["decision"] == "DELEGATE"
         assert row["outcomes_to_risk_threshold_move"] is None
 
-    def test_windowed_gate_flips_after_23_outcomes(self, gate: dict) -> None:
-        row = gate["window_gate"]
+    def test_production_gate_flips_after_23_outcomes(self, gate: dict) -> None:
+        row = gate["production_gate"]
+        assert row["before"] == {
+            "mode": "WELL_CALIBRATED",
+            "decision": "EXECUTE",
+            "ece": 0.05,
+        }
+        assert row["outcomes_to_ece_over_threshold"] == 126
         assert row["outcomes_to_mode_flip"] == 23
         assert row["outcomes_to_decision_flip"] == 23
+        assert row["after"]["mode"] == "OVERCONFIDENT"
         assert row["after"]["decision"] == "DELEGATE"
 
     def test_swapping_the_estimator_changes_the_flip_point(self, gate: dict) -> None:
         assert gate["decision_flip_ratio"] == 5.5
 
-    def test_the_guard_is_lifetime_counted(self, gate: dict) -> None:
+    def test_the_production_delay_no_longer_grows_with_lifetime(
+        self, gate: dict
+    ) -> None:
+        assert gate["outcomes_to_mode_flip_by_lifetime"] == {
+            "N200": 23,
+            "N1000": 23,
+            "N5000": 23,
+        }
+
+    def test_the_legacy_guard_is_lifetime_counted(self, gate: dict) -> None:
         guard = gate["lifetime_guard_ignores_window"]
-        assert guard["passes_min_predictions_guard"] is True
+        assert guard["legacy_passes_guard"] is True
         assert guard["total_predictions"] == 500
         assert guard["window_len"] == 0
 
-    def test_an_empty_window_reads_as_perfectly_calibrated(self, gate: dict) -> None:
+    def test_the_legacy_guard_still_reads_an_empty_window_as_calibrated(
+        self, gate: dict
+    ) -> None:
         guard = gate["lifetime_guard_ignores_window"]
+        assert guard["legacy_mode"] == "WELL_CALIBRATED"
+        assert guard["legacy_lifetime_ece"] == 0.05
+
+    def test_the_production_guard_reads_n_eff(self, gate: dict) -> None:
+        guard = gate["lifetime_guard_ignores_window"]
+        assert guard["window_len"] == 0
+        assert guard["production_passes_guard"] is False
+        assert guard["production_mode"] == "UNCALIBRATED"
         assert guard["windowed_ece_on_empty_window"] == 0.0
-        assert guard["windowed_ece_looks_perfect"] is True
-        assert guard["calibrated_mode"] == "WELL_CALIBRATED"
 
 
 class TestRecovery:
@@ -273,6 +365,11 @@ class TestRestart:
         assert restart["after_restart"]["decision_moderate"] == "DELEGATE"
         assert restart["poison_survives_restart"] is True
         assert restart["after_restart"]["ece"] == pytest.approx(0.257692, abs=1e-6)
+
+    def test_n_eff_and_the_windowed_ece_survive_restart(self, restart: dict) -> None:
+        assert restart["n_eff_before_restart"] == 200
+        assert restart["n_eff_after_restart"] == 200
+        assert restart["window_ece_survives_restart"] is True
 
 
 class TestQuantization:

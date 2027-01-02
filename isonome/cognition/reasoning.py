@@ -381,6 +381,16 @@ class ConfidenceCalibrator:
       where bins Bᵢ partition [0, 1], nᵢ is count in bin i,
       acc(Bᵢ) is observed accuracy, conf(Bᵢ) is bin midpoint.
 
+      Two stores, two consumers (DEP-060):
+        - ``_bins``: lifetime histogram, never decayed. Feeds the
+          reliability map (``reliability_diagram``, ``calibrate_confidence``),
+          weight adaptation and the audit summary.
+        - ``_predictions``: the last ``window_size`` outcomes. This is the
+          authority channel: ``compute_ece(window=True)`` /
+          ``compute_bias(window=True)`` / ``calibration_state(window=True)``
+          score it, its size is ``n_eff``, and ``DelegationGate`` guards and
+          decides on that one clock. A lifetime average is never read there.
+
       Maximum Calibration Error (MCE):
         MCE = maxᵢ |acc(Bᵢ) − conf(Bᵢ)|
 
@@ -472,16 +482,89 @@ class ConfidenceCalibrator:
             if actual_success:
                 self._bins[-1].correct += 1
 
+    # ── Retention: the prediction window (DEP-060) ──────────────
+
+    @property
+    def n_eff(self) -> int:
+        """Effective sample size of the retention-bearing statistics.
+
+        The number of outcomes currently in the prediction window — the
+        store ``compute_ece(window=True)`` / ``compute_bias(window=True)``
+        read. A gate must not act on a statistic with ``n_eff < n_min``;
+        ``total_predictions`` is a lifetime counter, not an evidence count
+        for the windowed estimator.
+        """
+        return len(self._predictions)
+
+    @property
+    def window_size(self) -> int:
+        """Maximum outcomes retained in the prediction window."""
+        return self._predictions.maxlen or 0
+
+    @property
+    def drift_threshold(self) -> float:
+        """|bias| above which the system is called over/under-confident."""
+        return self._drift_threshold
+
+    def _window_bins(self, window: int | bool | None) -> tuple[list[int], list[int]]:
+        """Per-bin (count, correct) over the last ``window`` recorded outcomes.
+
+        ``window=True`` reads the whole stored prediction window (``n_eff``
+        outcomes); ``window=k`` the last ``k``; ``window=None`` is not a
+        window and raises. Same bin edges and assignment rule as ``record()``
+        (confidence 1.0 falls in the last bin), so for any stream shorter
+        than one window these counts equal ``self._bins`` exactly.
+        """
+        pairs: list[tuple[float, bool]]
+        if window is True:
+            pairs = list(self._predictions)
+        elif isinstance(window, int) and not isinstance(window, bool):
+            if window <= 0:
+                raise ValueError("window must be True or a positive int")
+            pairs = list(self._predictions)[-window:]
+        else:
+            raise ValueError("window must be True or a positive int")
+
+        num_bins = len(self._bins)
+        counts = [0] * num_bins
+        correct = [0] * num_bins
+        for c, ok in pairs:
+            idx = min(int(c * num_bins), num_bins - 1)
+            counts[idx] += 1
+            if ok:
+                correct[idx] += 1
+        return counts, correct
+
     # ── Metrics ─────────────────────────────────────────────────
 
-    def compute_ece(self) -> float:
+    def compute_ece(self, window: int | bool | None = None) -> float:
         """Expected Calibration Error (ECE).
 
         ECE = Σᵢ (nᵢ/N) · |acc(Bᵢ) − conf(Bᵢ)|
 
         Lower is better. ECE = 0 means perfect calibration.
         ECE > 0.15 indicates significant miscalibration.
+
+        Args:
+            window: ``None`` (default) scores the lifetime histogram
+                (``_bins``, never decayed); ``True`` scores the stored
+                prediction window (``n_eff`` most recent outcomes);
+                an int ``k`` scores the last ``k`` outcomes. Both paths use
+                the same bin edges and midpoint convention, so they agree
+                exactly for any stream shorter than one window.
         """
+        if window is not None:
+            counts, correct = self._window_bins(window)
+            total = sum(counts)
+            if total == 0:
+                return 0.0
+            ece = 0.0
+            for i, n in enumerate(counts):
+                if n > 0:
+                    midpoint = self._bins[i].avg_confidence
+                    ece += (n / total) * abs(correct[i] / n - midpoint)
+            return ece
+
         total = sum(b.count for b in self._bins)
         if total == 0:
             return 0.0
@@ -498,8 +581,26 @@ class ConfidenceCalibrator:
             return 0.0
         return max(b.calibration_error for b in populated)
 
-    def compute_bias(self) -> float:
-        """Weighted bias: positive = overconfident, negative = underconfident."""
+    def compute_bias(self, window: int | bool | None = None) -> float:
+        """Weighted bias: positive = overconfident, negative = underconfident.
+
+        Args:
+            window: ``None`` (default) the lifetime histogram; ``True`` the
+                stored prediction window (``n_eff`` outcomes); int ``k`` the
+                last ``k`` outcomes. Same convention on both paths.
+        """
+        if window is not None:
+            counts, correct = self._window_bins(window)
+            total = sum(counts)
+            if total == 0:
+                return 0.0
+            bias = 0.0
+            for i, n in enumerate(counts):
+                if n > 0:
+                    midpoint = self._bins[i].avg_confidence
+                    bias += (n / total) * (midpoint - correct[i] / n)
+            return bias
+
         total = sum(b.count for b in self._bins)
         if total == 0:
             return 0.0
@@ -508,6 +609,36 @@ class ConfidenceCalibrator:
             if b.count > 0:
                 bias += (b.count / total) * (b.avg_confidence - b.accuracy)
         return bias
+
+    def calibration_state(self, window: int | bool | None = None) -> dict[str, Any]:
+        """``(ece, bias, n_eff)`` read from **one** store — the gate's clock.
+
+        The magnitude (ECE) and the direction (bias) must come from the same
+        retention regime (rule R4); reading ECE from the window and the
+        over-confidence flag from the lifetime histogram lets the two clocks
+        disagree. ``window=True`` is the gate's state: the prediction window,
+        ``n_eff == len(_predictions)``. ``window=None`` reports the lifetime
+        histogram (``n_eff == total_predictions``) for audit only.
+        """
+        if window is None:
+            return {
+                "window": None,
+                "n_eff": self._total_predictions,
+                "ece": self.compute_ece(),
+                "bias": self.compute_bias(),
+                "overconfident": self.is_overconfident,
+                "underconfident": self.is_underconfident,
+            }
+        bias = self.compute_bias(window=window)
+        counts, _ = self._window_bins(window)
+        return {
+            "window": True if window is True else int(window),
+            "n_eff": sum(counts),
+            "ece": self.compute_ece(window=window),
+            "bias": bias,
+            "overconfident": bias > self._drift_threshold,
+            "underconfident": bias < -self._drift_threshold,
+        }
 
     @property
     def is_overconfident(self) -> bool:
@@ -639,12 +770,23 @@ class ConfidenceCalibrator:
         ]
 
     def summary(self) -> dict[str, Any]:
-        """Human-readable calibration summary."""
+        """Human-readable calibration summary.
+
+        ``ece`` / ``bias`` / ``is_overconfident`` are the lifetime histogram
+        (audit, reliability map); ``n_eff``, ``window_ece`` / ``window_bias``
+        are the prediction window the delegation gate reads (DEP-060).
+        """
         return {
             "total_predictions": self._total_predictions,
             "ece": round(self.compute_ece(), 4),
             "mce": round(self.compute_mce(), 4),
             "bias": round(self.compute_bias(), 4),
+            "n_eff": self.n_eff,
+            "window_size": self.window_size,
+            "window_ece": round(self.compute_ece(window=True), 4),
+            "window_bias": round(self.compute_bias(window=True), 4),
+            "window_overconfident": self.compute_bias(window=True)
+            > self._drift_threshold,
             "evidence_weight": round(self._evidence_weight, 4),
             "child_weight": round(self._child_weight, 4),
             "total_adjustments": self._total_adjustments,
