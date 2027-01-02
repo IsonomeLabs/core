@@ -147,7 +147,12 @@ returning 5.0 unclamped? **Yes both** — cell C `bounded` (`step_command
   (DEP-075, DEP-076).
 - Full suite: **4,478 passed, 4 skipped, 1 env-only mujoco failure**
   (`tests/test_sim_backend_gap.py::test_mjx_bridge_raises_without_jax`).
-- `ruff check` clean on the touched modules.
+- `ruff check` on the touched modules reports **14 findings, 0 new** — every one
+  is pre-existing (no `[tool.ruff]` in `pyproject.toml`: `UP006`/`UP035`
+  `typing.List`, `UP037`, `PLR1730`, `PIE790`, and an `F821` at
+  `isonome/core/state.py:464`); the same files at the parent commit report the
+  same set under `--isolated`. Read this as "no new findings", not "clean".
+  Do not run `ruff --fix` repo-wide — the `List` → `list` rewrites touch 100+ files.
 
 ## Still open
 
