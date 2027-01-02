@@ -17,6 +17,7 @@ import time
 from typing import TYPE_CHECKING, Optional
 
 from isonome.bridge.factory import build_body_bridge
+from isonome.core.chunk_cursor import ChunkCursor
 from isonome.core.config import AppConfig
 from isonome.core.reflex_deadline import ReflexDeadlineMonitor
 from isonome.core.safety import AgentMode, EmergencyStop, SafetyGovernor
@@ -106,6 +107,10 @@ class Agent:
         # against the declared latency budget (ReflexConfig).
         self.deadline = ReflexDeadlineMonitor.from_config(config.reflex)
 
+        # Chunk playback (DEP-073) — plays an interpolated stream one command
+        # per tick; a new chunk is interpolated only when the cursor is empty.
+        self.chunk_cursor = ChunkCursor()
+
     @property
     def mode(self) -> AgentMode:
         return self._mode
@@ -175,10 +180,15 @@ class Agent:
             else:
                 corrected_chunk = self._naive_map(canonical_chunk)
 
-            # 5. Reflex interpolates to control frequency and enforces safety
-            safe_commands = self.reflex.process(corrected_chunk)
+            # 5. Reflex interpolates to control frequency and enforces safety.
+            #    A chunk is played by a cursor (DEP-073): the stream is
+            #    interpolated once, when the cursor is empty, and each tick
+            #    executes exactly one command from it.
+            safe_commands: list = []
+            if self.chunk_cursor.exhausted:
+                safe_commands = self.reflex.process(corrected_chunk)
 
-            # 6. Execute
+            # 6. Execute one command from the chunk cursor
             await self._async_act(safe_commands)
 
             # 7. Observe result for NEXT tick's discrepancy analysis
@@ -201,14 +211,19 @@ class Agent:
             robot_hash=self.soma._robot_hash(),
         )
 
-    async def _async_act(self, safe_commands: list) -> None:
-        """Async wrapper around soma.act() or the body bridge."""
-        if not safe_commands:
+    async def _async_act(self, safe_commands: list | None = None) -> None:
+        """Execute one command per tick from the chunk cursor.
+
+        ``safe_commands`` is a freshly interpolated stream; the cursor loads it
+        only when it is exhausted, so a chunk offered mid-stream is ignored and
+        the current chunk is played to its last waypoint before the next plan
+        starts (DEP-073).
+        """
+        safe = self.chunk_cursor.next(safe_commands or None)
+        if safe is None:
             return
-        # For now, execute the first command in the interpolated chunk.
-        # In a real system, this would stream at control frequency.
         cmd = CorrectedMotorCommand(
-            commands=safe_commands[0].command.unsqueeze(0),
+            commands=safe.command.unsqueeze(0),
             robot_hash=self.soma._robot_hash(),
         )
         if self._body_bridge is not None and self._body_bridge.is_connected:

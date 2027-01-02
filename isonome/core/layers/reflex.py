@@ -28,16 +28,27 @@ class ActionInterpolator:
             self.ratio = 1
 
     def interpolate(self, chunk: MotorCommandChunk) -> Iterator[MotorCommand]:
-        """Yield intermediate commands via linear interpolation."""
+        """Yield exactly ``chunk_size * ratio`` commands, ending on the last waypoint.
+
+        Segment ``i`` covers samples ``[i * ratio, (i + 1) * ratio)`` with
+        ``alpha = step / ratio`` between waypoint ``i`` and waypoint ``i + 1``;
+        the final waypoint is held for its own ``ratio`` samples.  Every
+        waypoint is therefore emitted and the last command equals the chunk's
+        last waypoint (DEP-073: previously alpha stopped at ``(ratio - 1) /
+        ratio``, the stream was ``(n - 1) * ratio`` long and the last waypoint
+        was never commanded).
+        """
         commands = chunk.commands  # [chunk_size, robot_dof]
         if commands.shape[0] == 1:
             for _ in range(self.ratio):
                 yield MotorCommand(command=commands[0])
             return
 
-        for i in range(commands.shape[0] - 1):
+        n = commands.shape[0]
+        for i in range(n):
             start = commands[i]
-            end = commands[i + 1]
+            # the last waypoint is held: start == end for the final segment
+            end = commands[i + 1] if i + 1 < n else commands[i]
             for step in range(self.ratio):
                 alpha = step / self.ratio
                 interp = start + alpha * (end - start)

@@ -6,6 +6,7 @@ non-torch environments to use bus, config, and safety modules.
 from __future__ import annotations
 
 # Eager imports (no torch dependency)
+from isonome.core.chunk_cursor import ChunkCursor
 from isonome.core.config import AppConfig
 from isonome.core.reflex_deadline import (
     ReflexDeadlineMonitor,
@@ -63,6 +64,7 @@ __all__ = [
     "Patch", "PatchType", "ErrorEvent", "JointReading",
     "ContactReading", "IMUReading", "PredictedState",
     "AppConfig", "AgentMode", "Agent", "IsonomeApp",
+    "ChunkCursor",
     "ReflexDeadlineMonitor", "ReflexDeadlineReport",
     "CalibrationCache", "CalibrationCacheKey",
     "CalibrationCacheEntry", "CalibrationCacheStats",
