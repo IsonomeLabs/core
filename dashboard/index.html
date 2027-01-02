@@ -2770,6 +2770,43 @@
     </div>
     <div class="fleet-note" id="rd-note"></div>
   </div>
+  <!-- Policy context · who owns the frames the policy saw (direction 16 / DEP-077..079) -->
+  <div class="panel panel-wide" id="pc-panel">
+    <div class="panel-title">POLICY CONTEXT &middot; OBSERVATION BUFFER, INFERENCE CONTEXT, WORLD STATE
+      <span class="desc-badge" id="pc-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="pc-summary">
+      <span title="attributes on JEPALayer matching buffer|history|ring|context|world — the policy keeps no history">HISTORY: <strong id="pc-history">--</strong></span>
+      <span title="probe cell A: the depth-10 DiscrepancyBuffer that is the only retention — entries, distinct frame sums, collapsed">BUFFER: <strong id="pc-buffer">--</strong></span>
+      <span title="probe cell B: policy slots per agent, context-like attributes on the layer and the config, load_vla call sites">POLICY SLOT: <strong id="pc-slot">--</strong></span>
+      <span title="probe cell B: two agents booted through a counting load_vla — calls, shared policy">LOADS: <strong id="pc-loads">--</strong></span>
+      <span title="probe cell B: one tick with a synchronous 25 ms policy and the heartbeat gap it causes">LOOP: <strong id="pc-loop">--</strong></span>
+      <span title="probe cell B: two agents on one event loop, ticked together">SERIALIZED: <strong id="pc-serial">--</strong></span>
+      <span title="probe cell C: world/ring/context attributes on the agent and its layers, and source hits for a world object">WORLD: <strong id="pc-world">--</strong></span>
+      <span title="probe cell C: consumers of the one RawSensorState per tick, by identity">READERS: <strong id="pc-readers">--</strong></span>
+      <span title="probe cell C: tick period → publish ceiling, and the 20-tick loop's effective rate">CEILING: <strong id="pc-ceiling">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="pc-summary2">
+      <span title="static: does Discrepancy carry raw_state, and does any module read .raw_state?">RAW STATE: <strong id="pc-rawstate">--</strong></span>
+      <span title="the live agent's own policy slot and observation buffer — the dashboard demo is IsonomeAgent (no JEPA layer)">LIVE: <strong id="pc-live">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="pc-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="pc-warning" style="display:none;"></div>
+    <div class="credit-flags" id="pc-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="pc-table">
+        <thead id="pc-thead"></thead>
+        <tbody id="pc-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="pc-contract-table">
+        <thead id="pc-contract-thead"></thead>
+        <tbody id="pc-contract-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="pc-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3319,6 +3356,7 @@ function render(state) {
   renderToolRisk(state);
   renderStaleCert(state);
   renderReflexDeadline(state);
+  renderPolicyContext(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -7199,6 +7237,207 @@ function renderReflexDeadline(state) {
     "escaping it (DEP-076 fixed, iteration-078). A missed deadline still only latches the stop and the tick " +
     "plays its command: the delivery policy is DEP-080 (a cold first tick measures 35.8 ms against the 10 ms " +
     "budget, 1.01 ms steady state). " +
+    "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
+}
+
+function renderPolicyContext(state) {
+  const pc = state && state.policy_context;
+  const badge = document.getElementById("pc-badge");
+  const warn = document.getElementById("pc-warning");
+  const flagsEl = document.getElementById("pc-flags");
+  const note = document.getElementById("pc-note");
+  const thead = document.getElementById("pc-thead");
+  const tbody = document.getElementById("pc-tbody");
+  const cthead = document.getElementById("pc-contract-thead");
+  const ctbody = document.getElementById("pc-contract-tbody");
+  const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const ids = ["pc-history", "pc-buffer", "pc-slot", "pc-loads", "pc-loop", "pc-serial",
+               "pc-world", "pc-readers", "pc-ceiling", "pc-rawstate", "pc-live", "pc-contract"];
+  const zero = () => { ids.forEach((id) => put(id, "--")); };
+
+  if (!pc || !pc.available) {
+    badge.textContent = pc ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    warn.textContent = "";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = ""; tbody.innerHTML = "";
+    cthead.innerHTML = ""; ctbody.innerHTML = "";
+    note.textContent = pc
+      ? (pc.error || "isonome/core/layers/jepa.py, layers/cortex.py, state.py and core/agent.py must exist at this root.")
+      : "No policy_context block in this tick.";
+    return;
+  }
+
+  const s = pc.static || {};
+  const m = pc.measured || {};
+  const obs = m.observation_buffer || {};
+  const inf = m.inference_context || {};
+  const world = m.world_state || {};
+  const flags = pc.flags || {};
+  const contract = pc.contract || {};
+  const contractTotal = pc.contract_total || Object.keys(contract).length;
+  const openItems = pc.open_items || [];
+  const live = (pc.live || {}).policy;
+  const historyAttrs = obs.jepa_history_attrs || [];
+  const readers = world.readers_per_tick || {};
+
+  const anyOpen = !!(flags.dep077 || flags.dep078 || flags.dep079);
+  badge.textContent = anyOpen
+    ? "OPEN \u00b7 " + openItems.length + " DEFECTS"
+    : "CLOSED \u00b7 HISTORY, CONTEXT, WORLD PRESENT";
+  badge.className = anyOpen ? "desc-badge desc-over" : "desc-badge";
+
+  put("pc-history", historyAttrs.length
+      ? "attrs matching buffer|history|ring|context|world on JEPALayer: " + historyAttrs.join(", ")
+      : "0 history attrs on JEPALayer \u00b7 the only retention is CortexLayer.buffer");
+  put("pc-buffer", String(obs.buffer_class) + "(" + String(obs.buffer_max_size) + ") \u00b7 retained " +
+      String(obs.retained_entries) + " \u00b7 distinct frame sums " +
+      String(obs.retained_distinct_frame_sums) + " (live " + String(obs.live_frame_sum) + ") \u00b7 collapsed " +
+      String(obs.history_collapsed_to_live_frame) + " \u00b7 list " + String(obs.buffer_is_list) +
+      " \u00b7 pop(0) " + String(obs.eviction_is_pop0_hit));
+  put("pc-slot", String(inf.policy_slots_per_agent) + " slot/agent \u00b7 context attrs on jepa " +
+      String((inf.context_attrs_on_jepa || []).length) + " \u00b7 config fields " +
+      String((inf.context_fields_in_config || []).length) + " \u00b7 load_vla sites " +
+      ((s.policy_load_call_sites || []).join(", ") || "none"));
+  put("pc-loads", "2 agents \u2192 " + String(inf.load_vla_calls_for_two_agents) +
+      " load_vla calls \u00b7 shared policy " + String(inf.shared_policy_between_agents));
+  put("pc-loop", String(inf.slow_policy_ms) + " ms policy (sync on the loop) \u2192 tick " +
+      String(inf.one_tick_ms) + " ms \u00b7 heartbeat gap " + String(inf.heartbeat_max_gap_ms) +
+      " ms \u00b7 blocked " + String(inf.loop_blocked_by_policy));
+  put("pc-serial", "2 agents on one loop " + String(inf.two_agents_same_loop_ms) +
+      " ms \u00b7 serialized " + String(inf.two_agents_serialized));
+  const worldHits = (world.source_hits && Object.keys(world.source_hits)) || [];
+  const worldHitCount = worldHits.filter((k) => (world.source_hits[k] || []).length).length;
+  put("pc-world", "attrs on agent " + String((world.world_attrs_on_agent || []).length) +
+      " \u00b7 on layers " + String((world.layer_world_attrs || []).length) +
+      " \u00b7 source hits " + String(worldHitCount) + " of " + String(worldHits.length) +
+      " (world_state, shared_world, ring_buffer, observation_buffer)");
+  put("pc-readers", "build_prompt " + String(readers.build_prompt) + " \u00b7 deliberate " +
+      String(readers.deliberate) + " \u00b7 buffer_add " + String(readers.buffer_add) +
+      " \u00b7 one object three readers " + String(world.one_object_three_readers) +
+      " \u00b7 producers/tick " + String(world.producers_per_tick));
+  put("pc-ceiling", "tick period " + String(world.tick_period_s) + " s \u2192 max publish " +
+      String(world.max_publish_hz) + " Hz \u00b7 loop effective " +
+      String(world.loop_effective_hz) + " Hz over " + String(world.loop_ticks) +
+      " ticks \u00b7 200 Hz reachable " + String(world.can_publish_at_200_hz));
+  put("pc-rawstate", "Discrepancy.raw_state field " + String(s.discrepancy_raw_state_field) +
+      " \u00b7 .raw_state readers " + String((s.raw_state_attribute_readers || []).length) +
+      " files \u00b7 entries carrying raw_state " + String(obs.entries_with_raw_state) +
+      "/" + String(obs.retained_entries));
+  put("pc-live", live
+      ? "slots " + String(live.policy_slots) + " \u00b7 loaded " + String(live.policy_loaded) +
+        " \u00b7 context attrs " + String((live.context_attrs || []).length) +
+        " \u00b7 buffer " + String(live.buffer_entries) + "/" + String(live.buffer_max_size)
+      : "none \u2014 the dashboard demo is IsonomeAgent (no JEPA layer): policy slot and observation buffer absent");
+  put("pc-contract", String(pc.contract_held) + "/" + String(contractTotal));
+
+  const chip = (flag, name, text) =>
+    '<span class="credit-flag ' + (flag ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flag ? "OPEN \u00b7 " : "CLEAR \u00b7 ") + name + " \u00b7 " + text + "</span>";
+  flagsEl.innerHTML =
+    chip(!!flags.dep077, "DEP-077", "NO POLICY HISTORY \u2014 DEPTH-10 BUFFER ALIASES ONE LIVE FRAME") +
+    chip(!!flags.dep078, "DEP-078", "NO INFERENCE CONTEXT \u2014 ONE SLOT, TWO LOADS, BLOCKING CALL") +
+    chip(!!flags.dep079, "DEP-079", "NO WORLD STATE \u2014 100 Hz CEILING") +
+    '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    String(openItems.length) + " OPEN FOLLOW-UPS" +
+    (openItems.length ? ": " + escapeHtml(openItems.join(" \u00b7 ")) : "") + "</span>";
+
+  thead.innerHTML = "<tr>" +
+    '<th title="one probe cell of direction 16, re-derived by dashboard/policy_context.py">cell</th>' +
+    '<th title="what the cell measured on a real Agent">reading</th>' +
+    '<th title="the blocker the cell supports; OPEN while the defect is observable">flag</th>' +
+    "</tr>";
+  const cellRows = [
+    { c: "A \u00b7 observation buffer",
+      r: obs.buffer_class + "(" + obs.buffer_max_size + ") \u00b7 " + obs.ticks_run + " ticks \u2192 " +
+         obs.raw_states_seen_by_policy + " policy inputs, " + obs.retained_entries + " retained, " +
+         obs.retained_distinct_frame_sums + " distinct frame sum \u00b7 collapsed to the live frame " +
+         obs.history_collapsed_to_live_frame + " \u00b7 last entry is the policy input " +
+         obs.last_entry_is_policy_input,
+      f: flags.dep077 ? "OPEN \u00b7 DEP-077" : "CLEAR \u00b7 DEP-077", ok: !flags.dep077 },
+    { c: "B \u00b7 inference context",
+      r: inf.policy_slots_per_agent + " slot/agent, " + (inf.context_attrs_on_jepa || []).length +
+         " context attrs \u00b7 2 agents = " + inf.load_vla_calls_for_two_agents +
+         " loads, shared " + inf.shared_policy_between_agents + " \u00b7 " + inf.slow_policy_ms +
+         " ms sync \u2192 tick " + inf.one_tick_ms + " ms, heartbeat gap " + inf.heartbeat_max_gap_ms +
+         " ms \u00b7 2 agents one loop " + inf.two_agents_same_loop_ms + " ms, serialized " +
+         inf.two_agents_serialized,
+      f: flags.dep078 ? "OPEN \u00b7 DEP-078" : "CLEAR \u00b7 DEP-078", ok: !flags.dep078 },
+    { c: "C \u00b7 world state",
+      r: "readers " + (readers.build_prompt || 0) + "/" + (readers.deliberate || 0) + "/" +
+         (readers.buffer_add || 0) + " of one object \u00b7 " + (world.world_attrs_on_agent || []).length +
+         " world attrs \u00b7 " + (world.layer_world_attrs || []).length + " on layers \u00b7 tick " +
+         world.tick_period_s + " s \u2192 max " + world.max_publish_hz + " Hz, effective " +
+         world.loop_effective_hz + " Hz \u00b7 200 Hz " + world.can_publish_at_200_hz,
+      f: flags.dep079 ? "OPEN \u00b7 DEP-079" : "CLEAR \u00b7 DEP-079", ok: !flags.dep079 },
+  ];
+  tbody.innerHTML = cellRows.map(function(row) {
+    return "<tr>" +
+      "<td>" + escapeHtml(row.c) + "</td>" +
+      '<td class="credit-dim">' + escapeHtml(row.r) + "</td>" +
+      '<td class="' + (row.ok ? "credit-ok" : "credit-bad") + '">' + escapeHtml(row.f) + "</td>" +
+      "</tr>";
+  }).join("");
+
+  const labels = {
+    the_only_retention_is_the_cortex_buffer: "HISTORY \u00b7 the only retention is CortexLayer.buffer: DiscrepancyBuffer(10), a list with pop(0), jepa_history_attrs []",
+    a_reused_frame_collapses_the_history: "ALIASING \u00b7 14 ticks \u2192 10 entries, 1 distinct frame sum == the live frame; the policy sees 14 fresh RawSensorState objects, the buffer keeps the one reused frame",
+    raw_state_is_written_but_never_read: "RAW STATE \u00b7 Discrepancy.raw_state is a field, 0 modules read .raw_state, all 10 entries carry it",
+    no_inference_context_object_exists: "NO CONTEXT \u00b7 one _policy slot per agent, 0 context attrs on JEPALayer, 0 context fields in JEPAConfig, 0 source hits for inference_context/contexts",
+    two_agents_are_two_loads_not_two_contexts: "LOADS \u00b7 2 agents \u2192 2 load_vla calls, no shared policy, load_vla called from jepa.py only",
+    policy_runs_synchronously_on_the_loop: "BLOCKING \u00b7 a 25 ms policy \u2192 a tick \u2265 25 ms and a heartbeat gap \u2265 12.5 ms; deliberate() has no to_thread/executor",
+    two_agents_on_one_loop_serialize: "SERIAL \u00b7 two agents ticked together on one loop take \u2265 1.5 \u00d7 the policy time",
+    one_observation_read_by_three_consumers_by_identity: "IDENTITY \u00b7 one RawSensorState per tick, read once each by build_prompt, deliberate and buffer.add \u2014 the same object",
+    no_world_object_and_the_ceiling_is_the_tick: "WORLD \u00b7 no world/ring attrs anywhere, 0 source hits, tick 0.01 s \u2192 max 100 Hz, effective < 100 Hz, 200 Hz unreachable"
+  };
+  const keys = Object.keys(contract);
+  cthead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the source facts and on the measured cells">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    ctbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    ctbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + measured cells A\u2013C</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const warnings = [];
+  const failed = keys.filter((k) => !contract[k]);
+  if (failed.length) {
+    warnings.push("POLICY CONTEXT CONTRACT: " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") + ".");
+  }
+  if (pc.error) warnings.push("MEASURE FAILED: " + pc.error);
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  note.textContent = "Static twin of examples/vla_context_probe.py cells A\u2013C (direction 16). " +
+    "Cell A: the only object that retains past observations is CortexLayer.buffer, a depth-10 DiscrepancyBuffer " +
+    "that stores raw_state by reference \u2014 a driver that reuses one frame leaves ten entries aliasing the newest " +
+    "frame (distinct frame sums " + String(obs.retained_distinct_frame_sums) + ", collapsed " +
+    String(obs.history_collapsed_to_live_frame) + "); JEPALayer keeps no history and Discrepancy.raw_state is never read. " +
+    "Cell B: one policy slot per agent, no context object, 2 agents = " +
+    String(inf.load_vla_calls_for_two_agents) + " load_vla calls, and a 25 ms synchronous policy blocks the event loop " +
+    "for " + String(inf.one_tick_ms) + " ms (heartbeat gap " + String(inf.heartbeat_max_gap_ms) + " ms) while two agents " +
+    "on one loop serialize (" + String(inf.two_agents_same_loop_ms) + " ms). " +
+    "Cell C: no world/ring object, one RawSensorState per tick read by three consumers by identity, and the loop's " +
+    "publish ceiling is its tick period \u2014 " + String(world.max_publish_hz) + " Hz (measured " +
+    String(world.loop_effective_hz) + " Hz), so 200 Hz is not reachable from Agent.run. " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 

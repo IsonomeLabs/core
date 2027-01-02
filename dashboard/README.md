@@ -1149,6 +1149,101 @@ budget, the e-stop path through a real `run()`).
   `watchdog`, `estop`), `live: {reflex}`, `flags`, `contract`,
   `contract_held`, `contract_total`, `open_items`.
 
+### 🧠 Policy Context · Observation Buffer, Inference Context, World State (direction 16 / DEP-077..079)
+
+Diagram 6 (runtime block) claims N inference contexts (one per agent),
+observation ring buffers (size 10) and a shared world state (lock-free dict @
+200 Hz). `examples/vla_context_probe.py` (3 cells A–C, read-only) measured
+what exists instead and turned each claim into a defect:
+
+- **DEP-077 — no policy history.** `JEPALayer` keeps no history (0 attributes
+  matching `buffer|history|ring|context|world`; 14 ticks → 14 fresh
+  `RawSensorState` objects handed to the policy). The only retention is
+  `CortexLayer.buffer`, a `DiscrepancyBuffer(max_size=10)` — a `list` with
+  `pop(0)`, not a ring — and `add()` stores `raw_state` **by reference**, so a
+  driver that reuses one frame tensor leaves ten entries aliasing the newest
+  frame (10 entries, 1 distinct frame sum, `history_collapsed_to_live_frame
+  true`; the last entry is the policy's own input object). `Discrepancy.raw_state`
+  is written into the record and read by nothing (0 modules read `.raw_state`).
+- **DEP-078 — no inference context.** One `_policy` slot per agent, 0
+  context/pool/queue attributes on the layer and 0 context fields in
+  `JEPAConfig`; 0 source hits for `inference_context` / `contexts`. Two booted
+  agents make **2** `load_vla` calls (`load_vla` is called from `jepa.py`
+  only) with no shared policy and no registry. `deliberate()` is `async` but
+  calls the policy synchronously on the event loop — a 25 ms policy makes a
+  tick 27–30 ms, a 2 ms heartbeat wait 28–32 ms, and two agents ticked
+  together on one loop take 53–56 ms (serialized).
+- **DEP-079 — no world state, and a 100 Hz publish ceiling.** No world/ring
+  object anywhere (`world_state`, `shared_world`, `ring_buffer`,
+  `observation_buffer`: 0 source hits; 0 matching attributes on the agent or
+  its layers). One `RawSensorState` per tick is read once each by
+  `build_prompt`, `deliberate` and `buffer.add` by identity (`one_object
+  three_readers true`). `tick_period_s` is 0.01 → `max_publish_hz 100.0`, and
+  20 ticks of the `run()` schedule measure 60–85 Hz, so 200 Hz is not
+  reachable from `Agent.run`.
+
+This panel is the observation the measurements are read against — the static
+twin of probe cells A–C, re-derived from `dashboard/policy_context.py` (cell A
+boots a real `Agent`, swaps in a perceive() that reuses one frame tensor and
+runs 14 ticks; cell B counts `load_vla` calls across two agents and measures
+one 25 ms tick, a heartbeat gap and two agents on one loop; cell C wraps the
+three readers of one observation before timing 20 ticks of the `run()`
+schedule; the static side reads the source with AST/text scans).
+
+- **Surface / rows**: `HISTORY` `0 history attrs on JEPALayer · the only
+  retention is CortexLayer.buffer`; `BUFFER` `DiscrepancyBuffer(10) · retained
+  10 · distinct frame sums 1 (live 2688.0) · collapsed true · list true ·
+  pop(0) true`; `POLICY SLOT` `1 slot/agent · context attrs on jepa 0 · config
+  fields 0 · load_vla sites isonome/core/layers/jepa.py`; `LOADS` `2 agents →
+  2 load_vla calls · shared policy false`; `LOOP` `25 ms policy (sync on the
+  loop) → tick 27.9 ms · heartbeat gap 28.1 ms · blocked true`; `SERIALIZED`
+  `2 agents on one loop 53.4 ms · serialized true`; `WORLD` `attrs on agent 0
+  · on layers 0 · source hits 0 of 4 (world_state, shared_world, ring_buffer,
+  observation_buffer)`; `READERS` `build_prompt 1 · deliberate 1 · buffer_add
+  1 · one object three readers true · producers/tick 1`; `CEILING` `tick
+  period 0.01 s → max publish 100 Hz · loop effective <100 Hz over 20 ticks ·
+  200 Hz reachable false`; `RAW STATE` `Discrepancy.raw_state field true ·
+  .raw_state readers 0 files · entries carrying raw_state 10/10`.
+- **Cell table**: one row per probe cell — `A · observation buffer`,
+  `B · inference context`, `C · world state` — with the measured reading and
+  its blocker (`OPEN · DEP-077` / `DEP-078` / `DEP-079`, a red cell while the
+  defect is observable).
+- **Live row**: `LIVE` `none — the dashboard demo is IsonomeAgent (no JEPA
+  layer): policy slot and observation buffer absent`. The live read
+  (`_policy_context_live`) reports the policy slot, context-like attributes
+  and buffer depth of an `Agent`-level agent when one is attached; the demo is
+  the pillar-level `IsonomeAgent`, so it reports absence instead of inventing
+  a number. `--attach-*` flags do not change this.
+- **Flags**: `DEP-077 · NO POLICY HISTORY — DEPTH-10 BUFFER ALIASES ONE LIVE
+  FRAME`, `DEP-078 · NO INFERENCE CONTEXT — ONE SLOT, TWO LOADS, BLOCKING
+  CALL` and `DEP-079 · NO WORLD STATE — 100 Hz CEILING` read **OPEN** (three
+  active chips plus the `3 OPEN FOLLOW-UPS: DEP-077 · DEP-078 · DEP-079`
+  chip); the badge reads `OPEN · 3 DEFECTS`. A fix flips a flag to CLEAR and
+  fails the contract statement that names the defect.
+- **Contract** (9 statements, `static + measured cells A–C`): the only
+  retention is the cortex buffer (DiscrepancyBuffer(10), list, pop(0),
+  `jepa_history_attrs []`, owners `cortex.py`); a reused frame collapses the
+  history (10 entries / 1 distinct sum == live, last entry is the policy
+  input, 14 ticks → 14 fresh policy inputs); `raw_state` is written but never
+  read (field present, 0 `.raw_state` readers, 10/10 entries carry it); no
+  inference-context object exists (1 slot, 0 attrs on the layer, 0 config
+  fields, 0 source hits); two agents are two loads (2 calls, no sharing,
+  `load_vla` called from `jepa.py` only); the policy runs synchronously on the
+  loop (tick ≥ 25 ms, heartbeat gap ≥ 12.5 ms, `deliberate()` has no
+  `to_thread`/executor); two agents on one loop serialize (≥ 1.5 × policy
+  time); one observation is read by three consumers by identity (1/1/1,
+  `one_object_three_readers`, 1 producer/tick); no world object exists and the
+  ceiling is the tick (0 attrs / 0 source hits, 0.01 s → 100 Hz, effective <
+  100 Hz, 200 Hz unreachable). All 9 hold; a break turns the warning on.
+- **Honest scope**: cells B/C are wall-clock measurements (a slow machine
+  widens the tick/heartbeat/effective-Hz bands but cannot make a 25 ms policy
+  tick under 25 ms or a 0.01 s sleep publish at 200 Hz); cell A is a real
+  14-tick run on a real `Agent` with a reused frame tensor — the aliasing is a
+  property of the buffer's `add()`, not of a mocked driver. `state["policy_context"]`
+  is the payload: `static`, `measured` (`observation_buffer`,
+  `inference_context`, `world_state`), `live: {policy}`, `flags`, `contract`,
+  `contract_held`, `contract_total`, `open_items`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`

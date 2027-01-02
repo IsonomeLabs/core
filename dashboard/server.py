@@ -1856,6 +1856,76 @@ def _reflex_deadline_state_for(agent: Any) -> dict[str, Any]:
     }
 
 
+# ── Policy context · who owns the frames the policy saw (direction 16 / DEP-077..079) ──
+#
+# Diagram 6 (runtime block) claims N inference contexts (one per agent),
+# observation ring buffers (size 10) and a shared world state (lock-free dict @
+# 200 Hz).  `examples/vla_context_probe.py` measured what exists instead: the
+# only retention is `CortexLayer.buffer` (a depth-10 `DiscrepancyBuffer` that
+# stores the producer's frame by reference, so a reused driver frame leaves ten
+# aliases of the newest frame; DEP-077), one `_policy` slot per agent with no
+# context object and a synchronous 25 ms policy call on the event loop
+# (DEP-078), and no world/ring object at all with the loop's publish ceiling at
+# its tick period, 100 Hz (DEP-079).  `dashboard/policy_context.py` re-derives
+# the probe's cells A–C.  The three are open items and are reported as flags,
+# not failures; the contract statements describe the measurement, so a fix
+# flips a flag and fails the statement that names the defect.
+
+_POLICY_CONTEXT_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _policy_context_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static + measured twin of the policy context (direction 16)."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _POLICY_CONTEXT_CACHE:
+        return _POLICY_CONTEXT_CACHE[key]
+    try:
+        from dashboard.policy_context import analyze as analyze_policy_context
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from policy_context import analyze as analyze_policy_context  # type: ignore[no-redef]
+    res = analyze_policy_context(_PROJECT_ROOT)
+    _POLICY_CONTEXT_CACHE[key] = res
+    return res
+
+
+def _policy_context_live(agent: Any) -> dict[str, Any] | None:
+    """The live agent's own policy slot and observation buffer, when it has a JEPA layer."""
+    jepa = getattr(agent, "jepa", None)
+    if jepa is None:
+        return None
+    cortex = getattr(agent, "cortex", None)
+    buf = getattr(cortex, "buffer", None)
+    entries = list(getattr(buf, "buffer", []) or [])
+    return {
+        "policy_slots": 1 if hasattr(jepa, "_policy") else 0,
+        "policy_loaded": getattr(jepa, "_policy", None) is not None,
+        "context_attrs": sorted(
+            n
+            for n in dir(jepa)
+            if any(tok in n for tok in ("context", "pool", "queue", "lock"))
+        ),
+        "buffer_entries": len(entries),
+        "buffer_max_size": getattr(buf, "_max_size", None),
+    }
+
+
+def _policy_context_state_for(agent: Any) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live policy slot."""
+    static = _policy_context_state()
+    return {
+        "available": bool(static.get("available")),
+        "static": static.get("static", {}),
+        "measured": static.get("measured", {}),
+        "live": {"policy": _policy_context_live(agent)},
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+        "open_items": static.get("open_items", []),
+        "error": static.get("error"),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2634,6 +2704,15 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         reflex_deadline = None
 
+    # Policy context (direction 16 / DEP-077..079): the frames the policy saw —
+    # the depth-10 discrepancy buffer that aliases one live frame, one policy
+    # slot per agent with a blocking call, and no world object at a 100 Hz
+    # publish ceiling.
+    try:
+        policy_context = _policy_context_state_for(agent)
+    except Exception:  # noqa: BLE001 - the panel reports, it does not raise
+        policy_context = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2838,6 +2917,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "tool_risk": tool_risk,
         "stale_cert": stale_cert,
         "reflex_deadline": reflex_deadline,
+        "policy_context": policy_context,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,
