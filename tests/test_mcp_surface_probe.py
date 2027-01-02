@@ -115,6 +115,7 @@ class TestCellAToolSurface:
     def test_no_tool_classes_outside_the_declaration(self, a):
         assert a["tool_classes_legacy"] == []
         assert a["tool_classes"] == [
+            "dispatch.InvalidToolArgsError",
             "dispatch.ToolDispatcher",
             "dispatch.UnknownToolError",
             "tools.ToolAnnotations",
@@ -128,7 +129,7 @@ class TestCellBDispatch:
     """tool_name is a label that no dispatcher reads."""
 
     def test_references_are_in_the_orchestrator_and_the_dispatcher(self, b):
-        assert b["tool_name_reference_count"] == 6
+        assert b["tool_name_reference_count"] == 10
         assert all(
             site.startswith(
                 ("isonome/praxis/orchestrator.py:", "isonome/praxis/dispatch.py:")
@@ -143,9 +144,19 @@ class TestCellBDispatch:
         assert b["executor_parameters"] == ["executor_fn"]
         assert b["handler_map_parameters"] == ["handlers"]
         names = [p["name"] for p in b["execute_batch_parameters"]]
-        assert names == ["self", "executor_fn", "handlers", "validator_fn", "approve_fn"]
+        assert names == [
+            "self",
+            "executor_fn",
+            "handlers",
+            "catalog",
+            "validate_args",
+            "validator_fn",
+            "approve_fn",
+        ]
         kinds = {p["name"]: p["kind"] for p in b["execute_batch_parameters"]}
         assert kinds["handlers"] == "KEYWORD_ONLY"
+        assert kinds["catalog"] == "KEYWORD_ONLY"
+        assert kinds["validate_args"] == "KEYWORD_ONLY"
         assert kinds["executor_fn"] == "POSITIONAL_OR_KEYWORD"
 
     def test_action_has_no_awaiting_input_state(self, b):
@@ -187,6 +198,56 @@ class TestCellBDispatch:
     def test_executor_fn_is_the_fallback_when_handlers_are_given(self, b):
         assert b["execute_batch_fallback_completed"] == 2
 
+    # ── DEP-068: inputSchema is read before the handler ──────────────
+
+    def test_a_catalog_turns_validation_on(self, b):
+        assert b["catalog_validation_active"] is True
+        assert b["valid_call_output"] == "F"
+        assert b["valid_call_handler_calls"] == 1
+
+    def test_missing_target_is_32602_with_errors_and_no_handler_call(self, b):
+        assert b["invalid_missing_target_code"] == -32602
+        assert b["invalid_missing_target_retryable"] is False
+        assert b["invalid_missing_target_errors"] == [
+            {"loc": ["target"], "msg": "Field required", "type": "missing"}
+        ]
+        assert b["invalid_error_keys"] == ["code", "data", "message"]
+        assert b["invalid_data_keys"] == ["errors", "tool_name"]
+        assert b["handler_calls_after_invalids"] == 0
+
+    def test_extra_key_and_wrong_type_are_rejected(self, b):
+        assert b["invalid_extra_key_errors"] == {
+            "types": ["extra_forbidden"],
+            "locs": [["nonsense"]],
+        }
+        assert b["invalid_wrong_type_errors"] == {"types": ["type_error.string"]}
+
+    def test_every_default_tool_rejects_all_three_malformed_shapes(self, b):
+        assert len(b["per_tool_rejections"]) == 7
+        for name in ("analyze", "execute", "fetch", "report", "search", "validate", "write"):
+            assert b["per_tool_rejections"][name] == {
+                "missing_target": True,
+                "extra_key": True,
+                "wrong_type": True,
+            }
+        assert b["all_seven_reject_missing_target"] is True
+        assert b["all_seven_reject_extra_key"] is True
+        assert b["all_seven_reject_wrong_type"] is True
+
+    def test_execute_batch_counts_invalid_args_apart_from_unknown_tools(self, b):
+        assert b["execute_batch_invalid_completed"] == 1
+        assert b["execute_batch_invalid_failed"] == 1
+        assert b["execute_batch_invalid_args_counted"] == 1
+        assert b["execute_batch_invalid_unknown_counted"] == 0
+        assert b["execute_batch_invalid_attempt"] == 0
+        assert b["execute_batch_invalid_error_code"] == -32602
+        assert b["execute_batch_invalid_error_type"] == "invalid_args"
+        assert b["execute_batch_invalid_retried"] == 0
+        assert b["execute_batch_invalid_handler_calls"] == 1
+
+    def test_without_a_catalog_the_old_behaviour_is_unchanged(self, b):
+        assert b["execute_batch_no_catalog_completed"] == 1
+
 
 class TestCellCVocabulary:
     """Seven inferred names, no handlers, and a destructive phrase is 'execute'."""
@@ -219,7 +280,8 @@ class TestCellCVocabulary:
         assert c["handler_names_found"] == 2
         assert c["handler_defs_by_name"]["execute"] == ["isonome/safety/sandbox.py:20"]
         assert c["handler_defs_by_name"]["validate"] == [
-            "isonome/praxis/calibration/validator.py:71"
+            "isonome/praxis/calibration/validator.py:71",
+            "isonome/praxis/dispatch.py:359",
         ]
         for name in ("analyze", "fetch", "report", "search", "write"):
             assert c["handler_defs_by_name"][name] == []
@@ -245,7 +307,7 @@ class TestCellDWire:
             "isonome/praxis/pillar.py",
             "isonome/praxis/tools.py",
         ]
-        assert d["protocol_tokens_total"] == 22
+        assert d["protocol_tokens_total"] == 24
 
     def test_no_protocol_dependency(self, d):
         assert d["protocol_deps"] == []

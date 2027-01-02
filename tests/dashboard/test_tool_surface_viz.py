@@ -109,6 +109,7 @@ process.stdout.write(JSON.stringify({
   budget: get("ts-budget").textContent,
   action: get("ts-action").textContent,
   dispatch: get("ts-dispatch").textContent,
+  args: get("ts-args").textContent,
   imports: get("ts-imports").textContent,
   live: get("ts-live").textContent,
   contract: get("ts-contract").textContent,
@@ -276,12 +277,19 @@ class TestStaticFacts:
     def test_dispatch_module_is_routing_only(self, block):
         dm = block["static"]["dispatch"]
         assert dm["available"] is True
-        assert dm["classes"] == ["ToolDispatcher", "UnknownToolError"]
+        assert dm["classes"] == [
+            "InvalidToolArgsError",
+            "ToolDispatcher",
+            "UnknownToolError",
+        ]
         assert dm["imports_mcp"] is False
         assert dm["imports_allowed_only"] is True
         assert dm["has_dispatcher"] is True
         assert dm["has_unknown_tool_error"] is True
-        assert {"resolve", "dispatch", "handler_for", "names", "covers"} <= set(
+        assert dm["has_invalid_tool_args_error"] is True
+        assert dm["has_validate_method"] is True
+        assert dm["input_schema_read_sites"] >= 1
+        assert {"resolve", "dispatch", "handler_for", "names", "covers", "validate"} <= set(
             dm["class_methods"]["ToolDispatcher"]
         )
         assert "to_error" in dm["class_methods"]["UnknownToolError"]
@@ -295,10 +303,14 @@ class TestStaticFacts:
         assert st["action_tool_name_annotated"] is True
         assert st["execute_batch_has_handlers_param"] is True
         assert st["execute_batch_params"][0] == "self"
+        assert st["execute_batch_has_catalog_param"] is True
+        assert st["execute_batch_has_validate_args_param"] is True
         assert st["execute_batch_params"] == [
             "self",
             "executor_fn",
             "handlers",
+            "catalog",
+            "validate_args",
             "validator_fn",
             "approve_fn",
         ]
@@ -337,9 +349,51 @@ class TestStaticFacts:
         assert dp["pillar_handlers_completed"] == 1
         assert dp["requires_executor_or_handlers"] is True
 
-    def test_dispatch_probe_does_not_validate_arguments(self, block):
-        # the schema is generated and unread: DEP-068 is still open
+    def test_dispatch_probe_without_a_catalog_does_not_validate(self, block):
+        # no declaration attached → no schema → params stay untyped
         assert block["measured"]["dispatch"]["no_argument_validation"] is True
+
+    # ── DEP-068: inputSchema is read before the handler ──────────────
+
+    def test_dispatch_probe_validates_arguments_with_a_catalog(self, block):
+        dp = block["measured"]["dispatch"]
+        assert dp["catalog_validation_active"] is True
+        assert dp["valid_args_output"] == "F"
+        assert dp["valid_args_handler_calls"] == 1
+        assert dp["invalid_args_code"] == -32602
+        assert dp["invalid_args_retryable"] is False
+        assert dp["invalid_args_errors"] == [
+            {"loc": ["target"], "msg": "Field required", "type": "missing"}
+        ]
+        assert dp["invalid_args_error_keys"] == ["code", "data", "message"]
+        assert dp["invalid_args_data_keys"] == ["errors", "tool_name"]
+        assert dp["invalid_handler_calls"] == 0
+
+    def test_dispatch_probe_all_seven_tools_reject_malformed_shapes(self, block):
+        dp = block["measured"]["dispatch"]
+        assert len(dp["per_tool_rejections"]) == 7
+        for name in ("analyze", "execute", "fetch", "report", "search", "validate", "write"):
+            assert dp["per_tool_rejections"][name] == {
+                "missing_target": True,
+                "extra_key": True,
+                "wrong_type": True,
+            }
+        assert dp["all_seven_reject_missing_target"] is True
+        assert dp["all_seven_reject_extra_key"] is True
+        assert dp["all_seven_reject_wrong_type"] is True
+
+    def test_dispatch_probe_counts_invalid_args_apart_and_never_retries(self, block):
+        dp = block["measured"]["dispatch"]
+        assert dp["batch_invalid_completed"] == 1
+        assert dp["batch_invalid_failed"] == 1
+        assert dp["batch_invalid_args_failures"] == 1
+        assert dp["batch_invalid_unknown_failures"] == 0
+        assert dp["batch_invalid_attempt"] == 0
+        assert dp["batch_invalid_retried"] == 0
+        assert dp["batch_invalid_error_code"] == -32602
+        assert dp["batch_invalid_error_type"] == "invalid_args"
+        assert dp["batch_invalid_handler_calls"] == 1
+        assert dp["batch_no_catalog_completed"] == 1
 
     def test_infer_tool_literals_are_the_seven_names(self, block):
         assert block["static"]["infer_tool_literals"] == [
@@ -363,16 +417,17 @@ class TestStaticFacts:
 
 class TestContract:
     def test_all_statements_hold(self, block):
-        assert block["contract_total"] == 8
-        assert block["contract_held"] == 8
+        assert block["contract_total"] == 9
+        assert block["contract_held"] == 9
         assert all(block["contract"].values()), block["contract"]
 
-    def test_dep062_and_dep063_clear_and_dispatch_landed(self, block):
+    def test_dep062_and_dep063_and_dep068_clear_and_dispatch_landed(self, block):
         assert block["flags"]["dep062"] is False
         assert block["flags"]["dep063"] is False
+        assert block["flags"]["dep068"] is False
         assert block["flags"]["p0_only"] is False
-        assert block["open_items"][0].startswith("DEP-068")
-        assert len(block["open_items"]) == 5
+        assert block["open_items"][0].startswith("DEP-064")
+        assert len(block["open_items"]) == 4
 
     def test_a_hand_typed_action_fails_the_scope_statement(self, block):
         measured = json.loads(json.dumps(block["measured"]))
@@ -397,6 +452,24 @@ class TestContract:
         measured["dispatch"]["unknown_failures"] = 0
         contract = _contract(block["static"], measured)
         assert contract["dispatch_routes_by_tool_name"] is False
+
+    def test_a_call_validated_by_the_handler_fails_the_validation_statement(self, block):
+        measured = json.loads(json.dumps(block["measured"]))
+        measured["dispatch"]["invalid_handler_calls"] = 1
+        contract = _contract(block["static"], measured)
+        assert contract["arguments_validated_against_schema"] is False
+
+    def test_a_missing_target_not_rejected_fails_the_validation_statement(self, block):
+        measured = json.loads(json.dumps(block["measured"]))
+        measured["dispatch"]["all_seven_reject_missing_target"] = False
+        contract = _contract(block["static"], measured)
+        assert contract["arguments_validated_against_schema"] is False
+
+    def test_input_schema_unread_fails_the_validation_statement(self, block):
+        static = json.loads(json.dumps(block["static"]))
+        static["dispatch"]["input_schema_read_sites"] = 0
+        contract = _contract(static, block["measured"])
+        assert contract["arguments_validated_against_schema"] is False
 
     def test_a_retried_unknown_tool_fails_the_dispatch_statement(self, block):
         measured = json.loads(json.dumps(block["measured"]))
@@ -464,9 +537,10 @@ class TestServerWiring:
         state = extract_agent_state(la.agent)
         ts = state["tool_surface"]
         assert ts["available"] is True
-        assert ts["contract_held"] == ts["contract_total"] == 8
+        assert ts["contract_held"] == ts["contract_total"] == 9
         assert ts["flags"]["dep062"] is False
         assert ts["flags"]["dep063"] is False
+        assert ts["flags"]["dep068"] is False
         assert ts["flags"]["p0_only"] is False
 
     def test_static_block_is_cached(self):
@@ -565,7 +639,7 @@ def rendered(tmp_path_factory, block):
 @pytest.mark.skipif(not _node_available(), reason="node is not installed")
 class TestRender:
     def test_badge_reads_held_and_p0_p1(self, rendered):
-        assert rendered["badge"] == "8/8 HELD \u00b7 P0+P1"
+        assert rendered["badge"] == "9/9 HELD \u00b7 P0+P1+P2"
         assert rendered["badgeClass"] == "desc-badge"
 
     def test_static_cells_render(self, rendered):
@@ -606,13 +680,21 @@ class TestRender:
 
     def test_live_cell_reads_the_pillar(self, rendered):
         assert rendered["live"] == "7 rows \u00b7 match"
-        assert rendered["contract"] == "8/8"
+        assert rendered["contract"] == "9/9"
 
     def test_flags_name_dep062_and_dep063_clear(self, rendered):
         assert "CLEAR \u00b7 DEP-062 \u00b7 SEVEN TOOLS DECLARED" in rendered["flags"]
         assert "CLEAR \u00b7 DEP-063 \u00b7 DISPATCH BY TOOL_NAME" in rendered["flags"]
-        assert "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 5 FOLLOW-UPS" in rendered["flags"]
+        assert "CLEAR \u00b7 DEP-068 \u00b7 ARGUMENTS VALIDATED" in rendered["flags"]
+        assert "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 4 FOLLOW-UPS" in rendered["flags"]
         assert rendered["warningDisplay"] == "none"
+
+    def test_validation_cell_reads_seven_of_seven(self, rendered):
+        assert rendered["args"].startswith(
+            "7/7 reject missing target + extra key \u00b7 invalid -32602"
+        )
+        assert "handler calls 0" in rendered["args"]
+        assert "counted apart (1)" in rendered["args"]
 
     def test_tools_table_has_seven_rows(self, rendered):
         assert rendered["tbody"].count("<tr>") == 7
@@ -620,9 +702,9 @@ class TestRender:
         assert rendered["tbody"].count("credit-bad") == 1
         assert rendered["tbody"].count("credit-ok") == 10
 
-    def test_contract_table_has_eight_passing_rows(self, rendered):
-        assert rendered["ctbody"].count("<tr>") == 8
-        assert rendered["ctbody"].count("PASS") == 8
+    def test_contract_table_has_nine_passing_rows(self, rendered):
+        assert rendered["ctbody"].count("<tr>") == 9
+        assert rendered["ctbody"].count("PASS") == 9
         assert "FAIL" not in rendered["ctbody"]
 
     def test_note_names_cells_I_and_B_and_the_open_follow_ups(self, rendered):
@@ -668,7 +750,7 @@ class TestRenderRegression:
         assert proc.returncode == 0, proc.stderr
         out = json.loads(proc.stdout)
         assert out["badge"] == "SURFACE REGRESSION"
-        assert "TOOL SURFACE (DEP-062 / DEP-063)" in out["warning"]
+        assert "TOOL SURFACE (DEP-062 / DEP-063 / DEP-068)" in out["warning"]
         assert out["ctbody"].count("FAIL") == 1
 
     def test_missing_block_renders_no_data(self, tmp_path):

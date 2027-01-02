@@ -2611,6 +2611,7 @@
       <span title="estimated tokens / the attention system's token capacity">BUDGET USE: <strong id="ts-budget">--</strong></span>
       <span title="Action is the runtime request; the declaration is not yet a field on it (DEP-063)">ACTION: <strong id="ts-action">--</strong></span>
       <span title="identifiers in tools.py that would mean a dispatcher or a validator; and execute_batch's parameters — still ONE executor_fn for every action">DISPATCH: <strong id="ts-dispatch">--</strong></span>
+      <span title="DEP-068: inputSchema is read before the handler — missing target, extra key, wrong type are -32602, retried 0, handler not called">VALIDATION: <strong id="ts-args">--</strong></span>
       <span title="tools.py imports: stdlib + pydantic only, no mcp package">IMPORTS: <strong id="ts-imports">--</strong></span>
       <span title="the live agent's praxis pillar: rows its tools_list() serves this tick">LIVE PRAXIS: <strong id="ts-live">--</strong></span>
       <span title="contract statements held / total">CONTRACT: <strong id="ts-contract">--</strong></span>
@@ -6260,8 +6261,8 @@ function renderToolSurface(state) {
   };
   const ids = ["ts-count", "ts-rowkeys", "ts-props", "ts-required", "ts-additional",
                "ts-title", "ts-annotations", "ts-digests", "ts-vocab", "ts-listing",
-               "ts-schemachars", "ts-budget", "ts-action", "ts-dispatch", "ts-imports",
-               "ts-live", "ts-contract"];
+               "ts-schemachars", "ts-budget", "ts-action", "ts-dispatch", "ts-args",
+               "ts-imports", "ts-live", "ts-contract"];
   const zero = () => ids.forEach((id) => put(id, "--"));
 
   if (!ts || !ts.available) {
@@ -6331,6 +6332,13 @@ function renderToolSurface(state) {
         : dispatched.distinct_handlers_routed + " callables routed") +
       (dispatched.unknown_tool_error_code ? " \u00b7 unknown " + dispatched.unknown_tool_error_code : "") +
       (ep.length ? " (" + ep.join(", ") + ")" : ""));
+  put("ts-args", dispatched.catalog_validation_active === undefined ? "--"
+      : (dispatched.all_seven_reject_missing_target && dispatched.all_seven_reject_extra_key
+         && dispatched.all_seven_reject_wrong_type
+         ? "7/7 reject missing target + extra key \u00b7 invalid " + dispatched.invalid_args_code +
+           " \u00b7 handler calls " + dispatched.invalid_handler_calls +
+           " \u00b7 counted apart (" + dispatched.batch_invalid_args_failures + ")"
+         : "VALIDATION INCOMPLETE"));
   put("ts-imports", (s.imports || []).join(", ") || "--");
   if (liveP) {
     put("ts-live", liveP.tool_count + " rows" + (liveP.names_match ? " \u00b7 match" : " \u00b7 MISMATCH"));
@@ -6339,12 +6347,12 @@ function renderToolSurface(state) {
   }
   put("ts-contract", (ts.contract_held || 0) + "/" + (ts.contract_total || 0));
 
-  if (flags.dep062 || flags.dep063) {
+  if (flags.dep062 || flags.dep063 || flags.dep068) {
     badge.textContent = "SURFACE REGRESSION";
     badge.className = "desc-badge desc-over";
   } else {
     badge.textContent = (ts.contract_held || 0) + "/" + (ts.contract_total || 0) + " HELD" +
-      (flags.p0_only ? " \u00b7 P0 ONLY" : " \u00b7 P0+P1");
+      (flags.p0_only ? " \u00b7 P0 ONLY" : " \u00b7 P0+P1+P2");
     badge.className = "desc-badge";
   }
 
@@ -6354,6 +6362,8 @@ function renderToolSurface(state) {
     (flags.dep062 ? "" : "CLEAR \u00b7 ") + "DEP-062 \u00b7 SEVEN TOOLS DECLARED</span>" +
     '<span class="credit-flag ' + (flags.dep063 ? "credit-flag-active" : "credit-flag-clear") + '">' +
     (flags.dep063 ? "" : "CLEAR \u00b7 ") + "DEP-063 \u00b7 DISPATCH BY TOOL_NAME</span>" +
+    '<span class="credit-flag ' + (flags.dep068 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep068 ? "" : "CLEAR \u00b7 ") + "DEP-068 \u00b7 ARGUMENTS VALIDATED</span>" +
     '<span class="credit-flag ' + (flags.p0_only ? "credit-flag-active" : "credit-flag-clear") + '">' +
     (flags.p0_only ? "OPEN \u00b7 DECLARATION ONLY \u00b7 " + openItems.length + " FOLLOW-UPS" :
       "CLOSED \u00b7 A DISPATCHER EXISTS \u00b7 " + openItems.length + " FOLLOW-UPS") + "</span>";
@@ -6393,7 +6403,8 @@ function renderToolSurface(state) {
     digests_stable_and_distinct: "DIGESTS \u00b7 7 distinct sha256, stable across a rebuild, round-trip equal, changes with the description",
     unknown_tool_is_none: "LOOKUP \u00b7 unknown name is None (not a default); delete_database not listed; duplicates and bad names raise",
     declaration_module_is_declaration_only: "SCOPE \u00b7 0 dispatch ids in tools.py, stdlib+pydantic only, dispatch.py stdlib-only, Action 12 fields with no schema",
-    dispatch_routes_by_tool_name: "DISPATCH \u00b7 tool_name selects the handler (2 names, 2 callables); unknown \u2192 -32602, not retried; executor_fn still the fallback; pillar wired; schema unread (DEP-068)",
+    dispatch_routes_by_tool_name: "DISPATCH \u00b7 tool_name selects the handler (2 names, 2 callables); unknown \u2192 -32602, not retried; executor_fn still the fallback; pillar wired",
+    arguments_validated_against_schema: "VALIDATION \u00b7 inputSchema read before the handler (DEP-068): missing target / extra key / wrong type \u2192 -32602, not retried, handler not called, counted apart; no catalog = untyped",
     listing_is_cheap: "TAX \u00b7 the tools/list envelope is " + (listing.estimated_tokens === undefined ? "?" : listing.estimated_tokens) +
       " tokens (" + (listing.tokens_per_tool === undefined ? "?" : listing.tokens_per_tool) + "/tool), schema " +
       (tools.schema_chars === undefined ? "?" : tools.schema_chars) + " chars",
@@ -6419,9 +6430,9 @@ function renderToolSurface(state) {
 
   const warnings = [];
   if (root.error) warnings.push("TWIN FAILED: " + root.error);
-  if (flags.dep062 || flags.dep063) {
+  if (flags.dep062 || flags.dep063 || flags.dep068) {
     const failed = keys.filter((k) => !contract[k]);
-    warnings.push("TOOL SURFACE (DEP-062 / DEP-063): " + failed.length + " of " + keys.length +
+    warnings.push("TOOL SURFACE (DEP-062 / DEP-063 / DEP-068): " + failed.length + " of " + keys.length +
       " statement(s) no longer hold \u2014 " + failed.join(", ") +
       ". tools/list may no longer describe the seven names the planner can emit, or a tool call may no longer route by name.");
   }
@@ -6437,7 +6448,8 @@ function renderToolSurface(state) {
     "(dispatch) plus an AST read of isonome/praxis/tools.py, praxis/dispatch.py, " +
     "praxis/orchestrator.py (Action, execute_batch) and cognition/reasoning.py " +
     "(_infer_tool literals). DEP-062 declares the seven tools; DEP-063 routes a tool_name to a " +
-    "handler and fails an unknown one as -32602. The schema is generated and not yet read. " +
+    "handler and fails an unknown one as -32602; DEP-068 reads the declared inputSchema before " +
+    "the handler (missing target / extra key / wrong type \u2192 -32602, not retried, counted apart). " +
     "Open follow-ups reported, not failed: " +
     (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }

@@ -28,13 +28,18 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 from uuid import UUID, uuid4
 
-from isonome.types import TensionID
 from isonome.praxis.delegation import (
     DelegationDecision,
     DelegationGate,
     DelegationMode,
 )
-from isonome.praxis.dispatch import ToolDispatcher, UnknownToolError
+from isonome.praxis.dispatch import (
+    InvalidToolArgsError,
+    ToolDispatcher,
+    UnknownToolError,
+)
+from isonome.praxis.tools import ToolCatalog
+from isonome.types import TensionID
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +143,10 @@ class ExecutionResult:
     # DEP-063: False when retrying cannot help (an unknown tool name has no
     # handler now and will have none on the next attempt).
     retryable: bool = True
+    # DEP-068: which -32602 failure this was — "unknown_tool" or
+    # "invalid_args" (empty for every other outcome).  Both share the code;
+    # this is the discriminator a report counts by.
+    error_type: str = ""
 
 
 @dataclass
@@ -171,6 +180,9 @@ class ExecutionReport:
     report_id: int = 0
     # DEP-063: actions that failed because no handler served their tool_name
     unknown_tool_failures: int = 0
+    # DEP-068: actions that failed because params did not satisfy the
+    # declared inputSchema (same -32602 code, counted apart).
+    invalid_args_failures: int = 0
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -352,6 +364,8 @@ class ActionOrchestrator:
         executor_fn: Callable[[Action], Any] | None = None,
         *,
         handlers: Mapping[str, Callable[[Action], Any]] | None = None,
+        catalog: ToolCatalog | None = None,
+        validate_args: bool = True,
         validator_fn: Callable[[Action, Any], tuple[bool, float]] | None = None,
         approve_fn: Callable[[Action], bool] | None = None,
     ) -> ExecutionReport:
@@ -373,6 +387,15 @@ class ActionOrchestrator:
                 (DEP-063).  When given, ``action.tool_name`` selects the
                 callable; a name with no handler and no ``executor_fn``
                 fails as ``-32602 unknown tool`` and is not retried.
+            catalog: Optional ``ToolCatalog`` of declarations (DEP-068).
+                When given, ``action.params`` is validated against the
+                named tool's ``inputSchema`` before the handler runs; a bad
+                call fails as ``-32602 invalid arguments``, is not retried
+                and is counted in ``ExecutionReport.invalid_args_failures``.
+                Without a catalog there is no declaration to check against
+                and the pre-DEP-068 behaviour is unchanged.
+            validate_args: Set False to keep a catalog for construction
+                checks without validating arguments (default True).
             validator_fn: Optional. Called with (Action, output) → (passed, score).
             approve_fn: Optional. Called for gated actions → True if approved.
 
@@ -381,7 +404,12 @@ class ActionOrchestrator:
         """
         if executor_fn is None and handlers is None:
             raise ValueError("execute_batch requires executor_fn or handlers")
-        dispatcher = ToolDispatcher(handlers or {}, fallback=executor_fn)
+        dispatcher = ToolDispatcher(
+            handlers or {},
+            fallback=executor_fn,
+            catalog=catalog,
+            validate_args=validate_args,
+        )
         self._batch_count += 1
         profile = self._get_tension_profile()
         t_start = time.time()
@@ -504,6 +532,7 @@ class ActionOrchestrator:
         failed_this_batch = 0
         retried_this_batch = 0
         unknown_tool_failures = 0
+        invalid_args_failures = 0
 
         # Build level groups of QUEUED actions
         level_groups: dict[int, list[UUID]] = defaultdict(list)
@@ -552,7 +581,10 @@ class ActionOrchestrator:
                 self._results[aid].append(result)
                 self._total_executed += 1
                 if result.error_code == UnknownToolError.code:
-                    unknown_tool_failures += 1
+                    if result.error_type == InvalidToolArgsError.kind:
+                        invalid_args_failures += 1
+                    else:
+                        unknown_tool_failures += 1
 
                 # Count retries (attempt > 0 means at least one failure was recovered from)
                 if result.attempt > 0:
@@ -593,6 +625,7 @@ class ActionOrchestrator:
                     "success": result.success,
                     "error": result.error,
                     "error_code": result.error_code,
+                    "error_type": result.error_type,
                     "attempt": result.attempt,
                     "duration_ms": result.duration_ms,
                     "validation_score": result.validation_score,
@@ -627,6 +660,8 @@ class ActionOrchestrator:
             report_id=self._batch_count,
             # DEP-063: how many actions had no handler for their tool_name.
             unknown_tool_failures=unknown_tool_failures,
+            # DEP-068: how many actions had params that broke the schema.
+            invalid_args_failures=invalid_args_failures,
         )
 
     def _execute_single(
@@ -641,7 +676,10 @@ class ActionOrchestrator:
 
         The handler is resolved once, before the first attempt: an unknown
         ``tool_name`` is a routing error (``-32602``), not a transient one, so
-        it fails immediately, is not retried and does not sleep.
+        it fails immediately, is not retried and does not sleep.  The same is
+        true of arguments that fail the tool's declared ``inputSchema``
+        (DEP-068): validation runs before the retry loop, the handler is
+        never called, and the failure carries ``error_type="invalid_args"``.
 
         Validation depth (omega) controls:
         - omega < 0.2: No validation (execute_fast)
@@ -663,6 +701,20 @@ class ActionOrchestrator:
                 attempt=0,
                 error_code=exc.code,
                 retryable=False,
+                error_type=exc.kind,
+            )
+        try:
+            dispatcher.validate(action)
+        except InvalidToolArgsError as exc:
+            return ExecutionResult(
+                action_id=action.id,
+                success=False,
+                error=str(exc),
+                duration_ms=(time.time() - t_resolve) * 1000,
+                attempt=0,
+                error_code=exc.code,
+                retryable=False,
+                error_type=exc.kind,
             )
 
         for attempt in range(policy.max_retries + 1):

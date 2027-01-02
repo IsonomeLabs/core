@@ -29,13 +29,13 @@ from isonome.praxis.orchestrator import (
     ExecutionReport,
     RetryPolicy,
 )
+from isonome.praxis.tools import ToolCatalog, default_tool_catalog
 from isonome.types import (
     AgentState,
     Feedback,
     Pillar,
     Signal,
 )
-from isonome.praxis.tools import ToolCatalog, default_tool_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,7 @@ class PraxisPillar(BasePillar):
     momentum_approaching_multiplier: float = 0.5,
     momentum_stress_modulation_enabled: bool = True,
     tool_catalog: ToolCatalog | None = None,
+    validate_args: bool = True,
     ):
         """Initialize the Praxis pillar.
 
@@ -107,6 +108,9 @@ class PraxisPillar(BasePillar):
                 of stress feedback is active (default True).
             tool_catalog: Optional ToolCatalog of declarations. Defaults to
                 the seven names _infer_tool can emit (see isonome.praxis.tools).
+            validate_args: Validate each action's ``params`` against the
+                pillar's catalog ``inputSchema`` before its handler runs
+                (DEP-068, default True).  Set False for untyped params.
         """
         super().__init__(
             name=name,
@@ -130,6 +134,7 @@ class PraxisPillar(BasePillar):
         self._confidence_calibrator = confidence_calibrator
         self._delegation_gate = delegation_gate
         self._tool_catalog: ToolCatalog | None = tool_catalog
+        self._validate_args = bool(validate_args)
         self.orchestrator: ActionOrchestrator | None = None
         self._last_report: ExecutionReport | None = None
         self._momentum_modulations: int = 0
@@ -333,6 +338,8 @@ class PraxisPillar(BasePillar):
         self._last_report = self.orchestrator.execute_batch(
             executor_fn=self._executor_fn,
             handlers=self._handlers,
+            catalog=self.tool_catalog if self._validate_args else None,
+            validate_args=self._validate_args,
             validator_fn=self._validator_fn,
             approve_fn=self._approve_fn,
         )

@@ -70,10 +70,13 @@ class TestCellANamespace:
         # default_tool_specs / default_tool_catalog / tools_list the 3 functions.
         # 108 -> 109 with praxis/dispatch.py (DEP-063 P1): ToolDispatcher and
         # UnknownToolError are the 2 new classes, no new functions.
+        # DEP-068 P2, same module (python_files unchanged):
+        # InvalidToolArgsError is the 1 new class, validate_tool_args the 1 new
+        # public function (_err / _check_node are private).
         assert a["python_files"] == 109
-        assert a["public_classes"] == 241
-        assert a["public_functions"] == 32
-        assert a["docstring_coverage"] == pytest.approx(0.8755, abs=1e-4)
+        assert a["public_classes"] == 242
+        assert a["public_functions"] == 33
+        assert a["docstring_coverage"] == pytest.approx(0.8764, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [

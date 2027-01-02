@@ -395,6 +395,104 @@ def dispatch_cell() -> dict[str, Any]:
     ])
     report_f = orch_f.execute_batch(lambda a: f"fallback:{a.tool_name}", handlers={"fetch": hf})
 
+    # ── DEP-068: inputSchema is read — params validated before the handler ──
+    from isonome.praxis.dispatch import InvalidToolArgsError
+    from isonome.praxis.tools import DEFAULT_TOOL_NAMES, default_tool_catalog
+
+    vcatalog = default_tool_catalog()
+    vcalls: list[str] = []
+
+    def h_checked(action: Action) -> str:
+        vcalls.append(action.tool_name)
+        return "F"
+
+    vdisp = ToolDispatcher({"fetch": h_checked}, catalog=vcatalog)
+    valid_out = vdisp.dispatch(
+        Action(description="read", tool_name="fetch", params={"target": "notes://today"})
+    )
+    valid_calls = len(vcalls)
+
+    invalid: dict[str, Any] = {}
+    try:
+        vdisp.dispatch(Action(description="read", tool_name="fetch", params={}))
+    except InvalidToolArgsError as exc:
+        wire = exc.to_error()
+        invalid = {
+            "code": exc.code,
+            "retryable": exc.retryable,
+            "errors": [dict(e) for e in exc.errors],
+            "error_keys": sorted(wire),
+            "data_keys": sorted(wire["data"]),
+        }
+    extra: dict[str, Any] = {}
+    try:
+        vdisp.dispatch(
+            Action(
+                description="r",
+                tool_name="fetch",
+                params={"target": "x", "nonsense": 1},
+            )
+        )
+    except InvalidToolArgsError as exc:
+        extra = {
+            "types": [e["type"] for e in exc.errors],
+            "locs": [e["loc"] for e in exc.errors],
+        }
+    wrong_type: dict[str, Any] = {}
+    try:
+        vdisp.dispatch(
+            Action(description="r", tool_name="fetch", params={"target": 3})
+        )
+    except InvalidToolArgsError as exc:
+        wrong_type = {"types": [e["type"] for e in exc.errors]}
+    handler_calls_after_invalids = len(vcalls) - valid_calls
+
+    # every one of the seven default tools rejects all three malformed shapes
+    per_tool: dict[str, dict[str, bool]] = {}
+    for name in DEFAULT_TOOL_NAMES:
+        tool_disp = ToolDispatcher({name: h_checked}, catalog=vcatalog)
+        shapes = {
+            "missing_target": {},
+            "extra_key": {"target": "x", "nonsense": 1},
+            "wrong_type": {"target": 3},
+        }
+        verdicts: dict[str, bool] = {}
+        for label, params_for_call in shapes.items():
+            try:
+                tool_disp.dispatch(
+                    Action(description="r", tool_name=name, params=params_for_call)
+                )
+                verdicts[label] = False
+            except InvalidToolArgsError:
+                verdicts[label] = True
+        per_tool[name] = verdicts
+
+    # execute_batch with a catalog: one valid, one invalid, one handler call
+    orch_v = ActionOrchestrator(engine=EquilibriumEngine())
+    orch_v.register_batch([
+        Action(
+            description="read the notes",
+            tool_name="fetch",
+            params={"target": "notes://today"},
+        ),
+        Action(description="read with no target", tool_name="fetch", params={}),
+    ])
+    v_seen: list[dict[str, Any]] = []
+
+    def h_v(action: Action) -> str:
+        v_seen.append(dict(action.params))
+        return "ok"
+
+    report_v = orch_v.execute_batch(handlers={"fetch": h_v}, catalog=vcatalog)
+    rejected_entry = next(e for e in orch_v.execution_log if not e["success"])
+
+    # the same params without a catalog: pre-DEP-068 behaviour, unchanged
+    orch_nc = ActionOrchestrator(engine=EquilibriumEngine())
+    orch_nc.register_action(
+        Action(description="read with no target", tool_name="fetch", params={})
+    )
+    report_nc = orch_nc.execute_batch(handlers={"fetch": lambda a: "ok"})
+
     return {
         "tool_name_reference_count": len(tool_name_refs),
         "tool_name_reference_sites": tool_name_refs,
@@ -424,6 +522,38 @@ def dispatch_cell() -> dict[str, Any]:
         "execute_batch_unknown_tool_error_code": unknown_entry.get("error_code"),
         "execute_batch_unknown_tool_retried": report_u.actions_retried,
         "execute_batch_fallback_completed": report_f.actions_completed,
+        # DEP-068: arguments validated against the declared inputSchema
+        "catalog_validation_active": vdisp.validates_args,
+        "valid_call_output": valid_out,
+        "valid_call_handler_calls": valid_calls,
+        "invalid_missing_target_code": invalid.get("code"),
+        "invalid_missing_target_retryable": invalid.get("retryable"),
+        "invalid_missing_target_errors": invalid.get("errors"),
+        "invalid_error_keys": invalid.get("error_keys"),
+        "invalid_data_keys": invalid.get("data_keys"),
+        "invalid_extra_key_errors": extra,
+        "invalid_wrong_type_errors": wrong_type,
+        "handler_calls_after_invalids": handler_calls_after_invalids,
+        "per_tool_rejections": per_tool,
+        "all_seven_reject_missing_target": all(
+            v["missing_target"] for v in per_tool.values()
+        ),
+        "all_seven_reject_extra_key": all(
+            v["extra_key"] for v in per_tool.values()
+        ),
+        "all_seven_reject_wrong_type": all(
+            v["wrong_type"] for v in per_tool.values()
+        ),
+        "execute_batch_invalid_completed": report_v.actions_completed,
+        "execute_batch_invalid_failed": report_v.actions_failed,
+        "execute_batch_invalid_args_counted": report_v.invalid_args_failures,
+        "execute_batch_invalid_unknown_counted": report_v.unknown_tool_failures,
+        "execute_batch_invalid_attempt": rejected_entry["attempt"],
+        "execute_batch_invalid_error_code": rejected_entry["error_code"],
+        "execute_batch_invalid_error_type": rejected_entry["error_type"],
+        "execute_batch_invalid_retried": report_v.actions_retried,
+        "execute_batch_invalid_handler_calls": len(v_seen),
+        "execute_batch_no_catalog_completed": report_nc.actions_completed,
         # MCP's Multi Round-Trip Requests return resultType "input_required"
         # and let the client retry with answers; an action has no such state.
         "action_state_members": [s.name for s in ActionState],

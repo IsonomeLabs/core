@@ -18,10 +18,14 @@ This module adds the declaration and only the declaration (DEP-062, P0):
     default_tool_specs()  the seven names ``_infer_tool`` can emit
     tools_list()     the ``tools/list`` view: sorted by name, JSON-ready
 
-What is deliberately absent, and stays absent until its own change:
+What is deliberately absent from this module, and stays absent until its own
+change:
 
-  * no dispatch (DEP-063) — ``tools_list()`` returns dicts, never calls;
-  * no argument validation (DEP-063) — ``input_schema`` is generated, not used;
+  * no dispatch (DEP-063) — ``tools_list()`` returns dicts, never calls; the
+    dispatcher lives in ``dispatch.py``;
+  * no argument validation here (DEP-068) — ``input_schema`` is generated here
+    and enforced in ``dispatch.py`` (``ToolDispatcher.validate``), which reads
+    the schema, not ``ToolArgs``;
   * no risk derivation (DEP-064) — ``annotations`` are declared, not read by
     ``ActionRisk``; the planner's confidence ladder is untouched;
   * no ``mcp`` dependency — the wire is 20 lines and not this module's job.

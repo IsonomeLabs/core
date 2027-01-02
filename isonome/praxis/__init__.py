@@ -38,9 +38,12 @@ from isonome.praxis.orchestrator import (
     RetryPolicy,
 )
 from isonome.praxis.dispatch import (
+    INVALID_ARGS_CODE,
     TOOL_NOT_FOUND_CODE,
+    InvalidToolArgsError,
     ToolDispatcher,
     UnknownToolError,
+    validate_tool_args,
 )
 from isonome.praxis.calibration_cache import (
     CacheKey,
@@ -76,6 +79,8 @@ __all__ = [
     "DelegationRecord",
     "ExecutionReport",
     "ExecutionResult",
+    "INVALID_ARGS_CODE",
+    "InvalidToolArgsError",
     "PraxisPillar",
     "RetryPolicy",
     "TOOL_NOT_FOUND_CODE",
@@ -94,6 +99,7 @@ __all__ = [
     "default_tool_specs",
     "is_certified_package",
     "tools_list",
+    "validate_tool_args",
 ]
 
 try:

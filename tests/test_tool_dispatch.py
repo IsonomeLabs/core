@@ -423,12 +423,17 @@ class TestPillarHandlers:
         pillar = PraxisPillar(name="executor", handlers=ALL_HANDLERS)
         pillar.initialize(state)
         pillar.orchestrator.register_action(
-            Action(description="read", tool_name="fetch")
+            Action(
+                description="read",
+                tool_name="fetch",
+                params={"target": "notes://today"},
+            )
         )
         report = pillar.execute_pending()
         assert report is not None
         assert report.actions_completed == 1
         assert report.unknown_tool_failures == 0
+        assert report.invalid_args_failures == 0
 
     def test_pillar_with_handlers_routes_per_tool(self, state):
         seen: list[str] = []
@@ -438,8 +443,12 @@ class TestPillarHandlers:
         }
         pillar = PraxisPillar(name="executor", handlers=handlers)
         pillar.initialize(state)
-        pillar.orchestrator.register_action(Action(description="r", tool_name="fetch"))
-        pillar.orchestrator.register_action(Action(description="w", tool_name="write"))
+        pillar.orchestrator.register_action(
+            Action(description="r", tool_name="fetch", params={"target": "notes://a"})
+        )
+        pillar.orchestrator.register_action(
+            Action(description="w", tool_name="write", params={"target": "notes://b"})
+        )
         pillar.execute_pending()
         assert sorted(seen) == ["fetch", "write"]
 
@@ -471,7 +480,9 @@ class TestPillarHandlers:
             handlers={"fetch": _read},
         )
         pillar.initialize(state)
-        pillar.orchestrator.register_action(Action(description="r", tool_name="fetch"))
+        pillar.orchestrator.register_action(
+            Action(description="r", tool_name="fetch", params={"target": "notes://a"})
+        )
         pillar.orchestrator.register_action(Action(description="c", tool_name="custom"))
         report = pillar.execute_pending()
         assert report is not None
@@ -493,8 +504,13 @@ class TestPillarHandlers:
 
 
 class TestScopeBoundary:
-    def test_no_argument_validation_in_the_dispatcher(self):
-        """A malformed params dict still reaches the handler (schema unused)."""
+    def test_no_catalog_means_no_argument_validation(self):
+        """Without a catalog there is no declaration, so params stay unchecked.
+
+        DEP-068: validation requires a schema.  The bare ``handlers=`` call
+        attaches none, which is what keeps pre-DEP-068 callers unchanged;
+        the catalog path is covered in ``tests/test_tool_args_validation.py``.
+        """
         seen: list[dict] = []
 
         def fetch(action: Action) -> str:

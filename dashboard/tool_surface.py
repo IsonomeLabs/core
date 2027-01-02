@@ -20,16 +20,24 @@ name fails as ``-32602`` (not retried).  The legacy ``executor_fn`` stays the
 fallback, so every pre-DEP-063 caller is unchanged.  ``tools.py`` itself is
 still declaration-only.
 
-What neither change added — the panel reports each as an open follow-up, not
-as a regression:
+DEP-068 (iteration-069) closes the loop: ``ToolDispatcher.validate`` reads
+``spec.input_schema`` and checks ``action.params`` before the handler runs.
+A missing ``target``, an extra key or a wrong type raises
+``InvalidToolArgsError`` (``-32602``, ``data.errors``), is not retried and is
+counted in ``ExecutionReport.invalid_args_failures``, apart from unknown
+tools.  The schema is the contract and nothing is coerced.  The pillar
+attaches its own catalog, so a pillar-wired action on a default tool name now
+needs ``params={"target": ...}``; ``execute_batch(handlers=...)`` without a
+catalog is unchanged (no declaration, no check).
 
-  - no argument validation (DEP-068): the schema is generated, never read;
+Still open, reported as follow-ups rather than failures:
+
   - ``Action`` is still 12 fields with a bare ``tool_name: str`` and no
     schema field (DEP-064 derives risk from annotations, not yet wired).
 
-``flags["dep062"]`` / ``flags["dep063"]`` fire when their statements stop
-holding.  ``flags["p0_only"]`` is the old scope boundary and is now expected
-False: a dispatcher exists.
+``flags["dep062"]`` / ``flags["dep063"]`` / ``flags["dep068"]`` fire when their
+statements stop holding.  ``flags["p0_only"]`` is the old scope boundary and
+is now expected False: a dispatcher exists.
 
 The contract (iteration-067):
 
@@ -107,6 +115,7 @@ DEP062_KEYS = (
     "listing_is_cheap",
 )
 DEP063_KEYS = ("dispatch_routes_by_tool_name",)
+DEP068_KEYS = ("arguments_validated_against_schema",)
 #: dispatch.py is package code: it may import isonome.praxis.tools
 DISPATCH_ALLOWED_IMPORTS = ALLOWED_IMPORTS | {"isonome"}
 ACTION_FIELD_COUNT = 12
@@ -251,6 +260,8 @@ def _static(root: pathlib.Path) -> tuple[dict[str, Any], bool]:
         "action_tool_name_annotated": _action_tool_name_is_str(orch),
         "execute_batch_params": eb_params,
         "execute_batch_has_handlers_param": any("handler" in p for p in eb_params),
+        "execute_batch_has_catalog_param": "catalog" in eb_params,
+        "execute_batch_has_validate_args_param": "validate_args" in eb_params,
         "dispatch": _dispatch_static(disp),
     }
     return facts, True
@@ -281,6 +292,20 @@ def _dispatch_static(disp: ast.Module | None) -> dict[str, Any]:
         "imports_mcp": "mcp" in imports,
         "has_dispatcher": _class(disp, "ToolDispatcher") is not None,
         "has_unknown_tool_error": _class(disp, "UnknownToolError") is not None,
+        "has_invalid_tool_args_error": _class(disp, "InvalidToolArgsError") is not None,
+        "has_validate_method": "validate"
+        in {
+            stmt.name
+            for node in disp.body
+            if isinstance(node, ast.ClassDef) and node.name == "ToolDispatcher"
+            for stmt in node.body
+            if isinstance(stmt, ast.FunctionDef)
+        },
+        "input_schema_read_sites": sum(
+            1
+            for node in ast.walk(disp)
+            if isinstance(node, ast.Attribute) and node.attr == "input_schema"
+        ),
     }
 
 
@@ -417,7 +442,11 @@ def _dispatch_probe() -> dict[str, Any]:
     pillar = PraxisPillar(name="probe-dispatch", handlers={"fetch": lambda a: "F"})
     pillar.initialize(AgentState(identity=AgentIdentity(name="probe-dispatch")))
     pillar.orchestrator.register_action(
-        Action(description="read the notes", tool_name="fetch")
+        Action(
+            description="read the notes",
+            tool_name="fetch",
+            params={"target": "notes://today"},
+        )
     )
     pillar_report = pillar.execute_pending()
 
@@ -428,8 +457,7 @@ def _dispatch_probe() -> dict[str, Any]:
     except ValueError:
         requires = True
 
-    # scope: the schema is not consulted — a malformed params still reaches the
-    # handler (argument validation is DEP-068, not this change)
+    # no catalog: no declaration, no validation — pre-DEP-068 behaviour kept
     orch_p = ActionOrchestrator()
     orch_p.register_action(
         Action(description="r", tool_name="fetch", params={"nonsense": 1})
@@ -438,6 +466,82 @@ def _dispatch_probe() -> dict[str, Any]:
     report_p = orch_p.execute_batch(
         handlers={"fetch": lambda a: params_seen.append(dict(a.params)) or "R"}
     )
+
+    # DEP-068: the schema is read before the handler runs
+    from isonome.praxis.dispatch import InvalidToolArgsError
+    from isonome.praxis.tools import DEFAULT_TOOL_NAMES, default_tool_catalog
+
+    vcatalog = default_tool_catalog()
+    vcalls: list[str] = []
+
+    def h_checked(action: Action) -> str:
+        vcalls.append(action.tool_name)
+        return "F"
+
+    validated = ToolDispatcher({"fetch": h_checked}, catalog=vcatalog)
+    valid_out = validated.dispatch(
+        Action(description="probe", tool_name="fetch", params={"target": "notes://today"})
+    )
+    valid_calls = len(vcalls)
+    invalid: dict[str, Any] = {}
+    try:
+        validated.dispatch(Action(description="probe", tool_name="fetch", params={}))
+    except InvalidToolArgsError as exc:
+        wire = exc.to_error()
+        invalid = {
+            "code": exc.code,
+            "retryable": exc.retryable,
+            "errors": [dict(e) for e in exc.errors],
+            "error_keys": sorted(wire),
+            "data_keys": sorted(wire["data"]),
+        }
+    invalid_calls = len(vcalls) - valid_calls
+
+    per_tool: dict[str, dict[str, bool]] = {}
+    for name in DEFAULT_TOOL_NAMES:
+        one = ToolDispatcher({name: h_checked}, catalog=vcatalog)
+        verdicts: dict[str, bool] = {}
+        for label, params_for_call in (
+            ("missing_target", {}),
+            ("extra_key", {"target": "x", "nonsense": 1}),
+            ("wrong_type", {"target": 3}),
+        ):
+            try:
+                one.dispatch(
+                    Action(description="probe", tool_name=name, params=params_for_call)
+                )
+                verdicts[label] = False
+            except InvalidToolArgsError:
+                verdicts[label] = True
+        per_tool[name] = verdicts
+
+    # execute_batch with a catalog: 1 valid + 1 invalid; counted apart
+    orch_v = ActionOrchestrator()
+    orch_v.register_batch(
+        [
+            Action(
+                description="valid",
+                tool_name="fetch",
+                params={"target": "notes://today"},
+            ),
+            Action(description="invalid", tool_name="fetch", params={}),
+        ]
+    )
+    v_seen: list[dict[str, Any]] = []
+
+    def h_v(action: Action) -> str:
+        v_seen.append(dict(action.params))
+        return "ok"
+
+    report_v = orch_v.execute_batch(handlers={"fetch": h_v}, catalog=vcatalog)
+    invalid_entry = next(e for e in orch_v.execution_log if not e["success"])
+
+    # the same params with no catalog stay untyped
+    orch_nc = ActionOrchestrator()
+    orch_nc.register_action(
+        Action(description="no catalog", tool_name="fetch", params={})
+    )
+    report_nc = orch_nc.execute_batch(handlers={"fetch": lambda a: "ok"})
 
     return {
         "distinct_handlers_routed": len(set(routed.values())),
@@ -472,6 +576,36 @@ def _dispatch_probe() -> dict[str, Any]:
             and params_seen
             and "nonsense" in params_seen[0]
         ),
+        # DEP-068: catalog attached → inputSchema is read before the handler
+        "catalog_validation_active": validated.validates_args,
+        "valid_args_output": valid_out,
+        "valid_args_handler_calls": valid_calls,
+        "invalid_args_code": invalid.get("code"),
+        "invalid_args_retryable": invalid.get("retryable"),
+        "invalid_args_errors": invalid.get("errors"),
+        "invalid_args_error_keys": invalid.get("error_keys"),
+        "invalid_args_data_keys": invalid.get("data_keys"),
+        "invalid_handler_calls": invalid_calls,
+        "per_tool_rejections": per_tool,
+        "all_seven_reject_missing_target": all(
+            v["missing_target"] for v in per_tool.values()
+        ),
+        "all_seven_reject_extra_key": all(
+            v["extra_key"] for v in per_tool.values()
+        ),
+        "all_seven_reject_wrong_type": all(
+            v["wrong_type"] for v in per_tool.values()
+        ),
+        "batch_invalid_completed": report_v.actions_completed,
+        "batch_invalid_failed": report_v.actions_failed,
+        "batch_invalid_args_failures": report_v.invalid_args_failures,
+        "batch_invalid_unknown_failures": report_v.unknown_tool_failures,
+        "batch_invalid_attempt": invalid_entry["attempt"],
+        "batch_invalid_retried": report_v.actions_retried,
+        "batch_invalid_error_code": invalid_entry["error_code"],
+        "batch_invalid_error_type": invalid_entry["error_type"],
+        "batch_invalid_handler_calls": len(v_seen),
+        "batch_no_catalog_completed": report_nc.actions_completed,
     }
 
 
@@ -725,6 +859,36 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
             and dispatched.get("pillar_handlers_completed") == 1
             and dispatched.get("requires_executor_or_handlers")
         ),
+        # DEP-068: the dispatcher reads inputSchema before the handler runs
+        "arguments_validated_against_schema": bool(
+            dispatch_mod.get("has_invalid_tool_args_error")
+            and dispatch_mod.get("has_validate_method")
+            and (dispatch_mod.get("input_schema_read_sites") or 0) >= 1
+            and static.get("execute_batch_has_catalog_param")
+            and static.get("execute_batch_has_validate_args_param")
+            and dispatched.get("catalog_validation_active") is True
+            and dispatched.get("valid_args_output") == "F"
+            and dispatched.get("valid_args_handler_calls") == 1
+            and dispatched.get("invalid_args_code") == -32602
+            and dispatched.get("invalid_args_retryable") is False
+            and dispatched.get("invalid_args_errors")
+            == [{"loc": ["target"], "msg": "Field required", "type": "missing"}]
+            and dispatched.get("invalid_args_error_keys") == ["code", "data", "message"]
+            and dispatched.get("invalid_args_data_keys") == ["errors", "tool_name"]
+            and dispatched.get("invalid_handler_calls") == 0
+            and dispatched.get("all_seven_reject_missing_target") is True
+            and dispatched.get("all_seven_reject_extra_key") is True
+            and dispatched.get("all_seven_reject_wrong_type") is True
+            and dispatched.get("batch_invalid_completed") == 1
+            and dispatched.get("batch_invalid_args_failures") == 1
+            and dispatched.get("batch_invalid_unknown_failures") == 0
+            and dispatched.get("batch_invalid_attempt") == 0
+            and dispatched.get("batch_invalid_retried") == 0
+            and dispatched.get("batch_invalid_error_code") == -32602
+            and dispatched.get("batch_invalid_error_type") == "invalid_args"
+            and dispatched.get("batch_invalid_handler_calls") == 1
+            and dispatched.get("batch_no_catalog_completed") == 1
+        ),
         # the listing is cheap enough to sell against the attention budget
         "listing_is_cheap": bool(
             listing.get("estimated_tokens", 10**9) <= CONTEXT_TAX_TOKENS_CEILING
@@ -747,7 +911,12 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
             "available": False,
             "root": str(root),
             "sources": {"tools": TOOLS_SOURCE, "orchestrator": ORCHESTRATOR_SOURCE},
-            "flags": {"dep062": True, "dep063": True, "p0_only": True},
+            "flags": {
+                "dep062": True,
+                "dep063": True,
+                "dep068": True,
+                "p0_only": True,
+            },
         }
     try:
         measured = _measure()
@@ -766,6 +935,7 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
     contract = _contract(static, measured) if measured else {}
     dep062_keys = tuple(k for k in DEP062_KEYS if k in (contract or {}))
     dep063_keys = tuple(k for k in DEP063_KEYS if k in (contract or {}))
+    dep068_keys = tuple(k for k in DEP068_KEYS if k in (contract or {}))
     flags = {
         "dep062": bool(error)
         or not contract
@@ -773,6 +943,9 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
         "dep063": bool(error)
         or not contract
         or not all(contract.get(k, False) for k in (dep063_keys or DEP063_KEYS)),
+        "dep068": bool(error)
+        or not contract
+        or not all(contract.get(k, False) for k in (dep068_keys or DEP068_KEYS)),
         # the old scope boundary (declaration only): now expected False
         "p0_only": bool(
             static.get("dispatch_identifiers") == []
@@ -798,7 +971,6 @@ def analyze(root: pathlib.Path | str) -> dict[str, Any]:
         "error": error,
         "flags": flags,
         "open_items": [
-            "DEP-068 · argument validation against inputSchema",
             "DEP-064 · annotations → action risk",
             "DEP-065 · per-tool grant",
             "DEP-066 · LLM tool slots",
