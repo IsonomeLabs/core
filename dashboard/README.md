@@ -992,6 +992,88 @@ happens for the claim; its wall time is `write_s`).
   (manifest vs evidence, no owner field, age read at lookup) is the measurement,
   not the number. 73 tests in `tests/dashboard/test_stale_cert_viz.py`.
 
+### ♾ Reflex Path · Deadline (direction 15 / DEP-072, DEP-073)
+
+The architecture claims a reflex layer at 1 kHz on a dedicated thread with
+joint clamping, velocity limits and an emergency stance. `examples/reflex_deadline_probe.py`
+measured what deadline the loop actually has. `Agent.run` is
+`await self.tick(); await asyncio.sleep(self.reflex.tick_period)` — the period
+is **work + sleep** — so a 25 ms JEPA turned the 100 Hz reflex tick into
+~24–26 Hz and nothing counted the slip. That was **DEP-072**, fixed in
+iteration-074 by a read-only `ReflexDeadlineMonitor`: each tick's work is
+recorded against `ReflexConfig.max_latency_ms` (10 ms), `overrun = work_s >
+budget_s` (strict), the report carries `{tick, work_s, period_s, budget_s,
+overrun}` and the period is the start-to-start interval that *ended* when the
+tick began (`None` on the first tick). The schedule in `Agent.run` is
+byte-identical — the report changes no behaviour. **DEP-073** was the
+interpolated stream being computed and thrown away (400 interpolated, 1
+executed per tick, last waypoint never emitted); iteration-075 adds
+`ChunkCursor` (one command per control tick) and fixes `ActionInterpolator` to
+emit `n * ratio` samples ending on the last waypoint. This panel is the
+observation those fixes are read against: the static twin of probe cells A–E,
+re-derived (a real slow tick through `Agent.tick`, a 5-waypoint chunk over 500
+control ticks, one `SafetyEnforcer` step, one watchdog interval, the e-stop
+class identity).
+
+- **Surface row**: `BUDGET` `10 ms = 0.01 s · tick 0.01 s (100 Hz) · policy 1 Hz
+  / control 100 Hz` (the config defaults the monitor compares against);
+  `READERS` `2 · isonome/core/reflex_deadline.py, isonome/safety/reflex_watchdog.py`
+  (source grep for `max_latency_ms`, config.py excluded — the first reader is
+  the deadline module, via `ReflexDeadlineMonitor.from_config`);
+  `REPORT FIELDS` `budget_s, overrun, period_s, tick, work_s` (the frozen
+  dataclass); `RUN LOOP` `unchanged · sleep(self.reflex.tick_period) present ·
+  0 deadline tokens · begin/end in tick present` (AST of `Agent.run` for
+  `deadline|overrun|slip|budget|max_latency`, and of `Agent.tick` for the
+  `begin()` / `end()` pair).
+- **Measurement row**: `IDLE TICK` `1.3–1.8 ms · overrun false · period none
+  (first tick — no previous start)`; `SLOW TICK` `5 ticks at 25 ms · work
+  26–31 ms · overrun 5/5 · flags TTTTT`; `PERIOD` `37–40 ms · effective
+  ~24–29 Hz vs target 100 · slip ~28–31 ms over the 10 ms period`; `SUMMARY`
+  `ticks 6 · overrun 5 · fraction 0.833` (`agent.deadline.summarize()`);
+  `MAX WORK` `0.031 s vs budget 10 ms`.
+- **Cursor row**: `CURSOR` `500 ticks · 500 acts · 500 commands · 1/tick ·
+  interpolations for the chunk 1`; `WAYPOINTS` `5/5 waypoints · last 0.56 vs
+  waypoint 0.56 · reaches true`; `CURSOR REFILL` `remaining 0 · next tick
+  re-plans true · cursor shared true`.
+- **Live row**: `LIVE` `none — the dashboard demo is IsonomeAgent (no reflex
+  loop): deadline monitor absent`. The monitor lives on
+  `isonome.core.agent.Agent`; the dashboard's demo agent is the pillar-level
+  `IsonomeAgent`, so the live cell reports absence instead of inventing a
+  number (`_reflex_deadline_live` reads `agent.deadline` when present).
+- **Tick table**: one row per report — the idle tick (`period_ms` `—`) then
+  the five ticks with a 25 ms `deliberate()`; `work ms`, `period ms`,
+  `budget ms` and `overrun` (`OVERRUN` / `in budget`) straight from
+  `ReflexDeadlineMonitor.reports`.
+- **Flags**: `DEP-072 · LOOP IS WORK + SLEEP — OVERRUNS COUNTED` and
+  `DEP-073 · CHUNK CURSOR — ONE COMMAND PER TICK` read **CLEAR** (a regression
+  re-opens them and fails a contract statement). The three still open are
+  reported as flags, not failures: `DEP-074` (`SafetyEnforcer` clamps position
+  only — −1 → +1 at delta 2.0, `was_clamped False`, dof mismatch silently
+  skipped, no velocity field in `ReflexConfig`), `DEP-075` (`ReflexWatchdog`
+  has 0 callers, `check()` after 20 ms is `False` because it measures the
+  interval since `record_tick()`, and `emergency_stop()` raises
+  `ValidationError`), `DEP-076` (two `EmergencyStop` classes; `Agent.run`
+  catches only `isonome.core.safety.EmergencyStop`).
+- **Contract** (7 statements, `static + measured cells A/B`): the budget is
+  declared and read (`from_config` → 0.01); the report is read-only (5 fields,
+  0 deadline tokens in `Agent.run`, the sleep unchanged, `begin`/`end` in
+  tick); the idle tick is not an overrun (under budget, `overrun false`,
+  `period null`); every slow tick is flagged (5/5, `overrun_count 5`,
+  `max_work_s > budget`); the period is work + sleep (every period > 10 ms,
+  effective < target, slip > 0); the cursor executes one command per tick
+  (500/500/500, 1 interpolation for the chunk, `_async_act` reads
+  `cursor.next()`); the cursor reaches the last waypoint (5/5, `last == 0.56`,
+  remaining 0, next tick re-plans). All 7 hold; a break turns the warning on.
+- **Honest scope**: cells A/B are wall-clock measurements (a slow machine
+  widens the work band but cannot make 26 ms < 10 ms or an idle tick over
+  budget); the rate-limit and e-stop cells are single-step reads, not a
+  proof. The panel does not re-run the probe's 0.12 s `run()` loop for the
+  e-stop cell — it reports the class identity and `Agent.run`'s handler
+  (`except EmergencyStop` → only the safety class). `state["reflex_deadline"]`
+  is the payload: `static`, `measured` (`loop`, `cursor`, `rate_limit`,
+  `watchdog`, `estop`), `live: {reflex}`, `flags`, `contract`,
+  `contract_held`, `contract_total`, `open_items`.
+
 ### 🛰 Context Plane · AgentDescriptor (DEP-017 P1)
 
 Read-only consumer of `isonome.equilibrium.descriptor.AgentDescriptor`
