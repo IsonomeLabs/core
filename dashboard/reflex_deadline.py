@@ -2,8 +2,8 @@
 
 The architecture claims a reflex layer at 1 kHz with joint clamping, velocity
 limits and an emergency stance.  The probe asked what the reflex path's
-deadline actually is.  Three of its five findings are fixed and two are carried
-by this panel as the observation a regression is read against:
+deadline actually is.  Five of its findings are fixed and one is carried by
+this panel as the observation a regression is read against:
 
   DEP-072  the loop was work + sleep — a 25 ms JEPA turned the 100 Hz reflex
            loop into ~25 Hz and nothing counted the slip.  FIXED (iteration-074):
@@ -29,11 +29,21 @@ by this panel as the observation a regression is read against:
            ``isonome.core.safety`` and ``Agent.tick`` arms it around
            ``reflex.process`` against the 10 ms budget; the measured quantity
            is a latency, a healthy check is quiet, and the first miss fires
-           once and latches a zero ``MotorCommand`` (delivery is DEP-076).
+           once and latches a zero ``MotorCommand``.
+  DEP-076  two ``EmergencyStop`` classes — a reflex kill escaped ``Agent.run``
+           — the governor's ``SAFE_STOP`` left the loop spinning, sent no zero
+           command, and ``shutdown()`` reset the mode to ``idle``.
+           FIXED (iteration-078): one ``EmergencyStop`` in
+           ``isonome.core.safety`` (reflex re-exports it), ``Agent.run`` exits
+           on ``SAFE_STOP`` and delivers one zero command through a latch,
+           and the mode survives ``shutdown()``.  A *missed deadline* still
+           only latches the stop and the tick plays its command.
 
-Still open, reported as flags not failures:
+Still open, reported as a flag not a failure:
 
-  DEP-076  two ``EmergencyStop`` classes — a reflex kill escapes ``Agent.run``
+  DEP-080  the latch is not delivered: a cold first tick misses the 10 ms
+           budget (~35.8 ms vs ~1 ms steady state), so delivery needs a policy
+           (how many misses, which clock) and a re-arm path
 
 The panel re-derives the probe's measurements rather than restating them:
 cell A is a real ``Agent`` tick with a 25 ms ``deliberate()``, cell B a real
@@ -86,7 +96,11 @@ _RATE_LIMIT_TOKENS = re.compile(
 )
 
 OPEN_ITEMS = (
-    "DEP-076 two EmergencyStop classes — a reflex kill escapes Agent.run",
+    (
+        "DEP-080 the watchdog's latched stop is never delivered — a cold tick "
+        "misses the 10 ms budget (35.8 ms vs 1.01 ms steady state), so delivery "
+        "needs a policy and a re-arm path"
+    ),
 )
 
 
@@ -239,6 +253,15 @@ async def _loop_async(root: pathlib.Path) -> dict[str, Any]:
     await agent.boot()
     try:
         agent.mode = AgentMode.RUNTIME
+        # cold start: the first tick of a fresh process pays one-time warm-up
+        # and can exceed the 10 ms budget (DEP-080).  Record it, then reset so
+        # the idle tick is measured steady-state — the same split as probe cell A.
+        t_cold = _perf_counter()
+        await agent.tick()
+        cold_ms = (_perf_counter() - t_cold) * 1000.0
+        cold_report = agent.deadline.last_report
+        agent.deadline.reset()
+
         t0 = _perf_counter()
         await agent.tick()
         idle_ms = (_perf_counter() - t0) * 1000.0
@@ -273,6 +296,8 @@ async def _loop_async(root: pathlib.Path) -> dict[str, Any]:
         "tick_period_s": tick_period_s,
         "target_hz": round(1.0 / tick_period_s, 1) if tick_period_s else None,
         "budget_s": budget_s,
+        "cold_first_tick_ms": round(cold_ms, 3),
+        "cold_first_overrun": bool(cold_report.overrun) if cold_report else None,
         "idle_tick_ms": round(idle_ms, 3),
         "idle_report": idle_report.to_dict() if idle_report else None,
         "idle_overrun": bool(idle_report.overrun) if idle_report else None,
@@ -647,6 +672,11 @@ async def _watchdog_tick_async(root: pathlib.Path) -> dict[str, Any]:
             "budget_from_config_ms": w.max_latency_ms,
             "dof_from_urdf": w.dof,
             "latency_ms": round(w.last_latency_ms or 0.0, 2),
+            # DEP-080 boundary: a miss latches the stop but the tick still
+            # plays its command; the stop is not delivered and the mode is not
+            # SAFE_STOP (measured, so the open item clears itself when it lands)
+            "stop_delivered": agent._stop_delivered,
+            "mode_after_tick": str(agent.mode.value),
             "tripped": w.tripped,
             "fires": w.fires,
             "misses": w.misses,
@@ -656,8 +686,41 @@ async def _watchdog_tick_async(root: pathlib.Path) -> dict[str, Any]:
         await agent.shutdown()
 
 
-def _estop() -> dict[str, Any]:
-    """Cell E — two EmergencyStop classes; Agent.run catches only the safety one."""
+async def _estop_run_async(root: pathlib.Path) -> dict[str, Any]:
+    """Governor e-stop during a run: loop exit, one zero command, sticky mode."""
+    from isonome.core.safety import AgentMode
+
+    agent = _make_agent(root)
+    await agent.boot()
+    acts: list[Any] = []
+    agent.soma.act = lambda cmd: acts.append(cmd.commands.detach().clone())  # type: ignore[method-assign]
+    calls: list[int] = []
+    original_tick = agent.tick
+
+    async def counting_tick() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            agent.safety.emergency_stop()
+        await original_tick()
+
+    agent.tick = counting_tick  # type: ignore[method-assign]
+    try:
+        agent.mode = AgentMode.RUNTIME
+        await agent.run(duration_s=0.12)
+    finally:
+        await agent.shutdown()
+    zero_after = [c for c in acts[1:] if float(c.abs().max()) == 0.0]
+    return {
+        "tick_calls": len(calls),
+        "acts_total": len(acts),
+        "zero_commands_after_estop": len(zero_after),
+        "mode_after_run": str(agent.mode.value),
+        "stop_delivered": agent._stop_delivered,
+    }
+
+
+def _estop(root: pathlib.Path) -> dict[str, Any]:
+    """Cell E — one EmergencyStop class; SAFE_STOP exits the loop with a zero."""
     from isonome.core.layers.reflex import EmergencyStop as ReflexEmergencyStop
     from isonome.core.safety import EmergencyStop as SafetyEmergencyStop
 
@@ -668,6 +731,7 @@ def _estop() -> dict[str, Any]:
         "reflex_stop_is_safety_stop": issubclass(
             ReflexEmergencyStop, SafetyEmergencyStop
         ),
+        "safe_stop": asyncio.run(_estop_run_async(root)),
     }
 
 
@@ -694,6 +758,8 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
     periods = loop.get("periods_ms") or []
     flags = loop.get("slow_overrun_flags") or []
     idle = loop.get("idle_report") or {}
+    estop = measured.get("estop") or {}
+    estop_run = estop.get("safe_stop") or {}
     return {
         "watchdog_is_armed_by_the_tick": bool(
             static.get("watchdog_callers") == [AGENT_MODULE]
@@ -721,6 +787,20 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
             and watchdog.get("stop_command") == [0.0] * DOF
             and watchdog.get("emergency_stop_idempotent") is True
             and watchdog.get("emergency_stop_returned") == "MotorCommand"
+        ),
+        "estop_is_one_class": bool(
+            estop.get("same_class") is True
+            and estop.get("reflex_stop_is_safety_stop") is True
+            and estop.get("reflex_stop_module") == estop.get("safety_stop_module")
+            and estop.get("reflex_stop_module") == "isonome.core.safety"
+            and static.get("run_catches_safety_estop") is True
+        ),
+        "estop_stops_the_loop_with_one_zero": bool(
+            estop_run.get("tick_calls") == 2
+            and estop_run.get("acts_total") == 2
+            and estop_run.get("zero_commands_after_estop") == 1
+            and estop_run.get("mode_after_run") == "safe_stop"
+            and estop_run.get("stop_delivered") is True
         ),
         "budget_is_declared_and_read": bool(
             static.get("deadline_module_present")
@@ -807,7 +887,7 @@ def pytest_approx(value: Any) -> float | None:
 def _flags(
     static: dict[str, Any], measured: dict[str, Any], contract: dict[str, bool]
 ) -> dict[str, bool]:
-    estop = measured.get("estop", {})
+    wd_tick = (measured.get("watchdog") or {}).get("agent_tick") or {}
     return {
         # defect present = the two fixed items regressed
         "dep072": not (
@@ -827,9 +907,15 @@ def _flags(
             contract.get("watchdog_is_armed_by_the_tick")
             and contract.get("watchdog_miss_fires_once_with_a_zero_stop")
         ),
-        "dep076": bool(
-            not estop.get("same_class") and static.get("run_catches_safety_estop")
+        "dep076": not (
+            contract.get("estop_is_one_class")
+            and contract.get("estop_stops_the_loop_with_one_zero")
         ),
+        # DEP-080 is open while a missed deadline only latches the stop: the
+        # tick still plays its command (measured).  It closes itself when the
+        # delivery lands and the mode becomes safe_stop.
+        "dep080": not bool(wd_tick.get("stop_delivered"))
+        and wd_tick.get("mode_after_tick") == "runtime",
         "report_is_read_only": bool(contract.get("report_is_read_only")),
     }
 
@@ -876,7 +962,7 @@ def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
                 **_watchdog(),
                 "agent_tick": asyncio.run(_watchdog_tick_async(root_path)),
             },
-            "estop": _estop(),
+            "estop": _estop(root_path),
         }
         measured["rate_limit"]["velocity_limit_tokens"] = [
             p
@@ -901,7 +987,7 @@ def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
     held = sum(1 for v in contract.values() if v)
     open_items = [
         item
-        for dep, item in zip(("dep076",), OPEN_ITEMS, strict=True)
+        for dep, item in zip(("dep080",), OPEN_ITEMS, strict=True)
         if flags.get(dep)
     ]
     return {

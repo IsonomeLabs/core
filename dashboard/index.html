@@ -2750,7 +2750,7 @@
       <span title="DEP-074: JointLimits.max_velocity * dt bounds the per-tick delta — legacy arm vs bounded arm">RATE: <strong id="rd-rate">--</strong></span>
       <span title="DEP-074: a command whose dof differs from the limits is refused, not returned unclamped">DOF: <strong id="rd-dof">--</strong></span>
       <span title="DEP-075 (fixed, iteration-077): probe cell D — Agent.tick arms the watchdog around reflex.process against the 10 ms budget; a miss fires once with a zero stop command">WATCHDOG: <strong id="rd-watchdog">--</strong></span>
-      <span title="DEP-076 (open): probe cell E — the two EmergencyStop classes, and which one Agent.run catches">ESTOP: <strong id="rd-estop">--</strong></span>
+      <span title="DEP-076 (fixed, iteration-078): probe cell E — one EmergencyStop class; SAFE_STOP exits the loop with one zero command and keeps its mode through shutdown">ESTOP: <strong id="rd-estop">--</strong></span>
       <span title="the live agent's own deadline counters — the dashboard demo uses IsonomeAgent, which has no reflex loop">LIVE: <strong id="rd-live">--</strong></span>
       <span title="contract statements held / total">CONTRACT: <strong id="rd-contract">--</strong></span>
     </div>
@@ -7082,11 +7082,13 @@ function renderReflexDeadline(state) {
       " \u00b7 stop " + String(wdTick.stop_command_len) + "\u00d7zero \u00b7 healthy fires " +
       String((wd.healthy || {}).fires) + " \u00b7 emergency_stop() \u2192 " +
       String(wd.emergency_stop_returned) + " \u00b7 " + String(wdCallers.length) + " callers");
-  put("rd-estop", "reflex " + String(est.reflex_stop_module) + " vs safety " +
-      String(est.safety_stop_module) + " \u00b7 same class " + String(est.same_class) +
-      " \u00b7 reflex is a safety stop " + String(est.reflex_stop_is_safety_stop) +
-      " \u00b7 run() catches the safety class " +
-      String(!!s.run_catches_safety_estop));
+  const estopRun = est.safe_stop || {};
+  put("rd-estop", "one class " + String(est.same_class) + " \u00b7 module " +
+      String(est.safety_stop_module) + " \u00b7 run() catches it " +
+      String(!!s.run_catches_safety_estop) + " \u00b7 ticks " +
+      String(estopRun.tick_calls) + " \u00b7 zero commands after the stop " +
+      String(estopRun.zero_commands_after_estop) + " \u00b7 mode after run " +
+      String(estopRun.mode_after_run));
   put("rd-live", live
       ? "tick " + String(live.tick) + " \u00b7 overrun_count " + String(live.overrun_count) +
         " \u00b7 max_work_s " + String(live.max_work_s) + " \u00b7 budget_s " + String(live.budget_s)
@@ -7101,7 +7103,8 @@ function renderReflexDeadline(state) {
     chip(!!flags.dep073, "DEP-073", "CHUNK CURSOR \u2014 ONE COMMAND PER TICK") +
     chip(!!flags.dep074, "DEP-074", "RATE BOUND \u2014 max_velocity PER TICK, DOF REFUSED") +
     chip(!!flags.dep075, "DEP-075", "WATCHDOG UNARMED \u2014 NO CALLER") +
-    chip(!!flags.dep076, "DEP-076", "TWO ESTOP CLASSES \u2014 KILL ESCAPES run()") +
+    chip(!!flags.dep076, "DEP-076", "ONE ESTOP CLASS \u2014 LOOP EXITS, ZERO SENT, MODE KEPT") +
+    chip(!!flags.dep080, "DEP-080", "LATCHED STOP NOT DELIVERED \u2014 A MISS STILL PLAYS ITS COMMAND") +
     '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
     String(openItems.length) + " OPEN FOLLOW-UPS" + (openItems.length ? ": " +
     escapeHtml(openItems.join(" \u00b7 ")) : "") + "</span>";
@@ -7139,7 +7142,9 @@ function renderReflexDeadline(state) {
     watchdog_is_armed_by_the_tick: "WATCHDOG \u00b7 Agent.tick arms it around reflex.process with the 10 ms config budget and the 7-joint URDF dof; a 20 ms reflex work trips it once",
     watchdog_miss_fires_once_with_a_zero_stop: "WATCHDOG STOP \u00b7 a healthy check is quiet; the first miss fires once (fires 1, misses 1), a second check does not re-fire, and emergency_stop() latches a zero MotorCommand",
     rate_bound_clamps_the_delta: "RATE \u00b7 JointLimits.max_velocity * dt bounds the per-tick delta; legacy arm unchanged (delta 2.0, was_clamped false); bounded step clamps with reason rate and keeps the previous command",
-    dof_mismatch_is_refused: "DOF \u00b7 a 4-dof command against 2-wide limits raises DofMismatchError instead of returning 5.0 unclamped; per-joint bound; rate+position both bind; a bound without dt is refused"
+    dof_mismatch_is_refused: "DOF \u00b7 a 4-dof command against 2-wide limits raises DofMismatchError instead of returning 5.0 unclamped; per-joint bound; rate+position both bind; a bound without dt is refused",
+    estop_is_one_class: "ESTOP CLASS \u00b7 one EmergencyStop in isonome.core.safety; reflex.py re-exports it and Agent.run catches it",
+    estop_stops_the_loop_with_one_zero: "ESTOP STOP \u00b7 SAFE_STOP exits run() after the current tick (2 ticks), one zero command reaches the body, stop latched, mode stays safe_stop through shutdown"
   };
   const keys = Object.keys(contract);
   cthead.innerHTML = "<tr>" +
@@ -7188,9 +7193,12 @@ function renderReflexDeadline(state) {
     "Cell D: ReflexWatchdog now lives in isonome.core.safety and Agent.tick arms it around reflex.process " +
     "with the 10 ms config budget \u2014 the measured quantity is a latency (one tick's reflex work), a healthy " +
     "check is quiet, and the first miss fires once and latches a zero MotorCommand of the URDF dof " +
-    "(DEP-075 fixed, iteration-077; delivering the stop is the e-stop path). " +
-    "Cell E is the one still-open item, rendered from the probe's own readings: ESTOP two EmergencyStop " +
-    "classes, run() catches only the safety one. " +
+    "(DEP-075 fixed, iteration-077). " +
+    "Cell E: one EmergencyStop class \\u2014 SAFE_STOP exits the loop after the current tick, the body receives " +
+    "exactly one zero command, the mode survives shutdown, and a reflex.kill() is caught by run() instead of " +
+    "escaping it (DEP-076 fixed, iteration-078). A missed deadline still only latches the stop and the tick " +
+    "plays its command: the delivery policy is DEP-080 (a cold first tick measures 35.8 ms against the 10 ms " +
+    "budget, 1.01 ms steady state). " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
