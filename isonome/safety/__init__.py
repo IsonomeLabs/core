@@ -6,8 +6,7 @@ from __future__ import annotations
 
 import warnings
 
-from isonome.core.safety import AgentMode, EmergencyStop, SafetyGovernor
-from isonome.safety.reflex_watchdog import ReflexWatchdog
+from isonome.core.safety import AgentMode, EmergencyStop, ReflexWatchdog, SafetyGovernor
 from isonome.safety.sandbox import LLMSandbox
 
 # Backward compatibility: RobotState maps to AgentMode

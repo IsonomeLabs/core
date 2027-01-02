@@ -22,11 +22,11 @@ Five cells, all read-only:
   (1 unit/s at 100 Hz → 0.01 per tick, ``was_clamped True``, reason ``rate``)
   and a dof mismatch now raises ``DofMismatchError`` instead of returning the
   command unclamped (DEP-074, fixed — the default path stays stateless);
-* D — watchdog: ``ReflexWatchdog`` has no caller, its ``check()`` measures the
-  interval since ``record_tick()`` (a period, not a latency), and its
-  ``emergency_stop()`` raises ``ValidationError`` because ``MotorCommand``
-  has no ``emergency_stop`` field.  ``ReflexConfig.max_latency_ms`` now has
-  one reader — the deadline monitor in ``isonome/core/reflex_deadline.py``;
+* D — watchdog: ``ReflexWatchdog`` now lives in ``isonome.core.safety`` and is
+  armed by ``Agent.tick`` around ``reflex.process`` with the budget from
+  ``ReflexConfig.max_latency_ms``; the measured quantity is a latency (elapsed
+  reflex work), a miss fires once and latches a zero ``MotorCommand`` (DEP-075,
+  fixed — delivering the stop is DEP-076);
 * E — e-stop: ``isonome.core.layers.reflex.EmergencyStop`` is a different
   class from ``isonome.core.safety.EmergencyStop``, and ``Agent.run`` catches
   only the latter — a reflex kill propagates out of the loop.
@@ -59,7 +59,7 @@ from isonome.core.state import (
     JointLimits,
     MotorCommand,
 )
-from isonome.safety.reflex_watchdog import ReflexWatchdog
+from isonome.core.safety import ReflexWatchdog
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 URDF = REPO / "examples" / "robot_arm.urdf"
@@ -536,8 +536,36 @@ def rate_limit_cell() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# cell D — the watchdog: no reader, no caller, interval is not latency
+# cell D — the watchdog: armed by the tick, a latency, a working stop
 # ---------------------------------------------------------------------------
+
+
+async def _watchdog_tick_async() -> dict[str, Any]:
+    """One agent tick whose reflex work takes 20 ms (over the 10 ms budget)."""
+    agent = _make_agent()
+    await agent.boot()
+    agent.mode = AgentMode.RUNTIME
+    original = agent.reflex.process
+
+    def slow_process(chunk: Any) -> Any:
+        time.sleep(0.020)
+        return original(chunk)
+
+    agent.reflex.process = slow_process  # type: ignore[method-assign]
+    await agent.tick()
+    watchdog = agent.reflex_watchdog
+    stop = watchdog.stop_command
+    out = {
+        "budget_from_config_ms": watchdog.max_latency_ms,
+        "dof_from_urdf": watchdog.dof,
+        "latency_ms": round(watchdog.last_latency_ms or 0.0, 2),
+        "tripped": watchdog.tripped,
+        "fires": watchdog.fires,
+        "misses": watchdog.misses,
+        "stop_command": stop.command.tolist() if stop is not None else None,
+    }
+    await agent.shutdown()
+    return out
 
 
 def watchdog_cell() -> dict[str, Any]:
@@ -549,32 +577,57 @@ def watchdog_cell() -> dict[str, Any]:
         for p in _source_hits(r"ReflexWatchdog|reflex_watchdog")
         if p
         not in {
+            "isonome/core/safety.py",
             "isonome/safety/reflex_watchdog.py",
             "isonome/safety/__init__.py",
         }
     ]
-    watchdog = ReflexWatchdog(max_latency_ms=MAX_LATENCY_MS)
-    watchdog.record_tick()
-    immediate = watchdog.check()
+    # a healthy tick: armed and checked inside the budget -> quiet, no stop
+    healthy = ReflexWatchdog(max_latency_ms=MAX_LATENCY_MS, dof=2)
+    healthy.record_tick()
+    immediate = healthy.check()
+    healthy_state = {
+        "tripped": healthy.tripped,
+        "fires": healthy.fires,
+        "misses": healthy.misses,
+        "stop_command": healthy.stop_command,
+        "latency_ms": round(healthy.last_latency_ms or 0.0, 3),
+    }
+    # a slow tick: 20 ms of reflex work against a 10 ms budget
+    watchdog = ReflexWatchdog(max_latency_ms=MAX_LATENCY_MS, dof=2)
     watchdog.record_tick()
     time.sleep(0.020)
     after_20ms = watchdog.check()
-    error = ""
-    emergency = None
-    try:
-        emergency = watchdog.emergency_stop()
-    except Exception as exc:  # noqa: BLE001 - the failure is the measurement
-        error = f"{type(exc).__name__}: {str(exc).splitlines()[0]}"
+    latency = watchdog.last_latency_ms
+    fire_once = {
+        "fires": watchdog.fires,
+        "misses": watchdog.misses,
+        "tripped": watchdog.tripped,
+    }
+    second = watchdog.check()
+    after_second = {"fires": watchdog.fires, "misses": watchdog.misses}
+    emergency = watchdog.emergency_stop()
+    again = watchdog.emergency_stop()
     return {
         "config_max_latency_ms": MAX_LATENCY_MS,
         "config_readers": readers,
         "watchdog_callers": callers,
+        "watchdog_module": ReflexWatchdog.__module__,
         "check_immediately_after_record": immediate,
         "check_after_20ms_interval": after_20ms,
-        "measured_quantity": "time since last record_tick (a period, not a latency)",
-        "emergency_stop_returned": type(emergency).__name__ if emergency else None,
-        "emergency_stop_error": error,
+        "measured_quantity": (
+            "elapsed reflex work between record_tick() and check() (a latency)"
+        ),
+        "healthy": healthy_state,
+        "latency_after_20ms_ms": round(latency or 0.0, 2),
+        "fire_once": fire_once,
+        "second_check": {"healthy": second, **after_second},
+        "emergency_stop_returned": type(emergency).__name__,
+        "emergency_stop_error": "",
+        "emergency_stop_idempotent": emergency is again,
+        "stop_command": emergency.command.tolist(),
         "is_emergency_after_failed_estop": watchdog.is_emergency,
+        "agent_tick": asyncio.run(_watchdog_tick_async()),
     }
 
 

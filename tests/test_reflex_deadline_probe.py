@@ -16,9 +16,10 @@ These tests pin:
   with ``was_clamped False``); ``JointLimits.max_velocity`` adds a stateful
   per-tick delta bound and a dof mismatch now raises ``DofMismatchError``
   (DEP-074);
-* the watchdog: config field 10 ms has no reader outside its own constructor,
-  ``ReflexWatchdog`` has no caller, ``check()`` measures an interval (period),
-  and ``emergency_stop()`` raises ``ValidationError``;
+* the watchdog: the class lives in ``isonome.core.safety``, ``Agent.tick``
+  arms it around ``reflex.process`` against the 10 ms budget, the measured
+  quantity is a latency, a healthy check is quiet, and a 20 ms reflex work
+  fires once with a valid zero ``MotorCommand`` (DEP-075);
 * e-stop: ``reflex.EmergencyStop`` is a different class from
   ``safety.EmergencyStop`` and ``Agent.run`` catches only the latter.
 """
@@ -330,25 +331,58 @@ class TestWatchdog:
     def test_config_declares_10ms(self, watchdog: dict) -> None:
         assert watchdog["config_max_latency_ms"] == 10.0
 
-    def test_the_budget_has_one_new_reader(self, watchdog: dict) -> None:
-        # DEP-072 (resolved): ReflexDeadlineMonitor reads max_latency_ms as its
-        # budget; the watchdog itself still has no caller.
+    def test_the_budget_has_three_readers(self, watchdog: dict) -> None:
+        # DEP-072: ReflexDeadlineMonitor reads max_latency_ms as its budget.
+        # DEP-075: the watchdog's own default and Agent.tick's constructor call.
         assert watchdog["config_readers"] == [
+            "isonome/core/agent.py",
             "isonome/core/reflex_deadline.py",
-            "isonome/safety/reflex_watchdog.py",
+            "isonome/core/safety.py",
         ]
 
-    def test_watchdog_has_no_caller(self, watchdog: dict) -> None:
-        assert watchdog["watchdog_callers"] == []
+    def test_the_tick_arms_the_watchdog(self, watchdog: dict) -> None:
+        assert watchdog["watchdog_callers"] == ["isonome/core/agent.py"]
 
-    def test_check_measures_an_interval_not_a_latency(self, watchdog: dict) -> None:
+    def test_class_lives_in_core_safety(self, watchdog: dict) -> None:
+        assert watchdog["watchdog_module"] == "isonome.core.safety"
+
+    def test_check_measures_a_latency(self, watchdog: dict) -> None:
         assert watchdog["check_immediately_after_record"] is True
         assert watchdog["check_after_20ms_interval"] is False
+        assert "latency" in watchdog["measured_quantity"]
+        assert watchdog["latency_after_20ms_ms"] == pytest.approx(20.0, abs=5.0)
 
-    def test_emergency_stop_raises_validation_error(self, watchdog: dict) -> None:
-        assert watchdog["emergency_stop_returned"] is None
-        assert watchdog["emergency_stop_error"].startswith("ValidationError")
+    def test_a_healthy_check_is_quiet(self, watchdog: dict) -> None:
+        healthy = watchdog["healthy"]
+        assert healthy["tripped"] is False
+        assert healthy["fires"] == 0
+        assert healthy["misses"] == 0
+        assert healthy["stop_command"] is None
+        assert healthy["latency_ms"] < 10.0
+
+    def test_first_miss_fires_exactly_once(self, watchdog: dict) -> None:
+        assert watchdog["fire_once"] == {"fires": 1, "misses": 1, "tripped": True}
+        second = watchdog["second_check"]
+        assert second["healthy"] is False
+        assert second["fires"] == 1  # the same overrun does not fire again
+        assert second["misses"] == 2
+
+    def test_emergency_stop_returns_a_zero_motor_command(self, watchdog: dict) -> None:
+        assert watchdog["emergency_stop_returned"] == "MotorCommand"
+        assert watchdog["emergency_stop_error"] == ""
+        assert watchdog["emergency_stop_idempotent"] is True
+        assert watchdog["stop_command"] == [0.0, 0.0]
         assert watchdog["is_emergency_after_failed_estop"] is True
+
+    def test_the_agent_tick_is_armed(self, watchdog: dict) -> None:
+        tick = watchdog["agent_tick"]
+        assert tick["budget_from_config_ms"] == 10.0
+        assert tick["dof_from_urdf"] == 7
+        assert tick["latency_ms"] > 10.0
+        assert tick["tripped"] is True
+        assert tick["fires"] == 1
+        assert tick["misses"] == 1
+        assert tick["stop_command"] == [0.0] * 7
 
     def test_motor_command_has_no_emergency_stop_field(self) -> None:
         from isonome.core.state import MotorCommand
@@ -356,8 +390,12 @@ class TestWatchdog:
         assert "emergency_stop" not in MotorCommand.model_fields
 
     def test_watchdog_is_exported_from_the_deprecated_shim(self) -> None:
-        from isonome.safety import ReflexWatchdog
-        from isonome.safety.reflex_watchdog import ReflexWatchdog as Direct
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from isonome.safety import ReflexWatchdog
+            from isonome.safety.reflex_watchdog import ReflexWatchdog as Direct
 
         assert ReflexWatchdog is Direct
 

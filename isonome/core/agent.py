@@ -20,7 +20,7 @@ from isonome.bridge.factory import build_body_bridge
 from isonome.core.chunk_cursor import ChunkCursor
 from isonome.core.config import AppConfig
 from isonome.core.reflex_deadline import ReflexDeadlineMonitor
-from isonome.core.safety import AgentMode, EmergencyStop, SafetyGovernor
+from isonome.core.safety import AgentMode, EmergencyStop, ReflexWatchdog, SafetyGovernor
 from isonome.core.state import (
     CanonicalActionChunk,
     CorrectedMotorCommand,
@@ -111,6 +111,16 @@ class Agent:
         # per tick; a new chunk is interpolated only when the cursor is empty.
         self.chunk_cursor = ChunkCursor()
 
+        # Deadline watchdog (DEP-075) — armed around the reflex work in tick()
+        # with the declared latency budget; a miss latches a zero stop command.
+        # The body width is only known once a URDF is parsed; without one the
+        # watchdog still measures, but cannot build the stop.
+        mapper = getattr(self.soma, "naive_mapper", None)
+        self.reflex_watchdog = ReflexWatchdog(
+            max_latency_ms=config.reflex.max_latency_ms,
+            dof=getattr(mapper, "joint_count", None),
+        )
+
     @property
     def mode(self) -> AgentMode:
         return self._mode
@@ -186,7 +196,21 @@ class Agent:
             #    executes exactly one command from it.
             safe_commands: list = []
             if self.chunk_cursor.exhausted:
+                # Armed deadline (DEP-075): record the start of the reflex work
+                # and check the end against ReflexConfig.max_latency_ms.  A miss
+                # latches a zero stop command on the watchdog; delivering it is
+                # the e-stop path (DEP-076), so this tick only records the miss.
+                self.reflex_watchdog.record_tick()
                 safe_commands = self.reflex.process(corrected_chunk)
+                if not self.reflex_watchdog.check():
+                    self._logger.critical(
+                        "tick_reflex_over_budget",
+                        extra={
+                            "latency_ms": self.reflex_watchdog.last_latency_ms,
+                            "budget_ms": self.reflex_watchdog.max_latency_ms,
+                            "stop_command": self.reflex_watchdog.stop_command is not None,
+                        },
+                    )
 
             # 6. Execute one command from the chunk cursor
             await self._async_act(safe_commands)
