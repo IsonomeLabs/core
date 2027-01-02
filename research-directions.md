@@ -367,9 +367,12 @@ No open directions remain.
 
 ### 15. Does the Reflex Path Have a Deadline? — 2027-01-02
 - **Findings**: research/reflex-deadline.md
-- **Probe**: examples/reflex_deadline_probe.py (5 cells A–E, read-only, ~1.8 s) · 34 tests
+- **Probe**: examples/reflex_deadline_probe.py (5 cells A–E, read-only, ~2.3 s) · 38 tests
 - **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
 - **Registers**: DEP-072, DEP-073, DEP-074, DEP-075, DEP-076
+- **Resolved so far**: DEP-072 (iteration-074 — read-only `ReflexDeadlineMonitor`
+  in `isonome/core/reflex_deadline.py`; budget from `max_latency_ms`, `overrun`
+  on `work_s > budget_s`; `Agent.tick` begin/end, `Agent.run` unchanged)
 - **Summary**: `Agent.run` is `await tick(); await sleep(tick_period)` — the period
   is `work + 0.01 s`, so a 25 ms policy call turns the 100 Hz reflex loop into
   **23.5–25.1 Hz** (work 26.4–33.7 ms, period 37.4–47.6 ms, slip ~30 ms) and no
