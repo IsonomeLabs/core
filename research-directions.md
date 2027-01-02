@@ -35,14 +35,12 @@ with findings written to /root/isonome-framework/research/<slug>.md.
 13. ~~Two retention regimes in the calibrator~~ — researched 2027-01-01, see
     Completed Research entry 13 below (DEP-060, DEP-061).
 
-14. **Who owns a cached certification once it is stale?** — direction 12
-    established there is no link between the pipeline's cache and the loop's
-    calibrator (DEP-056). A write-once revision (R1) and an `age_s` field (R5)
-    are prerequisites, but the open question is institutional: on disagreement
-    between a snapshot's `success_rate` and the calibrator's measured accuracy,
-    does the framework refresh (re-run calibration), pin (refuse to promote
-    until reviewed), or only report? Needs a decision, not a probe; a direction
-    only if a monitor (anytime-valid, per Farran 2026) is built first.
+14. ~~Who owns a cached certification once it is stale?~~ — researched 2027-01-02,
+    see Completed Research entry 14 below (DEP-069, DEP-070, DEP-071). The
+    gate this direction set — "only if a monitor is built first" — is met by
+    the probe's mixture e-process.
+
+No open directions remain.
 
 ## Completed Research (continued)
 
@@ -319,6 +317,47 @@ with findings written to /root/isonome-framework/research/<slug>.md.
   guard on `n_eff`), P2 (mean-confidence estimator, thresholds re-derived),
   P3 (CUSUM/e-process alarm), P4 (shared retention-policy object with Mneme,
   DEP-014). 15 sources.
+
+### 14. Who Owns a Cached Certification Once It Is Stale? — 2027-01-02
+- **Findings**: research/stale-certification-ownership.md
+- **Probe**: examples/stale_cert_probe.py (4 cells A–D, read-only, ~6 s) · 30 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Registers**: DEP-069, DEP-070, DEP-071
+- **Summary**: The answer is an ownership split, not a choice among the three
+  options: the **issuer** (`CalibrationPipeline` / `calibrate`, the only writer —
+  2 put sites, both outside the loop, 1.38 s per refresh, 0 loop modules import the
+  cache) owns the claim and its expiry; the **verifier** owns the refusal, and
+  pinning needs no write authority because it is a predicate computed at the read
+  path (`age_s > max_age or E_t >= 1/alpha`); **refresh** is the issuer's alone —
+  a reader that re-ran calibration would re-issue the certification it is checking.
+  Today **none of the three exists**: the claim (`manifest`) carries a point
+  estimate and a boolean with no `episodes`/`successes`/`threshold` (those live in
+  the unread `sim_metrics.validation`), no field can hold an owner/pin/expiry
+  (`owner_field_matches []`), `get()` has no `now`/`max_age`, `cache lookup` has no
+  `--max-age`/`--json` and prints evidence but not age (though `meta.created_at`
+  exists), and its only refusal is "uncertified" — a statement about the past. The
+  direction's gate ("only if a monitor is built first") is met by a mixture
+  e-process over the claim's own outcome stream: `H0: p >= p0` vs alternatives
+  (0.40..0.97), threshold `1/α = 20`, Ville bound. Measured: null ever-alarm
+  **0.025** (p0=0.994) and **0.028** (p0=0.99) at α=0.05 over 1000×2000 streams,
+  against **0.415** for a one-sided z-test at 0.05 re-run every outcome (the trap
+  Farran 2026 names) and a 200-outcome window comparator that cannot alarm before
+  its window and misses 0.97 drift 37% of the time. Median detection delay at
+  0.97/0.95/0.90/0.85/0.70 = **129/68/15/10/4** outcomes for the point claim
+  (p0=0.994) and **274/72/24/11/5** for the certifier contract (p0=0.99) — the
+  point test alarms on an agent the framework would still certify, so the monitor
+  must test the threshold, not the point estimate. On the direction-12 stream (400
+  outcomes at 0.70) the snapshot still says 0.994 certified, revision 1, 0 bytes
+  changed, gap 0.294, `log10 e = 160.5` — nothing in the framework joins the two
+  (`modules_importing_both_count 0`). Proposes read-only `CertificationMonitor` +
+  `StaleCertificationReport`, rules R1–R8 (claim-threshold-only test, read-path
+  pin, issuer-only refresh with a cost rule, age as backstop, undecidable is an
+  output), roadmap P0–P3; cross-domain from PKI (issuer revokes, verifier checks,
+  short-lived certs), TUF (`EXPIRES`, "clients MUST NOT trust an expired file"),
+  FDA PCCP / EU AI Act (provider vs deployer change control), MLflow registry
+  (`last_review_date`). 22 sources.
+
+---
 
 ## How To Use
 The cron job reads this file, picks the next un-researched topic, does deep
