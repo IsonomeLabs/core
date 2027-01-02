@@ -89,9 +89,33 @@ class TestLoop:
         assert loop["effective_hz"] > 15.0
         assert loop["slip_ms_over_period"] > 10.0
 
-    def test_no_deadline_counter_exists(self, loop: dict) -> None:
-        assert loop["deadline_counters_on_agent"] == []
+    def test_deadline_counter_exists(self, loop: dict) -> None:
+        assert loop["deadline_counters_on_agent"] == ["deadline"]
         assert loop["deadline_counters_on_reflex"] == []
+
+    def test_report_flags_every_slow_tick_as_overrun(self, loop: dict) -> None:
+        assert loop["budget_s"] == pytest.approx(0.01)
+        assert loop["slow_ticks"] == 5
+        assert loop["slow_overrun_flags"] == [True] * 5
+        assert loop["slow_overrun_count"] == 5
+        assert loop["overrun_count"] == 5
+        assert loop["max_work_s"] >= 0.025
+
+    def test_idle_tick_is_not_an_overrun(self, loop: dict) -> None:
+        assert loop["idle_overrun"] is False
+        idle = loop["idle_report"]
+        assert idle["overrun"] is False
+        assert idle["period_s"] is None  # first tick has no previous start
+        assert idle["budget_s"] == pytest.approx(0.01)
+        assert idle["work_s"] < 0.01
+
+    def test_summary_reads_the_counters(self, loop: dict) -> None:
+        summary = loop["summary"]
+        assert summary["ticks"] == 6
+        assert summary["overrun_count"] == 5
+        assert summary["overrun_fraction"] == pytest.approx(5 / 6)
+        assert summary["budget_s"] == pytest.approx(0.01)
+        assert summary["effective_hz"] == pytest.approx(1.0 / summary["mean_period_s"])
 
     def test_agent_run_sleeps_after_every_tick(self) -> None:
         from isonome.core.agent import Agent
@@ -99,9 +123,18 @@ class TestLoop:
         src = inspect.getsource(Agent.run)
         assert "await self.tick()" in src
         assert "await asyncio.sleep(self.reflex.tick_period)" in src
-        # the sleep is unconditional: run() has no deadline/overrun accounting
+        # the schedule is unchanged: run() still has no deadline arithmetic,
+        # the report is recorded inside tick()
         for token in ("deadline", "overrun", "slip"):
             assert token not in src
+
+    def test_tick_records_the_deadline_report(self) -> None:
+        from isonome.core.agent import Agent
+
+        src = inspect.getsource(Agent.tick)
+        assert "self.deadline.begin()" in src
+        assert "self.deadline.end()" in src
+        assert src.index("self.deadline.begin()") < src.index("self.deadline.end()")
 
 
 # ---------------------------------------------------------------------------
@@ -201,8 +234,13 @@ class TestWatchdog:
     def test_config_declares_10ms(self, watchdog: dict) -> None:
         assert watchdog["config_max_latency_ms"] == 10.0
 
-    def test_only_the_watchdog_itself_mentions_the_field(self, watchdog: dict) -> None:
-        assert watchdog["config_readers"] == ["isonome/safety/reflex_watchdog.py"]
+    def test_the_budget_has_one_new_reader(self, watchdog: dict) -> None:
+        # DEP-072 (resolved): ReflexDeadlineMonitor reads max_latency_ms as its
+        # budget; the watchdog itself still has no caller.
+        assert watchdog["config_readers"] == [
+            "isonome/core/reflex_deadline.py",
+            "isonome/safety/reflex_watchdog.py",
+        ]
 
     def test_watchdog_has_no_caller(self, watchdog: dict) -> None:
         assert watchdog["watchdog_callers"] == []

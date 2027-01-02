@@ -9,17 +9,19 @@ Five cells, all read-only:
 
 * A — loop: the ``Agent.run`` loop is ``await tick(); await sleep(tick_period)``,
   so the period is work + sleep.  Measured with a 25 ms JEPA: the 100 Hz
-  reflex tick runs at ~25 Hz and nothing counts the slip;
+  reflex tick runs at ~25 Hz; the read-only ``ReflexDeadlineMonitor`` now
+  records each tick's work against ``ReflexConfig.max_latency_ms`` and flags
+  every slow tick as an overrun (DEP-072, fixed — the schedule is unchanged);
 * B — interpolation: a 5-waypoint chunk at 1 Hz policy / 100 Hz control emits
   400 commands (not 500), never reaches the last waypoint, duplicates the
   boundary, and the agent executes exactly one of them per tick;
 * C — rate limit: ``SafetyEnforcer`` clamps position only — two consecutive
   control steps may jump the whole range (−1 → +1) with ``was_clamped False``;
-* D — watchdog: ``ReflexConfig.max_latency_ms`` (10 ms) has no reader,
-  ``ReflexWatchdog`` has no caller, its ``check()`` measures the interval
-  since ``record_tick()`` (a period, not a latency), and its
+* D — watchdog: ``ReflexWatchdog`` has no caller, its ``check()`` measures the
+  interval since ``record_tick()`` (a period, not a latency), and its
   ``emergency_stop()`` raises ``ValidationError`` because ``MotorCommand``
-  has no ``emergency_stop`` field;
+  has no ``emergency_stop`` field.  ``ReflexConfig.max_latency_ms`` now has
+  one reader — the deadline monitor in ``isonome/core/reflex_deadline.py``;
 * E — e-stop: ``isonome.core.layers.reflex.EmergencyStop`` is a different
   class from ``isonome.core.safety.EmergencyStop``, and ``Agent.run`` catches
   only the latter — a reflex kill propagates out of the loop.
@@ -97,7 +99,7 @@ def _source_hits(pattern: str, subdir: str = "isonome") -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# cell A — the loop: period = work + sleep, no deadline accounting
+# cell A — the loop: period = work + sleep; the deadline report counts the slip
 # ---------------------------------------------------------------------------
 
 
@@ -108,6 +110,7 @@ async def _loop_async() -> dict[str, Any]:
     t0 = time.perf_counter()
     await agent.tick()
     idle_ms = (time.perf_counter() - t0) * 1000.0
+    idle_report = agent.deadline.last_report
 
     original = agent.jepa.deliberate
 
@@ -117,15 +120,17 @@ async def _loop_async() -> dict[str, Any]:
 
     agent.jepa.deliberate = slow_deliberate  # type: ignore[method-assign]
 
-    periods: list[float] = []
-    works: list[float] = []
     for _ in range(LOOP_TICKS):
-        start = time.perf_counter()
         await agent.tick()
-        work = time.perf_counter() - start
         await asyncio.sleep(agent.reflex.tick_period)
-        periods.append(time.perf_counter() - start)
-        works.append(work)
+
+    reports = agent.deadline.reports
+    # the idle tick is report 1; the slow ticks are the rest
+    slow_reports = reports[1:]
+    works = [r.work_s for r in slow_reports]
+    # a report's period_s is the start-to-start interval that ended when that
+    # tick began, i.e. the period produced by the previous tick's work
+    periods = [r.period_s for r in slow_reports[1:] if r.period_s is not None]
 
     overrun_attrs = [
         name
@@ -137,6 +142,7 @@ async def _loop_async() -> dict[str, Any]:
         for name in dir(agent.reflex)
         if re.search("deadline|overrun|miss|slip|latency|budget", name)
     ]
+    summary = agent.deadline.summarize()
     await agent.shutdown()
 
     mean_period = sum(periods) / len(periods)
@@ -144,6 +150,8 @@ async def _loop_async() -> dict[str, Any]:
         "tick_period_s": agent.reflex.tick_period,
         "target_hz": round(1.0 / agent.reflex.tick_period, 1),
         "idle_tick_ms": round(idle_ms, 3),
+        "idle_report": idle_report.to_dict() if idle_report else None,
+        "idle_overrun": bool(idle_report.overrun) if idle_report else None,
         "slow_jepa_ms": SLOW_JEPA_S * 1000.0,
         "work_ms": [round(w * 1000.0, 2) for w in works],
         "periods_ms": [round(p * 1000.0, 2) for p in periods],
@@ -154,6 +162,13 @@ async def _loop_async() -> dict[str, Any]:
         ),
         "deadline_counters_on_agent": overrun_attrs,
         "deadline_counters_on_reflex": reflex_overrun_attrs,
+        "budget_s": agent.deadline.budget_s,
+        "slow_ticks": len(slow_reports),
+        "slow_overrun_flags": [r.overrun for r in slow_reports],
+        "slow_overrun_count": sum(1 for r in slow_reports if r.overrun),
+        "overrun_count": agent.deadline.overrun_count,
+        "max_work_s": round(agent.deadline.max_work_s, 4),
+        "summary": summary,
     }
 
 

@@ -220,14 +220,14 @@ class TestInstallClosure:
 class TestOtherSurfaces:
     def test_namespace_counts_match_the_probe(self, sdk):
         ns = sdk["namespace"]
-        assert ns["python_files"] == 109
-        assert ns["public_classes"] == 243
+        assert ns["python_files"] == 110
+        assert ns["public_classes"] == 245
         # 32 = 29 (DEP-058) + the 3 declaration builders in praxis/tools.py;
         # 33 adds validate_tool_args (DEP-068 P2); 34 adds derive_action_risk
         # (DEP-064, orchestrator.py). ToolDispatcher.validate is a method, not
         # a public function.
         assert ns["public_functions"] == 34
-        assert ns["docstring_coverage"] == pytest.approx(0.8773, abs=1e-4)
+        assert ns["docstring_coverage"] == pytest.approx(0.8781, abs=1e-4)
         assert ns["top_level_exports"] == ["SERIALIZATION_SCHEMA_VERSION"]
         assert ns["top_level_has_all"] is False
 
@@ -399,8 +399,8 @@ class TestRender:
 
     def test_namespace_row(self, live_payload):
         out = _render(live_payload)
-        assert out["files"] == "109"
-        assert out["classes"] == "243"
+        assert out["files"] == "110"
+        assert out["classes"] == "245"
         assert out["funcs"] == "34"
         assert out["doc"] == "88%"
         assert out["exports"] == "SERIALIZATION_SCHEMA_VERSION"
