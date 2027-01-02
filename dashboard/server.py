@@ -1542,6 +1542,78 @@ def _calibrator_window_state_for(agent: Any, gate: Any = None) -> dict[str, Any]
     }
 
 
+# ── Tool surface · declaration (DEP-062 / iteration-067) ──
+#
+# The dashboard's read of the tool declaration: seven ToolSpecs, one typed
+# input schema (ToolArgs), annotations, digests, and the `tools/list` view
+# sorted by name.  `dashboard/tool_surface.py` is the static twin of
+# `examples/mcp_surface_probe.py` cell I and an AST read of `praxis/tools.py`
+# plus the two places the declaration has to stop: `Action` (still 12 fields,
+# bare `tool_name: str`) and `execute_batch` (still ONE executor_fn, no
+# handler map).  The panel reports the five open follow-ups as open, not as
+# failures: DEP-062 P0 is the declaration only.
+
+_TOOL_SURFACE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _tool_surface_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static+behavioural twin of the tool-declaration contract."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _TOOL_SURFACE_CACHE:
+        return _TOOL_SURFACE_CACHE[key]
+    try:
+        from dashboard.tool_surface import analyze as analyze_tool_surface
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from tool_surface import analyze as analyze_tool_surface  # type: ignore[no-redef]
+    res = analyze_tool_surface(_PROJECT_ROOT)
+    _TOOL_SURFACE_CACHE[key] = res
+    return res
+
+
+def _tool_surface_live(agent: Any) -> dict[str, Any] | None:
+    """What the live agent's praxis pillar serves from its `tools/list`."""
+    pillar = getattr(agent, "praxis", None)
+    if pillar is None:
+        return None
+    try:
+        rows = pillar.tools_list()
+    except Exception:  # noqa: BLE001
+        return None
+    names = [row.get("name") for row in rows if isinstance(row, dict)]
+    return {
+        "tool_count": len(rows),
+        "names": names,
+        "names_match": sorted(n for n in names if isinstance(n, str))
+        == sorted(
+            (
+                "analyze",
+                "execute",
+                "fetch",
+                "report",
+                "search",
+                "validate",
+                "write",
+            )
+        ),
+        "catalog_size": len(getattr(pillar, "tool_catalog", ()) or ()),
+    }
+
+
+def _tool_surface_state_for(agent: Any) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live read."""
+    static = _tool_surface_state()
+    return {
+        "available": bool(static.get("available")),
+        "static": static,
+        "live": {"praxis": _tool_surface_live(agent)},
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+        "open_items": static.get("open_items", []),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2289,6 +2361,14 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         calibrator_window = None
 
+    # Tool surface declaration (DEP-062 P0 / iteration-067): seven ToolSpecs,
+    # one typed input schema, annotations, digests, tools/list — and the two
+    # places the declaration stops (Action unchanged, one executor_fn).
+    try:
+        tool_surface = _tool_surface_state_for(agent)
+    except Exception:
+        tool_surface = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2489,6 +2569,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "cli_surface": cli_surface,
         "cache_ttl": cache_ttl,
         "calibrator_window": calibrator_window,
+        "tool_surface": tool_surface,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,

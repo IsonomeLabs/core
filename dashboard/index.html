@@ -2589,6 +2589,48 @@
     </div>
     <div class="fleet-note" id="cw-note"></div>
   </div>
+  <!-- Tool surface · declaration (DEP-062 P0 / iteration-067) -->
+  <div class="panel panel-wide" id="ts-panel">
+    <div class="panel-title">TOOL SURFACE &middot; DECLARATION
+      <span class="desc-badge" id="ts-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="ts-summary">
+      <span title="ToolCatalog.tools_list() rows: one per name the planner's _infer_tool can emit">TOOLS: <strong id="ts-count">--</strong></span>
+      <span title="keys of one tools/list row (the wire dict, camelCase inputSchema)">ROW KEYS: <strong id="ts-rowkeys">--</strong></span>
+      <span title="properties of the shared ToolArgs schema, with their JSON types">SCHEMA PROPS: <strong id="ts-props">--</strong></span>
+      <span title="schema.required — the one argument every tool call must carry">REQUIRED: <strong id="ts-required">--</strong></span>
+      <span title="schema.additionalProperties: false means an undeclared argument is rejected by a validator (when one exists)">ADDITIONAL PROPS: <strong id="ts-additional">--</strong></span>
+      <span title="pydantic emits a title per property by default; the canonicalizer removes it (it is prompt tax, not a contract)">SCHEMA TITLE: <strong id="ts-title">--</strong></span>
+      <span title="ToolAnnotations per tool: read_only / destructive / idempotent">ANNOTATIONS: <strong id="ts-annotations">--</strong></span>
+      <span title="sha256 over the canonical wire dict: distinct per spec, stable across a rebuild, equal after from_dict(to_dict())">DIGESTS: <strong id="ts-digests">--</strong></span>
+      <span title="the declared names compared to _infer_tool's own return literals (read from reasoning.py), and whether every name is reachable from a sample plan">VOCABULARY: <strong id="ts-vocab">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="ts-summary2">
+      <span title="the tools/list response envelope (jsonrpc 2.0) in characters, and the same text / 4 as a token estimate">LISTING: <strong id="ts-listing">--</strong></span>
+      <span title="the shared schema serialized compactly: one schema, seven tools">SCHEMA CHARS: <strong id="ts-schemachars">--</strong></span>
+      <span title="estimated tokens / the attention system's token capacity">BUDGET USE: <strong id="ts-budget">--</strong></span>
+      <span title="Action is the runtime request; the declaration is not yet a field on it (DEP-063)">ACTION: <strong id="ts-action">--</strong></span>
+      <span title="identifiers in tools.py that would mean a dispatcher or a validator; and execute_batch's parameters — still ONE executor_fn for every action">DISPATCH: <strong id="ts-dispatch">--</strong></span>
+      <span title="tools.py imports: stdlib + pydantic only, no mcp package">IMPORTS: <strong id="ts-imports">--</strong></span>
+      <span title="the live agent's praxis pillar: rows its tools_list() serves this tick">LIVE PRAXIS: <strong id="ts-live">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="ts-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="ts-warning" style="display:none;"></div>
+    <div class="credit-flags" id="ts-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="ts-table">
+        <thead id="ts-thead"></thead>
+        <tbody id="ts-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="ts-contract-table">
+        <thead id="ts-contract-thead"></thead>
+        <tbody id="ts-contract-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="ts-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3134,6 +3176,7 @@ function render(state) {
   renderCliSurface(state);
   renderCacheTtl(state);
   renderCalibratorWindow(state);
+  renderToolSurface(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -6199,6 +6242,194 @@ function renderCalibratorWindow(state) {
     "126-outcome lifetime delay stays visible beside the 23-outcome windowed one. Live rows read the " +
     "agent's reasoning calibrator (the CALIBRATION gauge) and the gate's own calibrator: in the demo " +
     "agent they are two different objects, so SAME STREAM reads NO.";
+}
+
+function renderToolSurface(state) {
+  const ts = state && state.tool_surface;
+  const badge = document.getElementById("ts-badge");
+  const warn = document.getElementById("ts-warning");
+  const flagsEl = document.getElementById("ts-flags");
+  const note = document.getElementById("ts-note");
+  const thead = document.getElementById("ts-thead");
+  const tbody = document.getElementById("ts-tbody");
+  const cthead = document.getElementById("ts-contract-thead");
+  const ctbody = document.getElementById("ts-contract-tbody");
+  const put = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+  const ids = ["ts-count", "ts-rowkeys", "ts-props", "ts-required", "ts-additional",
+               "ts-title", "ts-annotations", "ts-digests", "ts-vocab", "ts-listing",
+               "ts-schemachars", "ts-budget", "ts-action", "ts-dispatch", "ts-imports",
+               "ts-live", "ts-contract"];
+  const zero = () => ids.forEach((id) => put(id, "--"));
+
+  if (!ts || !ts.available) {
+    badge.textContent = ts ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = ""; tbody.innerHTML = "";
+    cthead.innerHTML = ""; ctbody.innerHTML = "";
+    note.textContent = ts
+      ? "isonome/praxis/tools.py must exist at this root for the declaration panel."
+      : "No tool_surface block in this tick.";
+    return;
+  }
+
+  // the payload shape is {static: <analyze() result>, live, flags, contract}
+  const root = ts.static || {};
+  const s = root.static || {};
+  const meas = root.measured || {};
+  const tools = meas.tools || {};
+  const digest = meas.digest || {};
+  const vocab = meas.vocabulary || {};
+  const listing = meas.listing || {};
+  const action = meas.action || {};
+  const live = ts.live || {};
+  const liveP = live.praxis;
+  const contract = ts.contract || {};
+  const flags = ts.flags || {};
+
+  put("ts-count", (tools.tool_count === undefined ? "--" : tools.tool_count) +
+      (tools.sorted_by_name ? " \u00b7 sorted" : " \u00b7 UNSORTED"));
+  put("ts-rowkeys", (tools.row_keys || []).join(", ") || "--");
+  const props = tools.schema_property_types || {};
+  put("ts-props", Object.keys(props).length
+      ? Object.keys(props).map((k) => k + " " + props[k]).join(" \u00b7 ") : "--");
+  put("ts-required", (tools.schema_required || []).join(", ") || "none");
+  put("ts-additional", tools.schema_additional_properties === undefined ? "--"
+      : String(tools.schema_additional_properties));
+  put("ts-title", tools.schema_has_title ? "PRESENT (prompt tax)" : "absent");
+  put("ts-annotations", (tools.read_only_names || []).length + " read-only \u00b7 " +
+      (tools.mutating_names || []).length + " mutating \u00b7 " +
+      (tools.destructive_names || []).length + " destructive" +
+      ((tools.destructive_names || []).length ? " (" + tools.destructive_names.join(", ") + ")" : ""));
+  put("ts-digests", (digest.distinct ? "distinct" : "COLLIDE") +
+      (digest.stable ? " \u00b7 stable" : " \u00b7 UNSTABLE") +
+      (digest.round_trip ? " \u00b7 round-trip" : " \u00b7 ROUND-TRIP BROKEN") +
+      " (" + (digest.length || 0) + " hex)");
+  put("ts-vocab", (vocab.matches_infer_tool_literals ? "= _infer_tool literals" : "MISMATCH") +
+      (vocab.every_name_reachable ? " \u00b7 7/7 reachable" : " \u00b7 UNREACHABLE NAMES"));
+  put("ts-listing", (listing.payload_chars === undefined ? "--"
+      : listing.payload_chars + " chars \u00b7 " + listing.estimated_tokens + " tokens \u00b7 " +
+        listing.tokens_per_tool + "/tool"));
+  put("ts-schemachars", tools.schema_chars === undefined ? "--" : String(tools.schema_chars));
+  put("ts-budget", listing.utilization === null || listing.utilization === undefined ? "--"
+      : (listing.utilization + " of " + listing.token_capacity + " tokens"));
+  put("ts-action", action.field_count === undefined ? "--"
+      : (action.field_count + " fields \u00b7 schema field " +
+         (action.has_schema_field ? "PRESENT" : "absent") +
+         " \u00b7 tool_name: " + (action.tool_name_is_str ? "str" : "typed")));
+  const ep = s.execute_batch_params || [];
+  put("ts-dispatch", ((s.dispatch_identifiers || []).length) + " dispatch ids \u00b7 " +
+      (s.execute_batch_has_handlers_param ? "HANDLER MAP" : "one executor_fn") +
+      (ep.length ? " (" + ep.join(", ") + ")" : ""));
+  put("ts-imports", (s.imports || []).join(", ") || "--");
+  if (liveP) {
+    put("ts-live", liveP.tool_count + " rows" + (liveP.names_match ? " \u00b7 match" : " \u00b7 MISMATCH"));
+  } else {
+    put("ts-live", "-- (no praxis pillar)");
+  }
+  put("ts-contract", (ts.contract_held || 0) + "/" + (ts.contract_total || 0));
+
+  if (flags.dep062) {
+    badge.textContent = "DECLARATION REGRESSION";
+    badge.className = "desc-badge desc-over";
+  } else {
+    badge.textContent = (ts.contract_held || 0) + "/" + (ts.contract_total || 0) + " HELD" +
+      (flags.p0_only ? " \u00b7 P0 ONLY" : "");
+    badge.className = "desc-badge";
+  }
+
+  const openItems = ts.open_items || [];
+  flagsEl.innerHTML =
+    '<span class="credit-flag ' + (flags.dep062 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep062 ? "" : "CLEAR \u00b7 ") + "DEP-062 \u00b7 SEVEN TOOLS DECLARED</span>" +
+    '<span class="credit-flag ' + (flags.p0_only ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.p0_only ? "OPEN \u00b7 DECLARATION ONLY \u00b7 " + openItems.length + " FOLLOW-UPS" :
+      "CLOSED \u00b7 A DISPATCHER EXISTS") + "</span>";
+
+  thead.innerHTML = "<tr>" +
+    '<th title="declared tool name (DEFAULT_TOOL_NAMES, sorted)">Tool</th>' +
+    '<th title="ToolAnnotations.read_only">read_only</th>' +
+    '<th title="ToolAnnotations.destructive — the catch-all execute is the conservative one">destructive</th>' +
+    '<th title="ToolAnnotations.idempotent">idempotent</th>' +
+    '<th title="first 8 hex of sha256 over the canonical wire dict">digest</th>' +
+    '<th title="required arguments in the shared inputSchema">required</th>' +
+    "</tr>";
+  const anns = tools.annotations_by_tool || {};
+  const pref = digest.prefixes || {};
+  const rowNames = tools.names || Object.keys(anns);
+  if (!rowNames.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="credit-dim">No tool declarations.</td></tr>';
+  } else {
+    tbody.innerHTML = rowNames.map(function(n) {
+      const a = anns[n] || {};
+      const yes = (v) => (v ? "yes" : "\u2014");
+      return "<tr>" +
+        "<td><strong>" + escapeHtml(n) + "</strong></td>" +
+        '<td class="' + (a.read_only ? "credit-ok" : "credit-dim") + '">' + yes(a.read_only) + "</td>" +
+        '<td class="' + (a.destructive ? "credit-bad" : "credit-dim") + '">' + yes(a.destructive) + "</td>" +
+        '<td class="' + (a.idempotent ? "credit-ok" : "credit-dim") + '">' + yes(a.idempotent) + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(pref[n] || "\u2014") + "</td>" +
+        '<td class="credit-dim">' + escapeHtml((tools.schema_required || []).join(", ") || "\u2014") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const labels = {
+    seven_names_declared: "SEVEN NAMES \u00b7 7 rows sorted, equal to _infer_tool's literals, 7/7 reachable, pillar serves 7",
+    row_shape_is_wire_shaped: "ROW SHAPE \u00b7 {name, description, inputSchema, annotations}; 6 typed props, required [target], additionalProperties false, no title",
+    annotations_classify_every_tool: "ANNOTATIONS \u00b7 5 read-only+idempotent, write mutating, execute the only destructive one",
+    digests_stable_and_distinct: "DIGESTS \u00b7 7 distinct sha256, stable across a rebuild, round-trip equal, changes with the description",
+    unknown_tool_is_none: "LOOKUP \u00b7 unknown name is None (not a default); delete_database not listed; duplicates and bad names raise",
+    declaration_only_no_dispatch: "SCOPE \u00b7 0 dispatch ids in tools.py, stdlib+pydantic only, Action 12 fields with no schema, one executor_fn",
+    listing_is_cheap: "TAX \u00b7 the tools/list envelope is " + (listing.estimated_tokens === undefined ? "?" : listing.estimated_tokens) +
+      " tokens (" + (listing.tokens_per_tool === undefined ? "?" : listing.tokens_per_tool) + "/tool), schema " +
+      (tools.schema_chars === undefined ? "?" : tools.schema_chars) + " chars",
+  };
+  const keys = Object.keys(contract);
+  cthead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the tools module (AST) and on a twin build">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    ctbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    ctbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + twin</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const warnings = [];
+  if (root.error) warnings.push("TWIN FAILED: " + root.error);
+  if (flags.dep062) {
+    const failed = keys.filter((k) => !contract[k]);
+    warnings.push("TOOL DECLARATION (DEP-062): " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") +
+      ". tools/list may no longer describe the seven names the planner can emit.");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  note.textContent = "Static twin of examples/mcp_surface_probe.py cell I plus an AST read of " +
+    "isonome/praxis/tools.py, praxis/orchestrator.py (Action, execute_batch) and " +
+    "cognition/reasoning.py (_infer_tool literals). The declaration exists; nothing consumes " +
+    "it yet. Open follow-ups reported, not failed: " +
+    (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
 function renderCacheTtl(state) {
