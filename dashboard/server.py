@@ -1614,6 +1614,81 @@ def _tool_surface_state_for(agent: Any) -> dict[str, Any]:
     }
 
 
+# ── Tool risk · assigned, not declared (DEP-064) ──
+#
+# The declaration annotates every tool (5 read-only, write mutating, execute
+# destructive) but nothing reads it: the planner sets `risk` from the node's
+# confidence (`< 0.2` high, `< 0.4` moderate, else low), so "delete the
+# database" at confidence 0.9 imports as tool_name=execute, risk=LOW.
+# `dashboard/tool_risk.py` is the static twin of mcp_surface_probe cell F
+# (risk ladder + planner rule) and routes the phrase through the real
+# reasoning engine at seven confidences.  The defect is reported as a flag,
+# not a failure: DEP-064 is open (and DEP-065..067 stay open follow-ups).
+
+_TOOL_RISK_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _tool_risk_state(refresh: bool = False) -> dict[str, Any]:
+    """Cached static + behavioural twin of the tool-risk seam (DEP-064)."""
+    key = str(_PROJECT_ROOT)
+    if not refresh and key in _TOOL_RISK_CACHE:
+        return _TOOL_RISK_CACHE[key]
+    try:
+        from dashboard.tool_risk import analyze as analyze_tool_risk
+    except ImportError:  # imported as a top-level module (server.py on sys.path)
+        from tool_risk import analyze as analyze_tool_risk  # type: ignore[no-redef]
+    res = analyze_tool_risk(_PROJECT_ROOT)
+    _TOOL_RISK_CACHE[key] = res
+    return res
+
+
+def _tool_risk_live(agent: Any) -> dict[str, Any] | None:
+    """The live praxis pillar's declared annotations (read-only)."""
+    pillar = getattr(agent, "praxis", None)
+    if pillar is None:
+        return None
+    catalog = getattr(pillar, "tool_catalog", None)
+    try:
+        specs = tuple(catalog.specs()) if catalog is not None else ()
+    except Exception:  # noqa: BLE001
+        return None
+    destructive = [s.name for s in specs if s.annotations.destructive]
+    read_only = [s.name for s in specs if s.annotations.read_only]
+    orchestrator = getattr(pillar, "orchestrator", None)
+    actions = (
+        list(getattr(orchestrator, "actions", ()))
+        if orchestrator is not None
+        else []
+    )
+    under = sum(
+        1
+        for a in actions
+        if a.tool_name in destructive and int(a.risk.value) < 3
+    )
+    return {
+        "catalog_size": len(specs),
+        "destructive_names": destructive,
+        "read_only_names": read_only,
+        "annotated_actions": len(actions),
+        "under_classified_actions": under,
+    }
+
+
+def _tool_risk_state_for(agent: Any) -> dict[str, Any]:
+    """The panel's payload: cached static twin + this tick's live read."""
+    static = _tool_risk_state()
+    return {
+        "available": bool(static.get("available")),
+        "static": static,
+        "live": {"praxis": _tool_risk_live(agent)},
+        "flags": static.get("flags", {}),
+        "contract": static.get("contract", {}),
+        "contract_held": static.get("contract_held", 0),
+        "contract_total": static.get("contract_total", 0),
+        "open_items": static.get("open_items", []),
+    }
+
+
 # ── Arbitration · shared-axis collision (direction 11, DEP-048..051) ──
 #
 # Direction 11 (cross-pillar arbitration on a shared axis) measured what
@@ -2369,6 +2444,13 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
     except Exception:
         tool_surface = None
 
+    # Tool risk (DEP-064): the declaration's annotations are declared and
+    # unread; the planner's confidence ladder is what sets Action.risk.
+    try:
+        tool_risk = _tool_risk_state_for(agent)
+    except Exception:
+        tool_risk = None
+
     # Arbitration on a shared axis (direction 11 / DEP-048..051): what one
     # feedback batch did to each axis, counted from outside the engine.  See
     # ArbitrationProbe / _arbitration_state.
@@ -2570,6 +2652,7 @@ def extract_agent_state(agent: IsonomeAgent) -> dict[str, Any]:
         "cache_ttl": cache_ttl,
         "calibrator_window": calibrator_window,
         "tool_surface": tool_surface,
+        "tool_risk": tool_risk,
         "arbitration": arbitration,
         "task_type_profiles": profiles,
         "velocity": velocity_summary,

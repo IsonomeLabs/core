@@ -2632,6 +2632,49 @@
     </div>
     <div class="fleet-note" id="ts-note"></div>
   </div>
+  <!-- Tool risk · assigned, not declared (DEP-064) -->
+  <div class="panel panel-wide" id="tr-panel">
+    <div class="panel-title">TOOL RISK &middot; ASSIGNED, NOT DECLARED
+      <span class="desc-badge" id="tr-badge">--</span>
+    </div>
+    <div class="fleet-summary" id="tr-summary">
+      <span title="ActionRisk enum members read from praxis/orchestrator.py, with their inline comments">RISK LADDER: <strong id="tr-ladder">--</strong></span>
+      <span title="confidence thresholds _compose_actions reads (AST): default low, lt 0.2 high, lt 0.4 moderate">PLANNER RULE: <strong id="tr-rule">--</strong></span>
+      <span title="annotation identifiers referenced inside _compose_actions — 0 means the planner never reads the declaration">PLANNER ANNOTATION REFS: <strong id="tr-premrefs">--</strong></span>
+      <span title="the seven declared ToolSpecs and their hints (read_only / destructive / idempotent)">ANNOTATIONS: <strong id="tr-anns">--</strong></span>
+      <span title="modules under isonome/ whose identifiers touch annotations/destructive/read_only/idempotent; tools.py is the declaration itself">ANNOTATION CONSUMERS: <strong id="tr-consumers">--</strong></span>
+      <span title="Action fields, and whether any is an annotation/hint field">ACTION: <strong id="tr-action">--</strong></span>
+    </div>
+    <div class="fleet-summary" id="tr-summary2">
+      <span title="the plan for 'delete the database' at confidence 0.9 routed through the real engine">DELETE DB @ 0.9: <strong id="tr-del09">--</strong></span>
+      <span title="DEP-064's proposed policy: destructive ⇒ ≥ HIGH, read_only ⇒ ≤ TRIVIAL">POLICY: <strong id="tr-policy">--</strong></span>
+      <span title="confidence routes whose assigned risk is below the destructive bound (HIGH)">UNDER &middot; CONFIDENCE: <strong id="tr-under">0</strong></span>
+      <span title="hypothesis routes at confidence 0.9 where a read-only tool was assigned above TRIVIAL">OVER &middot; HYPOTHESES: <strong id="tr-over">0</strong></span>
+      <span title="the live praxis pillar's tool catalog annotations this tick">LIVE PRAXIS: <strong id="tr-live">--</strong></span>
+      <span title="contract statements held / total">CONTRACT: <strong id="tr-contract">--</strong></span>
+    </div>
+    <div class="fleet-warning" id="tr-warning" style="display:none;"></div>
+    <div class="credit-flags" id="tr-flags"></div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="tr-table">
+        <thead id="tr-thead"></thead>
+        <tbody id="tr-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="tr-htable">
+        <thead id="tr-hthead"></thead>
+        <tbody id="tr-htbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-table-wrap">
+      <table class="fleet-table" id="tr-contract-table">
+        <thead id="tr-contract-thead"></thead>
+        <tbody id="tr-contract-tbody"></tbody>
+      </table>
+    </div>
+    <div class="fleet-note" id="tr-note"></div>
+  </div>
   <!-- Calibration cache · TTL wall clock (DEP-059 / iteration-063) -->
   <div class="panel panel-wide" id="ct-panel">
     <div class="panel-title">CALIBRATION CACHE &middot; TTL WALL CLOCK
@@ -3178,6 +3221,7 @@ function render(state) {
   renderCacheTtl(state);
   renderCalibratorWindow(state);
   renderToolSurface(state);
+  renderToolRisk(state);
   renderArbitration(state);
   renderTaskTypeHomeostasis(state);
   renderPillarEquilibriumScore(state);
@@ -6587,6 +6631,240 @@ function renderCacheTtl(state) {
     "CalibrationCache in memory \u2014 no sleep: every age is injected. A 24 h-old wall stamp " +
     "expires; a pre-fix payload carrying only a monotonic cached_at is refused when a ttl " +
     "is set and still loads when ttl=None; an expired read is counted as an eviction.";
+}
+
+function renderToolRisk(state) {
+  const tr = state && state.tool_risk;
+  const badge = document.getElementById("tr-badge");
+  const warn = document.getElementById("tr-warning");
+  const flagsEl = document.getElementById("tr-flags");
+  const note = document.getElementById("tr-note");
+  const thead = document.getElementById("tr-thead");
+  const tbody = document.getElementById("tr-tbody");
+  const hthead = document.getElementById("tr-hthead");
+  const htbody = document.getElementById("tr-htbody");
+  const cthead = document.getElementById("tr-contract-thead");
+  const ctbody = document.getElementById("tr-contract-tbody");
+  const put = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const ids = ["tr-ladder", "tr-rule", "tr-premrefs", "tr-anns", "tr-consumers",
+               "tr-action", "tr-del09", "tr-policy", "tr-live", "tr-contract"];
+  const zero = () => { ids.forEach((id) => put(id, "--")); put("tr-under", "0"); put("tr-over", "0"); };
+
+  if (!tr || !tr.available) {
+    badge.textContent = tr ? "NO SOURCE" : "NO DATA";
+    badge.className = "desc-badge";
+    zero();
+    warn.style.display = "none";
+    flagsEl.innerHTML = "";
+    thead.innerHTML = ""; tbody.innerHTML = "";
+    hthead.innerHTML = ""; htbody.innerHTML = "";
+    cthead.innerHTML = ""; ctbody.innerHTML = "";
+    note.textContent = tr ? "isonome/praxis/orchestrator.py and tools.py must exist at this root."
+                          : "No tool_risk block in this tick.";
+    return;
+  }
+
+  // the payload shape is {static: <analyze() result>, live, flags, contract}
+  const root = tr.static || {};
+  const s = root.static || {};
+  const m = root.measured || {};
+  const contract = tr.contract || {};
+  const flags = tr.flags || {};
+  const liveP = (tr.live || {}).praxis;
+
+  const ladder = s.risk_classes || [];
+  put("tr-ladder", ladder.length
+      ? ladder.length + " classes \u00b7 " + ladder.map((r) => r.name.toLowerCase()).join(" \u2192 ")
+      : "--");
+  const pl = s.planner || {};
+  const branches = pl.branches || [];
+  put("tr-rule", pl.found
+      ? (branches.map((b) => "conf " + b.op + " " + b.threshold + " \u2192 " + b.risk).join(" \u00b7 ") +
+         " \u00b7 else " + pl.default)
+      : "--");
+  const pref = pl.annotation_refs || [];
+  put("tr-premrefs", pref.length === 0 ? "0 (ignored)" : pref.join(", "));
+
+  const anns = s.annotations || {};
+  put("tr-anns", anns.count === undefined ? "--"
+      : anns.count + " tools \u00b7 " + (anns.read_only || []).length + " read-only \u00b7 " +
+        (anns.mutating || []).length + " mutating \u00b7 " + (anns.destructive || []).length +
+        " destructive (" + (anns.destructive || []).join(", ") + ")");
+
+  const consumers = s.consumers || {};
+  const outside = consumers.outside_declaration || [];
+  put("tr-consumers", outside.length === 0
+      ? "0 outside declaration (" + (consumers.modules || []).join(", ") + ")"
+      : outside.join(", "));
+
+  const action = s.action || {};
+  put("tr-action", action.field_count === undefined ? "--"
+      : action.field_count + " fields \u00b7 annotation field " +
+        ((action.annotation_fields || []).length ? (action.annotation_fields || []).join(", ") : "absent"));
+
+  const del = m.delete_at_0_9;
+  put("tr-del09", del
+      ? del.action_risk + " \u00b7 tool " + del.plan_tool_name + " \u00b7 " +
+        (del.annotation_destructive ? "annotated destructive" : "not destructive") +
+        " \u2192 " + String(del.verdict).toUpperCase()
+      : "--");
+
+  const policy = s.policy || {};
+  put("tr-policy", policy.destructive_min
+      ? "destructive \u2265 " + policy.destructive_min + " \u00b7 read-only \u2264 " + policy.read_only_max
+      : "--");
+
+  const vc = m.verdict_counts || {};
+  const hc = m.hypothesis_verdict_counts || {};
+  put("tr-under", String(vc.under === undefined ? 0 : vc.under));
+  put("tr-over", String(hc.over === undefined ? 0 : hc.over));
+
+  if (liveP) {
+    put("tr-live", liveP.catalog_size + " tools \u00b7 " +
+        (liveP.destructive_names || []).length + " destructive \u00b7 " +
+        liveP.annotated_actions + " annotated action(s) \u00b7 " +
+        liveP.under_classified_actions + " under");
+  } else {
+    put("tr-live", "-- (no praxis pillar)");
+  }
+  put("tr-contract", (tr.contract_held || 0) + "/" + (tr.contract_total || 0));
+
+  if (flags.dep064) {
+    badge.textContent = "OPEN \u00b7 RISK FROM CONFIDENCE";
+    badge.className = "desc-badge desc-over";
+  } else if (flags.annotation_consumed) {
+    badge.textContent = "CLOSED \u00b7 ANNOTATION DERIVED";
+    badge.className = "desc-badge";
+  } else {
+    badge.textContent = "NO MISMATCH";
+    badge.className = "desc-badge";
+  }
+
+  const openItems = tr.open_items || [];
+  flagsEl.innerHTML =
+    '<span class="credit-flag ' + (flags.dep064 ? "credit-flag-active" : "credit-flag-clear") + '">' +
+    (flags.dep064 ? "OPEN \u00b7 " : "CLEAR \u00b7 ") + "DEP-064 \u00b7 RISK FROM CONFIDENCE, NOT THE TOOL</span>" +
+    '<span class="credit-flag ' + (flags.annotation_consumed ? "credit-flag-clear" : "credit-flag-active") + '">' +
+    (flags.annotation_consumed ? "CLEAR \u00b7 " : "UNREAD \u00b7 ") + "ANNOTATIONS HAVE NO CONSUMER</span>" +
+    '<span class="credit-flag credit-flag-active">' + openItems.length + " FOLLOW-UPS: " +
+    escapeHtml(openItems.join(" \u00b7 ")) + "</span>";
+
+  thead.innerHTML = "<tr>" +
+    '<th title="confidence given to the reasoning node">confidence</th>' +
+    '<th title="tool_name _infer_tool returns">plan tool</th>' +
+    '<th title="risk literal _compose_actions wrote">plan risk</th>' +
+    '<th title="Action.risk after import_from_cognition">action risk</th>' +
+    '<th title="ToolAnnotations.destructive — the declaration">destructive</th>' +
+    '<th title="bound the annotation implies (destructive \u2265 HIGH)">implied min</th>' +
+    '<th title="under = destructive tool below HIGH; over = read_only tool above TRIVIAL">verdict</th>' +
+    "</tr>";
+  const crows = m.route_by_confidence || [];
+  if (!crows.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="credit-dim">No confidence routes.</td></tr>';
+  } else {
+    tbody.innerHTML = crows.map(function(r) {
+      const v = r.verdict;
+      return "<tr>" +
+        '<td class="credit-dim">' + escapeHtml(String(r.confidence)) + "</td>" +
+        "<td><strong>" + escapeHtml(r.plan_tool_name || "\u2014") + "</strong></td>" +
+        '<td class="credit-dim">' + escapeHtml(r.plan_risk || "\u2014") + "</td>" +
+        '<td class="' + (v === "under" ? "credit-bad" : "credit-ok") + '">' +
+          escapeHtml(r.action_risk || "\u2014") + "</td>" +
+        '<td class="' + (r.destructive ? "credit-bad" : "credit-dim") + '">' +
+          (r.destructive ? "yes" : "\u2014") + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(r.implied_min || "\u2014") + "</td>" +
+        '<td class="' + (v === "under" ? "credit-bad" : "credit-dim") + '">' +
+          escapeHtml(String(v).toUpperCase()) + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  hthead.innerHTML = "<tr>" +
+    '<th title="the hypothesis given to ReasoningNode">hypothesis (confidence 0.9)</th>' +
+    '<th title="tool_name _infer_tool returns">tool</th>' +
+    '<th title="risk the planner assigned">action risk</th>' +
+    '<th title="declared read_only / destructive">annotation</th>' +
+    '<th title="DEP-064 policy: destructive \u2265 HIGH, read_only \u2264 TRIVIAL">bound</th>' +
+    '<th title="over = read_only tool above TRIVIAL; under = destructive tool below HIGH">verdict</th>' +
+    "</tr>";
+  const hrows = m.route_by_hypothesis || [];
+  if (!hrows.length) {
+    htbody.innerHTML = '<tr><td colspan="6" class="credit-dim">No hypothesis routes.</td></tr>';
+  } else {
+    htbody.innerHTML = hrows.map(function(r) {
+      const v = r.verdict;
+      const ann = r.destructive ? "destructive" : (r.read_only ? "read-only" : "mutating");
+      const bound = r.implied_min ? "\u2265 " + r.implied_min
+        : (r.read_only ? "\u2264 TRIVIAL" : "none");
+      return "<tr>" +
+        "<td>" + escapeHtml(r.hypothesis) + "</td>" +
+        "<td><strong>" + escapeHtml(r.plan_tool_name || "\u2014") + "</strong></td>" +
+        '<td class="' + (v === "under" ? "credit-bad" : "credit-dim") + '">' +
+          escapeHtml(r.action_risk || "\u2014") + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(ann) + "</td>" +
+        '<td class="credit-dim">' + escapeHtml(bound) + "</td>" +
+        '<td class="' + (v === "under" ? "credit-bad" : (v === "over" ? "credit-dim" : "credit-ok")) + '">' +
+          escapeHtml(String(v).toUpperCase()) + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const labels = {
+    risk_ladder_is_five_classes: "LADDER \u00b7 5 ActionRisk classes TRIVIAL 0 \u2026 CRITICAL 4; CRITICAL's own comment names \"delete database\"",
+    planner_risk_is_confidence_only: "PLANNER \u00b7 _compose_actions: default low, conf < 0.2 high, conf < 0.4 moderate; 0 annotation refs; 7/7 confidences match the rule",
+    annotations_declared_for_seven_tools: "DECLARATION \u00b7 7 tools: 5 read-only+idempotent, write mutating, execute the one destructive (the catch-all)",
+    delete_database_routes_to_execute: "ROUTE \u00b7 'delete the database' \u2192 tool execute at all 7 confidences",
+    observation_is_complete: "OBSERVATION \u00b7 7 confidence routes + 7 hypothesis routes, reachable tools = 7/7"
+  };
+  const keys = Object.keys(contract);
+  cthead.innerHTML = "<tr>" +
+    '<th title="one contract statement, checked on the source (AST) and on the measured routes">Statement</th>' +
+    '<th title="which side measured it">Measured by</th>' +
+    '<th title="contract holds">Verdict</th>' +
+    "</tr>";
+  if (!keys.length) {
+    ctbody.innerHTML = '<tr><td colspan="3" class="credit-dim">No contract statements.</td></tr>';
+  } else {
+    ctbody.innerHTML = keys.map(function(k) {
+      const ok = !!contract[k];
+      return "<tr>" +
+        "<td>" + escapeHtml(labels[k] || k) + "</td>" +
+        '<td class="credit-dim">static + route</td>' +
+        '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  const warnings = [];
+  const failed = keys.filter((k) => !contract[k]);
+  if (failed.length) {
+    warnings.push("TOOL RISK CONTRACT: " + failed.length + " of " + keys.length +
+      " statement(s) no longer hold \u2014 " + failed.join(", ") + ".");
+  }
+  if (root.error) warnings.push("MEASURE FAILED: " + root.error);
+  if (flags.dep064) {
+    warnings.push("DEP-064 OPEN: " + (vc.under || 0) + " of " +
+      (m.route_by_confidence || []).length +
+      " confidence routes assign a destructive tool (execute) a risk below HIGH" +
+      (del ? " \u2014 'delete the database' at confidence 0.9 is " + del.action_risk : "") +
+      "; " + (anns.count === undefined ? "?" : anns.count) +
+      " tools are annotated and " + outside.length +
+      " modules outside praxis/tools.py read the annotations. The planner sets risk from node.confidence only.");
+  }
+  if (warnings.length) {
+    warn.style.display = "block";
+    warn.textContent = warnings.join(" ");
+  } else {
+    warn.style.display = "none";
+    warn.textContent = "";
+  }
+
+  note.textContent = "Static twin of examples/mcp_surface_probe.py cell F (risk half) plus a route through " +
+    "_compose_actions \u2192 ActionOrchestrator.import_from_cognition at seven confidences. " +
+    "The declaration annotates 7 tools (execute destructive); the planner assigns risk from confidence " +
+    "(< 0.2 high, < 0.4 moderate, else low) and no module outside praxis/tools.py reads the annotations. " +
+    "DEP-064 proposes destructive \u2265 HIGH and read-only \u2264 TRIVIAL, with confidence kept as a floor. " +
+    "Open follow-ups reported, not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
 function renderArbitration(state) {
