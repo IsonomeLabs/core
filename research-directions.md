@@ -372,7 +372,11 @@ No open directions remain.
 - **Registers**: DEP-072, DEP-073, DEP-074, DEP-075, DEP-076
 - **Resolved so far**: DEP-072 (iteration-074 — read-only `ReflexDeadlineMonitor`
   in `isonome/core/reflex_deadline.py`; budget from `max_latency_ms`, `overrun`
-  on `work_s > budget_s`; `Agent.tick` begin/end, `Agent.run` unchanged)
+  on `work_s > budget_s`; `Agent.tick` begin/end, `Agent.run` unchanged);
+  DEP-073 (iteration-075 — `ChunkCursor` in `isonome/core/chunk_cursor.py`,
+  one command per tick, a stream interpolated once per chunk; `ActionInterpolator`
+  emits `n·ratio` samples holding the last waypoint; `Agent._async_act` plays
+  `cursor.next()`, 500 executed over 500 ticks ending at 4.0)
 - **Summary**: `Agent.run` is `await tick(); await sleep(tick_period)` — the period
   is `work + 0.01 s`, so a 25 ms policy call turns the 100 Hz reflex loop into
   **23.5–25.1 Hz** (work 26.4–33.7 ms, period 37.4–47.6 ms, slip ~30 ms) and no
