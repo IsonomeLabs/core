@@ -40,6 +40,12 @@ with findings written to /root/isonome-framework/research/<slug>.md.
     gate this direction set — "only if a monitor is built first" — is met by
     the probe's mixture e-process.
 
+15. ~~Does the reflex path have a deadline?~~ — researched 2027-01-02, see
+    Completed Research entry 15 below (DEP-072..DEP-076). Paired with
+    architecture-gaps §8 (reflex @ 1 kHz on a dedicated thread): the loop's
+    period is work + sleep, nothing counts the slip, the interpolated stream is
+    1 of 400 executed, there is no rate bound, and the watchdog has no caller.
+
 No open directions remain.
 
 ## Completed Research (continued)
@@ -356,6 +362,44 @@ No open directions remain.
   short-lived certs), TUF (`EXPIRES`, "clients MUST NOT trust an expired file"),
   FDA PCCP / EU AI Act (provider vs deployer change control), MLflow registry
   (`last_review_date`). 22 sources.
+
+---
+
+### 15. Does the Reflex Path Have a Deadline? — 2027-01-02
+- **Findings**: research/reflex-deadline.md
+- **Probe**: examples/reflex_deadline_probe.py (5 cells A–E, read-only, ~1.8 s) · 34 tests
+- **Publishability**: ★★☆ | **Contribution**: ◆◆◇ | **Quality**: 4/5
+- **Registers**: DEP-072, DEP-073, DEP-074, DEP-075, DEP-076
+- **Summary**: `Agent.run` is `await tick(); await sleep(tick_period)` — the period
+  is `work + 0.01 s`, so a 25 ms policy call turns the 100 Hz reflex loop into
+  **23.5–25.1 Hz** (work 26.4–33.7 ms, period 37.4–47.6 ms, slip ~30 ms) and no
+  counter named deadline/overrun/miss/slip/latency exists on the agent or the
+  reflex layer. `ReflexLayer.process` interpolates a 5-waypoint chunk into
+  **400** commands (not 500: `alpha ∈ [0,1)` never emits the last waypoint; last
+  emitted 3.99, never 4.0) at 4.2–5.5 ms, and a 16-waypoint chunk at the default
+  1 Hz policy costs **14.6–15.4 ms** against a declared 10 ms budget — but
+  `Agent._async_act` executes `safe_commands[0]` only: **1 of 400 commands
+  (0.25 %)** per tick, always the chunk's first waypoint, no cursor. The
+  `SafetyEnforcer` is a stateless position clamp: consecutive `-1 → +1` commands
+  pass at delta 2.0 with `was_clamped false`, no velocity token exists in the
+  package, no config field bounds it, and a dof mismatch (4-dof command, 2-wide
+  limits) is **skipped silently** at 5.0 with `was_clamped false`.
+  `ReflexConfig.max_latency_ms = 10.0` is read only by `ReflexWatchdog`'s own
+  constructor default; the watchdog has **0 callers**, lives in the deprecated
+  `isonome.safety` package, its `check()` measures the interval since
+  `record_tick()` (a period, not a latency) and its `emergency_stop()` raises
+  `ValidationError` (`MotorCommand` has no `emergency_stop` field).
+  `reflex.EmergencyStop` is a different class from `safety.EmergencyStop`:
+  `reflex.kill()` raises an exception `Agent.run` does not catch, while
+  `SafetyGovernor.emergency_stop()` leaves the loop spinning (11 tick calls in
+  0.12 s), sends **no zero command**, and `shutdown()` resets the mode to `idle`
+  (SAFE_STOP lost). Proposes P0 read-only `ReflexDeadlineReport`, P1 a
+  `ChunkCursor` (500 commands over 500 control ticks ending at 4.0), P2 a
+  stateful rate limit + fail-closed dof check, P3 one `EmergencyStop` + armed
+  watchdog, P4 a separate reflex cadence only after P0–P3; rules R1–R8. 16
+  sources (Liu & Layland 1973; Cervin et al. 2004 jitter margin; Schwarzmann &
+  Käser 2025; ACT/Diffusion Policy/RTC 2506.07339/RRTC 2612.44153; ROS 2
+  executors 2408.08440; ISO 13849-1 / 13850 / 10218-1 / TS 15066).
 
 ---
 
