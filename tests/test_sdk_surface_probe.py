@@ -65,10 +65,13 @@ class TestCellANamespace:
         assert a["top_level_has_all"] is False
 
     def test_package_contains_far_more_than_it_exports(self, a):
-        assert a["python_files"] == 107
-        assert a["public_classes"] == 235
-        assert a["public_functions"] == 29
-        assert a["docstring_coverage"] == pytest.approx(0.8712, abs=1e-4)
+        # 107 -> 108 with praxis/tools.py (DEP-062 P0): ToolSpec, ToolArgs,
+        # ToolAnnotations, ToolCatalog are the 4 new classes and
+        # default_tool_specs / default_tool_catalog / tools_list the 3 functions.
+        assert a["python_files"] == 108
+        assert a["public_classes"] == 239
+        assert a["public_functions"] == 32
+        assert a["docstring_coverage"] == pytest.approx(0.8745, abs=1e-4)
 
     def test_twelve_subpackages(self, a):
         assert a["subpackages"] == [
@@ -259,7 +262,8 @@ class TestCellHWheel:
         assert w["examples_shipped"] == 0
         assert w["tests_shipped"] == 0
         assert w["dashboard_shipped"] == 0
-        assert w["file_count"] == 111
+        # +1: isonome/praxis/tools.py (DEP-062 P0)
+        assert w["file_count"] == 112
         assert any("isonome = isonome.cli:app" in ln for ln in w["entry_points"])
         assert w["has_py_typed"] is False
         joined = "\n".join(w["requires_dist"])

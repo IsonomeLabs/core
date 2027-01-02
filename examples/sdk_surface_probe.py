@@ -415,16 +415,51 @@ def extension_cell() -> dict[str, Any]:
     }
 
 
+def _code_only(path: Path) -> str:
+    """Source with docstrings and comments removed (the code, not the prose).
+
+    A protocol token in a docstring is a note about a protocol; the same token
+    in code is an implementation of one.  ``praxis/tools.py`` (DEP-062 P0)
+    names MCP in its module docstring while implementing only local
+    declarations, so the interop cell counts code, and reports prose apart.
+    """
+    src = path.read_text()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return src.lower()
+    import copy as _copy
+
+    clone = _copy.deepcopy(tree)
+    for node in ast.walk(clone):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            body = getattr(node, "body", [])
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                node.body = body[1:] or [ast.Pass()]
+    return ast.unparse(clone).lower()
+
+
 def interop_cell() -> dict[str, Any]:
     tokens = ["jsonrpc", "agent-card", "agent_card", "well-known", "mcp", "a2a", "server/discover"]
     hits: dict[str, list[str]] = {t: [] for t in tokens}
+    prose_hits: dict[str, list[str]] = {t: [] for t in tokens}
     for path in (REPO / "isonome").rglob("*.py"):
         if "__pycache__" in path.parts:
             continue
         low = path.read_text().lower()
+        code = _code_only(path)
         for t in tokens:
-            if t in low:
+            if t in code:
                 hits[t].append(str(path.relative_to(REPO)))
+            elif t in low:
+                prose_hits[t].append(str(path.relative_to(REPO)))
 
     dashboard_http = (REPO / "dashboard" / "server.py").exists()
 
@@ -448,6 +483,7 @@ def interop_cell() -> dict[str, Any]:
     return {
         "protocol_token_hits": {k: v for k, v in hits.items() if v},
         "protocol_token_hit_count": sum(len(v) for v in hits.values()),
+        "protocol_token_prose_only": {k: v for k, v in prose_hits.items() if v},
         "package_speaks_wire_protocol": any(hits.values()),
         "dashboard_http_server_exists": dashboard_http,
         "scaffold_isonome_toml_lines": toml_keys,

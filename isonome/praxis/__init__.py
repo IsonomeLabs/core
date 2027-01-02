@@ -44,6 +44,16 @@ from isonome.praxis.calibration_cache import (
     is_certified_package,
 )
 from isonome.praxis.pillar import PraxisPillar
+from isonome.praxis.tools import (
+    DEFAULT_TOOL_NAMES,
+    ToolAnnotations,
+    ToolArgs,
+    ToolCatalog,
+    ToolSpec,
+    default_tool_catalog,
+    default_tool_specs,
+    tools_list,
+)
 
 __all__ = [
     "Action",
@@ -53,6 +63,7 @@ __all__ = [
     "CacheKey",
     "CalibrationCache",
     "CertifiedPolicyPackage",
+    "DEFAULT_TOOL_NAMES",
     "DelegationDecision",
     "DelegationOutcome",
     "DelegationGate",
@@ -62,12 +73,19 @@ __all__ = [
     "ExecutionResult",
     "PraxisPillar",
     "RetryPolicy",
+    "ToolAnnotations",
+    "ToolArgs",
+    "ToolCatalog",
+    "ToolSpec",
     "VLABase",
     "MockVLABackend",
     "OpenVLA",
     "LLaVARobot",
     "PiZeroFive",
+    "default_tool_catalog",
+    "default_tool_specs",
     "is_certified_package",
+    "tools_list",
 ]
 
 try:

@@ -34,6 +34,7 @@ from isonome.types import (
     Pillar,
     Signal,
 )
+from isonome.praxis.tools import ToolCatalog, default_tool_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ class PraxisPillar(BasePillar):
     momentum_drifting_multiplier: float = 1.5,
     momentum_approaching_multiplier: float = 0.5,
     momentum_stress_modulation_enabled: bool = True,
+    tool_catalog: ToolCatalog | None = None,
     ):
         """Initialize the Praxis pillar.
 
@@ -94,6 +96,8 @@ class PraxisPillar(BasePillar):
                 when axis is approaching default (default 0.5, <1.0 = weaker pull).
             momentum_stress_modulation_enabled: Whether momentum modulation
                 of stress feedback is active (default True).
+            tool_catalog: Optional ToolCatalog of declarations. Defaults to
+                the seven names _infer_tool can emit (see isonome.praxis.tools).
         """
         super().__init__(
             name=name,
@@ -108,6 +112,7 @@ class PraxisPillar(BasePillar):
         self._default_retry = default_retry_policy
         self._confidence_calibrator = confidence_calibrator
         self._delegation_gate = delegation_gate
+        self._tool_catalog: ToolCatalog | None = tool_catalog
         self.orchestrator: ActionOrchestrator | None = None
         self._last_report: ExecutionReport | None = None
         self._momentum_modulations: int = 0
@@ -577,3 +582,24 @@ class PraxisPillar(BasePillar):
     def last_report(self) -> ExecutionReport | None:
         """Most recent execution report, or None."""
         return self._last_report
+
+    # ── Declarations (DEP-062, P0) ────────────────────────────────
+
+    @property
+    def tool_catalog(self) -> ToolCatalog:
+        """The tool declarations this pillar can list.
+
+        Built on first access from the seven names ``_infer_tool`` can emit;
+        pass ``tool_catalog=`` to the constructor to supply your own.  Not
+        serialized: a declaration is static, and the catalogue is rebuilt.
+        """
+        if self._tool_catalog is None:
+            self._tool_catalog = default_tool_catalog()
+        return self._tool_catalog
+
+    def tools_list(self) -> list[dict[str, Any]]:
+        """The ``tools/list`` view: ``{name, description, inputSchema, annotations}``.
+
+        Read-only: nothing here dispatches or validates (DEP-063).
+        """
+        return self.tool_catalog.tools_list()

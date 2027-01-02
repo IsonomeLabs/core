@@ -15,6 +15,7 @@ from examples.mcp_surface_probe import (
     dispatch_cell,
     llm_channel_cell,
     protocol_cost_cell,
+    tool_declaration_cell,
     tool_surface_cell,
     vocabulary_cell,
     wire_cell,
@@ -61,8 +62,19 @@ def h() -> dict:
     return context_tax_cell()
 
 
+@pytest.fixture(scope="module")
+def i() -> dict:
+    return tool_declaration_cell()
+
+
 class TestCellAToolSurface:
-    """There is no tool definition in the package, only an Action."""
+    """There is no tool definition in the package, only an Action.
+
+    Since DEP-062 P0 the declaration exists in ``isonome/praxis/tools.py`` and
+    is exported through ``praxis/__init__.py`` and ``PraxisPillar`` — so the
+    zero pins moved to the *legacy arm* (modules that neither are that module
+    nor import it), which is the package as topic 2.6 measured it.
+    """
 
     def test_action_has_twelve_fields(self, a):
         assert len(a["action_fields"]) == 12
@@ -76,15 +88,36 @@ class TestCellAToolSurface:
     def test_no_schema_field_on_action(self, a):
         assert a["action_has_schema_field"] is False
 
-    def test_no_registry_or_schema_name_exists(self, a):
-        assert a["registry_name_hits"] == {}
-        assert len(a["registry_names_absent"]) == 13
+    def test_no_registry_or_schema_name_exists_outside_the_declaration(self, a):
+        assert a["registry_name_hits_legacy"] == {}
+        assert len(a["registry_names_absent_legacy"]) == 13
 
-    def test_no_json_schema_generation_site(self, a):
-        assert a["json_schema_call_sites"] == 0
+    def test_the_declaration_is_an_addition_and_nothing_else_grew_one(self, a):
+        assert a["wired_modules"] == [
+            "isonome/praxis/__init__.py",
+            "isonome/praxis/pillar.py",
+            "isonome/praxis/tools.py",
+        ]
+        assert set(a["registry_name_hits"]) == {
+            "ToolSpec",
+            "tools_list",
+            "inputSchema",
+            "input_schema",
+            "model_json_schema",
+        }
 
-    def test_no_tool_classes(self, a):
-        assert a["tool_classes"] == []
+    def test_no_json_schema_generation_site_outside_the_declaration(self, a):
+        assert a["json_schema_call_sites_legacy"] == 0
+        assert a["json_schema_call_sites"] == 1
+
+    def test_no_tool_classes_outside_the_declaration(self, a):
+        assert a["tool_classes_legacy"] == []
+        assert a["tool_classes"] == [
+            "tools.ToolAnnotations",
+            "tools.ToolArgs",
+            "tools.ToolCatalog",
+            "tools.ToolSpec",
+        ]
 
 
 class TestCellBDispatch:
@@ -154,11 +187,25 @@ class TestCellCVocabulary:
 
 
 class TestCellDWire:
-    """No protocol token, no protocol dependency, one dashboard server."""
+    """No protocol token, no protocol dependency, one dashboard server.
 
-    def test_no_protocol_token_in_the_package(self, d):
-        assert d["protocol_token_hits"] == {}
-        assert d["protocol_tokens_total"] == 0
+    The declaration module names MCP in prose (docstrings), so the zero pins
+    are on the legacy arm and on code-only (docstrings stripped, comments
+    never in the AST); the whole-package count is pinned to those two modules.
+    """
+
+    def test_no_protocol_token_outside_the_declaration(self, d):
+        assert d["protocol_token_hits_legacy"] == {}
+        assert d["protocol_tokens_total_legacy"] == 0
+
+    def test_the_tokens_are_prose_in_the_declaration_not_code(self, d):
+        assert d["protocol_token_hits_in_code"] == {}
+        assert d["protocol_tokens_total_in_code"] == 0
+        assert d["protocol_token_modules"] == [
+            "isonome/praxis/pillar.py",
+            "isonome/praxis/tools.py",
+        ]
+        assert d["protocol_tokens_total"] == 14
 
     def test_no_protocol_dependency(self, d):
         assert d["protocol_deps"] == []
@@ -284,3 +331,101 @@ class TestCellHContextTax:
         assert h["attention_enforcement_tokens"] == 108800
         assert h["schema_utilization_after_one_list"] == 0.0088
         assert h["tools_that_fit_before_gc"] == 674
+
+
+class TestCellIToolDeclaration:
+    """DEP-062 P0: a tools/list view exists — and only the view."""
+
+    def test_seven_names_sorted(self, i):
+        assert i["tool_count"] == 7
+        assert i["names"] == [
+            "analyze",
+            "execute",
+            "fetch",
+            "report",
+            "search",
+            "validate",
+            "write",
+        ]
+        assert i["sorted_by_name"] is True
+
+    def test_every_row_is_the_mcp_shape(self, i):
+        assert i["row_keys"] == ["annotations", "description", "inputSchema", "name"]
+
+    def test_the_vocabulary_is_the_classifier_s_literals(self, i):
+        assert i["vocabulary_equals_infer_tool_literals"] is True
+        assert i["infer_tool_literals"] == [
+            "analyze",
+            "execute",
+            "fetch",
+            "report",
+            "search",
+            "validate",
+            "write",
+        ]
+        assert i["every_name_reachable"] is True
+
+    def test_input_schema_is_six_typed_properties(self, i):
+        assert i["schema_type"] == "object"
+        assert i["schema_properties"] == [
+            "dry_run",
+            "payload",
+            "retries",
+            "tags",
+            "target",
+            "timeout_s",
+        ]
+        assert i["schema_required"] == ["target"]
+        assert i["schema_property_types"] == {
+            "dry_run": "boolean",
+            "payload": "object",
+            "retries": "integer",
+            "tags": "array",
+            "target": "string",
+            "timeout_s": "number",
+        }
+        assert i["schema_additional_properties"] is False
+
+    def test_schema_carries_no_pydantic_titles(self, i):
+        assert i["schema_has_title"] is False
+        assert i["schema_chars"] == 621
+
+    def test_execute_is_the_only_destructive_name(self, i):
+        assert i["destructive_names"] == ["execute"]
+        assert i["read_only_names"] == [
+            "analyze",
+            "fetch",
+            "report",
+            "search",
+            "validate",
+        ]
+        assert i["idempotent_names"] == i["read_only_names"]
+
+    def test_digest_is_a_stable_pin(self, i):
+        assert i["digest_length"] == 64
+        assert i["digests_stable"] is True
+        assert i["digests_distinct"] is True
+        assert i["digest_changes_with_description"] is True
+        assert i["from_dict_round_trip_digest_equals"] is True
+
+    def test_unknown_name_is_absent_not_mapped_to_a_default(self, i):
+        assert i["unknown_name_lookup_is_none"] is True
+        assert i["delete_database_listed"] is False
+        assert i["duplicate_register_raises"] is True
+        assert i["invalid_name_rejected"] is True
+
+    def test_pillar_lists_the_same_seven(self, i):
+        assert i["wired_to_pillar"] is True
+
+    def test_the_real_listing_is_bigger_than_the_hand_sized_one(self, i):
+        # cell H sized a hand-written schema (1,129 tokens); the real listing
+        # adds annotations and the longer descriptions: 1,510 tokens.
+        assert i["hand_sized_tokens_cell_h"] == 1129
+        assert i["estimated_tokens_chars_div_4"] == 1510
+        assert i["estimated_tokens_per_tool"] == 215.7
+        assert i["payload_bytes"] == 6039
+        assert i["schema_utilization_after_one_list"] == 0.0118
+
+    def test_action_was_not_touched(self, i):
+        assert i["action_still_twelve_fields"] is True
+        assert i["action_still_has_no_schema_field"] is True

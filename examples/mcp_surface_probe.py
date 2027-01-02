@@ -7,7 +7,7 @@ handler.  A framework that cannot produce the first, or cannot route on the
 second, cannot be a host for MCP tools without a new layer.
 
 This probe measures isonome's side of that seam.  Read-only: nothing in
-``isonome/`` is modified.  Eight cells:
+``isonome/`` is modified.  Nine cells:
 
   A tool surface   — what, in the package, is a tool: the fields of ``Action``,
                      the names that would be a tool registry / schema builder,
@@ -35,6 +35,9 @@ This probe measures isonome's side of that seam.  Read-only: nothing in
                      tool names, sized in bytes / tokens, against the
                      attention budget the framework enforces (token_capacity,
                      threshold) and how many such tools fit before auto-GC.
+  I tool list      — the ``tools/list`` view the package can emit since
+                     DEP-062 P0: names, ordering, inputSchema, annotations,
+                     digests, and its size against cell H's hand estimate.
 
 Usage:
     python examples/mcp_surface_probe.py --json
@@ -51,11 +54,13 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
 ISO = REPO / "isonome"
+TOOLS_MODULE = ISO / "praxis" / "tools.py"
 
 # Names that would exist in a package that registers tools.
 REGISTRY_NAMES = (
@@ -138,14 +143,13 @@ def _trees() -> list[tuple[Path, ast.Module]]:
 
 
 # ── Cell A ─────────────────────────────────────────────────────────────
-def tool_surface_cell() -> dict[str, Any]:
-    """What in the package is a tool definition."""
-    from isonome.praxis.orchestrator import Action
-
-    trees = _trees()
+def _registry_hits(
+    paths: list[tuple[Path, ast.Module]],
+) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Count how many modules mention each candidate registry name."""
     name_hits: dict[str, int] = {}
     name_sites: dict[str, list[str]] = {}
-    for path, tree in trees:
+    for path, tree in paths:
         # Count identifier occurrences per candidate name, not substrings.
         idents = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
         idents |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
@@ -158,11 +162,12 @@ def tool_surface_cell() -> dict[str, Any]:
             if name in idents:
                 name_hits[name] = name_hits.get(name, 0) + 1
                 name_sites.setdefault(name, []).append(str(path.relative_to(REPO)))
+    return name_hits, name_sites
 
-    # JSON-Schema generation call sites: pydantic is a declared dependency, so
-    # schema generation is one call away if anyone wanted it.
-    schema_calls = 0
-    for path, tree in trees:
+
+def _schema_call_sites(paths: list[tuple[Path, ast.Module]]) -> int:
+    calls = 0
+    for _path, tree in paths:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 fn = node.func
@@ -171,7 +176,40 @@ def tool_surface_cell() -> dict[str, Any]:
                     "schema_HACK",
                     "json_schema",
                 ):
-                    schema_calls += 1
+                    calls += 1
+    return calls
+
+
+def _wired_modules(trees: list[tuple[Path, ast.Module]]) -> set[Path]:
+    """Modules that are the declaration or its wiring — the DEP-062 P0 surface."""
+    wired: set[Path] = {TOOLS_MODULE}
+    for path, tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith(
+                "praxis.tools"
+            ):
+                wired.add(path)
+    return wired
+
+
+def tool_surface_cell() -> dict[str, Any]:
+    """What in the package is a tool definition.
+
+    Two arms: the package as a whole (now including ``praxis/tools.py``, the
+    declaration added for DEP-062 P0, plus the two files that import it) and
+    the *legacy arm* — every module that is neither the module nor an importer
+    of it, i.e. the package as topic 2.6 measured it.  If the legacy arm is
+    still all-zero, the declaration is an addition and nothing else in the
+    package grew a registry.
+    """
+    from isonome.praxis.orchestrator import Action
+
+    trees = _trees()
+    wired = _wired_modules(trees)
+    legacy = [(p, t) for p, t in trees if p not in wired]
+
+    name_hits, name_sites = _registry_hits(trees)
+    legacy_hits, _legacy_sites = _registry_hits(legacy)
 
     fields = []
     for name, f in Action.__dataclass_fields__.items():
@@ -202,14 +240,25 @@ def tool_surface_cell() -> dict[str, Any]:
             for f in fields
         ),
         "registry_name_hits": name_hits,
+        "registry_name_sites": name_sites,
         "registry_names_absent": sorted(set(REGISTRY_NAMES) - set(name_hits)),
-        "json_schema_call_sites": schema_calls,
-        "tool_classes": [
-            path.stem
+        "wired_modules": sorted(str(p.relative_to(REPO)) for p in wired),
+        "registry_name_hits_legacy": legacy_hits,
+        "registry_names_absent_legacy": sorted(set(REGISTRY_NAMES) - set(legacy_hits)),
+        "json_schema_call_sites": _schema_call_sites(trees),
+        "json_schema_call_sites_legacy": _schema_call_sites(legacy),
+        "tool_classes": sorted(
+            f"{path.stem}.{node.name}"
             for path, tree in trees
             for node in ast.walk(tree)
             if isinstance(node, ast.ClassDef) and "Tool" in node.name
-        ],
+        ),
+        "tool_classes_legacy": sorted(
+            f"{path.stem}.{node.name}"
+            for path, tree in legacy
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef) and "Tool" in node.name
+        ),
     }
 
 
@@ -371,18 +420,67 @@ def vocabulary_cell() -> dict[str, Any]:
 
 
 # ── Cell D ─────────────────────────────────────────────────────────────
+def _docstring_stripped_source(tree: ast.Module) -> str:
+    """The module's *code*: AST with every docstring removed, unparsed.
+
+    Comments never reach the AST, docstrings are dropped here — what remains
+    is identifiers, literals and structure.  A protocol token counted in this
+    string is a protocol token in code.
+    """
+    import copy
+
+    clone = copy.deepcopy(tree)
+    for node in ast.walk(clone):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            body = getattr(node, "body", [])
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                node.body = body[1:] or [ast.Pass()]
+    return ast.unparse(clone)
+
+
 def wire_cell() -> dict[str, Any]:
-    """Protocol tokens, dependencies, and the only HTTP surface."""
+    """Protocol tokens, dependencies, and the only HTTP surface.
+
+    The token count has three arms: the whole package (now including the
+    ``praxis/tools.py`` docstrings, which name the protocol in prose), the
+    legacy arm (modules that neither are that module nor import it — the
+    package as topic 2.6 measured it), and *code only* (docstrings stripped,
+    comments never in the AST).
+    """
     import re
     import tomllib
 
-    hits: dict[str, int] = {}
-    for path, _ in _trees():
-        src = path.read_text(encoding="utf-8")
-        for tok in PROTOCOL_TOKENS:
-            n = src.count(tok)
-            if n:
-                hits[tok] = hits.get(tok, 0) + n
+    trees = _trees()
+    wired = _wired_modules(trees)
+
+    def _count(texts: Iterable[tuple[Path, str]]) -> tuple[dict[str, int], list[str]]:
+        hits: dict[str, int] = {}
+        modules: list[str] = []
+        for path, src in texts:
+            here = 0
+            for tok in PROTOCOL_TOKENS:
+                n = src.count(tok)
+                if n:
+                    hits[tok] = hits.get(tok, 0) + n
+                    here += n
+            if here:
+                modules.append(str(path.relative_to(REPO)))
+        return hits, sorted(modules)
+
+    all_text = [(p, p.read_text(encoding="utf-8")) for p, _ in trees]
+    legacy_text = [(p, s) for (p, s) in all_text if p not in wired]
+    code_text = [(p, _docstring_stripped_source(t)) for p, t in trees]
+
+    hits, hit_modules = _count(all_text)
+    legacy_hits, _legacy_modules = _count(legacy_text)
+    code_hits, _code_modules = _count(code_text)
 
     pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     deps = pyproject["project"]["dependencies"]
@@ -420,6 +518,11 @@ def wire_cell() -> dict[str, Any]:
     return {
         "protocol_token_hits": hits,
         "protocol_tokens_total": sum(hits.values()),
+        "protocol_token_modules": hit_modules,
+        "protocol_token_hits_legacy": legacy_hits,
+        "protocol_tokens_total_legacy": sum(legacy_hits.values()),
+        "protocol_token_hits_in_code": code_hits,
+        "protocol_tokens_total_in_code": sum(code_hits.values()),
         "declared_deps": deps,
         "all_dep_names": all_dep_names,
         "protocol_deps": protocol_deps,
@@ -747,6 +850,165 @@ def context_tax_cell() -> dict[str, Any]:
     }
 
 
+# ── Cell I ─────────────────────────────────────────────────────────────
+def tool_declaration_cell() -> dict[str, Any]:
+    """The ``tools/list`` view the package can now emit (DEP-062, P0).
+
+    Read-only: nothing is dispatched or validated.  The cell measures the
+    declaration against the two things that were missing before it — a
+    schema a client can check ``arguments`` against, and annotations a
+    consumer (DEP-064) can derive risk from — and against cell H's hand-
+    sized payload, so "how big is a real listing" has a measured answer.
+    """
+    from isonome.cognition.reasoning import RecursiveReasoningEngine
+    from isonome.praxis.orchestrator import Action
+    from isonome.praxis.pillar import PraxisPillar
+    from isonome.praxis.tools import (
+        DEFAULT_TOOL_NAMES,
+        ToolAnnotations,
+        ToolSpec,
+        default_tool_catalog,
+        default_tool_specs,
+        tools_list,
+    )
+
+    t0 = time.perf_counter()
+    specs = default_tool_specs()
+    build_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+    rows = tools_list()
+    names = [row["name"] for row in rows]
+    keys = sorted(rows[0]) if rows else []
+
+    schema = rows[0]["inputSchema"] if rows else {}
+    canonical = json.dumps(schema, sort_keys=True)
+    props = schema.get("properties", {})
+
+    annotations = {row["name"]: row["annotations"] for row in rows}
+
+    # digests: stable across builds, distinct per name, change with the text
+    spec_by_name = {s.name: s for s in specs}
+    rebuilt = {s.name: s for s in default_tool_specs()}
+    digests = {name: spec_by_name[name].digest() for name in sorted(spec_by_name)}
+    digests_stable = all(rebuilt[name].digest() == digests[name] for name in digests)
+    digests_distinct = len(set(digests.values())) == len(digests)
+    digest_changes_with_description = (
+        spec_by_name["fetch"].with_description("different").digest() != digests["fetch"]
+    )
+    round_trip_ok = all(
+        ToolSpec.from_dict(spec_by_name[n].to_dict()).digest() == digests[n]
+        for n in digests
+    )
+
+    # vocabulary: the seven names come from _infer_tool's own literals
+    tree = ast.parse((ISO / "cognition" / "reasoning.py").read_text(encoding="utf-8"))
+    literals: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_infer_tool":
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Return)
+                    and isinstance(sub.value, ast.Constant)
+                    and isinstance(sub.value.value, str)
+                ):
+                    literals.append(sub.value.value)
+    engine = RecursiveReasoningEngine.__new__(RecursiveReasoningEngine)
+    samples = {
+        "fetch": "fetch the config",
+        "write": "write a summary",
+        "analyze": "analyze the log",
+        "search": "search the index",
+        "execute": "deploy the service",
+        "validate": "validate the schema",
+        "report": "report the totals",
+    }
+    reached = {
+        name: RecursiveReasoningEngine._infer_tool(engine, text)
+        for name, text in samples.items()
+    }
+
+    # unknown names are absent, not mapped to a default
+    catalog = default_tool_catalog()
+    unknown_lookup_none = catalog.get("delete_database") is None
+    duplicate_register_raises = False
+    try:
+        catalog.register(spec_by_name["fetch"])
+    except ValueError:
+        duplicate_register_raises = True
+    bad_name_rejected = False
+    try:
+        ToolSpec(name="bad name", description="x")
+    except ValueError:
+        bad_name_rejected = True
+
+    # payload size, same envelope cell H sized
+    payload = {"jsonrpc": "2.0", "id": 1, "result": {"tools": rows}}
+    text = json.dumps(payload, separators=(",", ":"))
+    est_tokens = round(len(text) / 4)
+    hand = context_tax_cell()
+
+    from isonome.cognition.attention import AttentionEquilibriumSystem
+    from isonome.equilibrium import EquilibriumEngine
+
+    attn = AttentionEquilibriumSystem(engine=EquilibriumEngine())
+    cap = attn._budget.token_capacity
+
+    pillar = PraxisPillar(name="probe")
+    pillar_rows = pillar.tools_list()
+
+    return {
+        "tool_count": len(rows),
+        "names": names,
+        "sorted_by_name": names == sorted(names),
+        "row_keys": keys,
+        "wired_to_pillar": [r["name"] for r in pillar_rows] == names,
+        "annotation_default_ctor_keys": sorted(ToolAnnotations().to_dict()),
+        "schema_type": schema.get("type"),
+        "schema_properties": sorted(props),
+        "schema_required": schema.get("required", []),
+        "schema_property_types": {k: v.get("type") for k, v in sorted(props.items())},
+        "schema_additional_properties": schema.get("additionalProperties"),
+        "schema_has_title": '"title"' in canonical,
+        "schema_chars": len(json.dumps(schema, separators=(",", ":"))),
+        "annotations_by_tool": annotations,
+        "read_only_names": sorted(n for n, a in annotations.items() if a["read_only"]),
+        "destructive_names": sorted(
+            n for n, a in annotations.items() if a["destructive"]
+        ),
+        "idempotent_names": sorted(
+            n for n, a in annotations.items() if a["idempotent"]
+        ),
+        "digest_length": len(next(iter(digests.values()))) if digests else 0,
+        "digests_stable": digests_stable,
+        "digests_distinct": digests_distinct,
+        "digest_changes_with_description": digest_changes_with_description,
+        "from_dict_round_trip_digest_equals": round_trip_ok,
+        "vocabulary_equals_infer_tool_literals": sorted(set(literals))
+        == list(DEFAULT_TOOL_NAMES),
+        "infer_tool_literals": sorted(set(literals)),
+        "every_name_reachable": all(reached[n] == n for n in samples),
+        "reached": reached,
+        "unknown_name_lookup_is_none": unknown_lookup_none,
+        "delete_database_listed": "delete_database" in names,
+        "execute_digest_is_destructive": annotations["execute"]["destructive"],
+        "duplicate_register_raises": duplicate_register_raises,
+        "invalid_name_rejected": bad_name_rejected,
+        "default_specs_build_ms": build_ms,
+        "payload_bytes": len(text.encode("utf-8")),
+        "payload_chars": len(text),
+        "estimated_tokens_chars_div_4": est_tokens,
+        "estimated_tokens_per_tool": round(est_tokens / max(1, len(rows)), 1),
+        "hand_sized_tokens_cell_h": hand["estimated_tokens_chars_div_4"],
+        "hand_sized_tokens_per_tool_cell_h": hand["estimated_tokens_per_tool"],
+        "schema_utilization_after_one_list": round(est_tokens / cap, 4),
+        "action_still_twelve_fields": len(Action.__dataclass_fields__) == 12,
+        "action_still_has_no_schema_field": not any(
+            f in ("schema", "input_schema", "inputSchema", "parameters")
+            for f in Action.__dataclass_fields__
+        ),
+    }
+
+
 CELLS = {
     "A": ("A_tool_surface", tool_surface_cell),
     "B": ("B_dispatch", dispatch_cell),
@@ -756,6 +1018,7 @@ CELLS = {
     "F": ("F_authority", authority_cell),
     "G": ("G_protocol_cost", protocol_cost_cell),
     "H": ("H_context_tax", context_tax_cell),
+    "I": ("I_tool_list", tool_declaration_cell),
 }
 
 

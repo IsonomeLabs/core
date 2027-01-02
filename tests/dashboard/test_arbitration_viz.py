@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -217,7 +218,10 @@ class TestSiteScan:
 
     def test_writers_name_their_sites(self, sites):
         w = sites["writers"]["consolidate_prune"]
-        assert w == ["cognition@pillar.py:929", "mneme@pillar.py:340"]
+        # Pin file and order; the line is the emitter's current source line.
+        assert [x.split("@")[0] for x in w] == ["cognition", "mneme"]
+        assert [x.split("@")[1].split(":")[0] for x in w] == ["pillar.py", "pillar.py"]
+        assert all(int(x.rsplit(":", 1)[1]) > 0 for x in w)
 
     def test_scan_mirrors_the_probe(self, sites, probe_module):
         probe_sites = probe_module._feedback_sites()
@@ -404,10 +408,12 @@ class TestStateBlock:
         assert len(rows) == 8
         cp = rows["consolidate_prune"]
         assert cp["owner"] == "mneme"
-        assert cp["writers"] == ["cognition@pillar.py:929", "mneme@pillar.py:340"]
+        assert [w.split("@")[0] for w in cp["writers"]] == ["cognition", "mneme"]
         assert cp["collisions"] == 1 and cp["dropped"] == 1
         assert cp["last_winner"] == "mneme"
-        assert rows["verify_execute"]["writers"] == ["praxis@pillar.py:409"]
+        writers = rows["verify_execute"]["writers"]
+        assert len(writers) == 1
+        assert re.fullmatch(r"praxis@pillar\.py:\d+", writers[0])
 
     def test_before_any_batch_every_flag_is_clear(self):
         live = LiveAgent(name="arb-unticked")
