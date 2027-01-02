@@ -12,13 +12,13 @@ watchdog interval and reads the two ``EmergencyStop`` classes.
            cursor, last waypoint never emitted        (CLOSED, iteration-075)
   DEP-074  SafetyEnforcer had no rate bound and skipped the clamp on dof mismatch
                                                        (CLOSED, iteration-076)
-  DEP-075  ReflexWatchdog has 0 callers, measures a period, emergency_stop() raises
-                                                       (still open)
+  DEP-075  ReflexWatchdog had 0 callers, measured an interval, and its
+           emergency_stop() raised               (CLOSED, iteration-077)
   DEP-076  two EmergencyStop classes — a reflex kill escapes Agent.run
                                                        (still open)
 
-The panel reports DEP-075/076 as flags, not failures; the contract statements
-cover the three fixes and re-open a flag on a regression.
+The panel reports DEP-076 as a flag, not a failure; the contract statements
+cover the four fixes and re-open a flag on a regression.
 """
 
 from __future__ import annotations
@@ -207,7 +207,9 @@ class TestStatic:
         assert readers == cell["config_readers"]
         assert "isonome/core/reflex_deadline.py" in readers
         assert "isonome/core/config.py" not in readers
-        assert block["static"]["watchdog_callers"] == cell["watchdog_callers"] == []
+        assert block["static"]["watchdog_callers"] == cell["watchdog_callers"] == [
+            "isonome/core/agent.py"
+        ]
 
     def test_run_loop_is_read_only(self, block):
         s = block["static"]
@@ -364,12 +366,31 @@ class TestRateBoundCell:
 
 
 class TestOpenFollowUps:
-    def test_watchdog_is_open(self, block):
+    def test_watchdog_is_armed(self, block):
         w = block["measured"]["watchdog"]
         assert w["check_immediately_after_record"] is True
         assert w["check_after_20ms_interval"] is False
-        assert w["emergency_stop_error"].startswith("ValidationError")
-        assert block["flags"]["dep075"] is True
+        assert w["latency_after_20ms_ms"] > BUDGET_MS
+        assert w["healthy"]["tripped"] is False
+        assert w["healthy"]["fires"] == 0
+        assert w["healthy"]["stop_command"] is None
+        assert w["fire_once"] == {"fires": 1, "misses": 1, "tripped": True}
+        assert w["second_check"] == {"healthy": False, "fires": 1, "misses": 2}
+        assert w["stop_command"] == [0.0, 0.0]
+        assert w["emergency_stop_returned"] == "MotorCommand"
+        assert w["emergency_stop_idempotent"] is True
+        assert block["flags"]["dep075"] is False
+
+    def test_the_tick_arms_the_watchdog(self, block):
+        tick = block["measured"]["watchdog"]["agent_tick"]
+        assert tick["budget_from_config_ms"] == BUDGET_MS
+        assert tick["dof_from_urdf"] == tick["stop_command_len"] == 7
+        assert tick["tripped"] is True
+        assert tick["fires"] == 1
+        assert tick["misses"] == 1
+        assert tick["latency_ms"] > BUDGET_MS
+        assert block["static"]["agent_has_watchdog_attr"] is True
+        assert block["static"]["tick_arms_watchdog"] is True
 
     def test_two_estop_classes(self, block):
         e = block["measured"]["estop"]
@@ -385,25 +406,25 @@ class TestContractAndFlags:
         assert block["flags"]["dep072"] is False
         assert block["flags"]["dep073"] is False
         assert block["flags"]["dep074"] is False
+        assert block["flags"]["dep075"] is False
         assert block["flags"]["report_is_read_only"] is True
 
-    def test_contract_is_nine_of_nine(self, block):
+    def test_contract_is_eleven_of_eleven(self, block):
         contract = block["contract"]
-        assert len(contract) == 9
+        assert len(contract) == 11
         assert all(contract.values()), contract
-        assert block["contract_held"] == block["contract_total"] == 9
+        assert block["contract_held"] == block["contract_total"] == 11
 
-    def test_open_items_are_the_two_follow_ups(self, block):
+    def test_open_items_are_the_one_follow_up(self, block):
         items = block["open_items"]
-        assert len(items) == 2
-        assert items[0].startswith("DEP-075")
-        assert items[1].startswith("DEP-076")
+        assert len(items) == 1
+        assert items[0].startswith("DEP-076")
 
     def test_missing_root_is_unavailable(self, tmp_path):
         res = analyze(tmp_path)
         assert res["available"] is False
         assert res["contract"] == {}
-        assert len(res["open_items"]) == 2
+        assert len(res["open_items"]) == 1
 
 
 # ── server wiring ─────────────────────────────────────────────────────
@@ -428,7 +449,7 @@ class TestServerWiring:
         second = _reflex_deadline_state()
         assert first is second
         assert first["available"] is True
-        assert first["contract_held"] == 9
+        assert first["contract_held"] == 11
 
     def test_state_for_without_a_deadline_monitor(self, block):
         payload = _reflex_deadline_state_for(object())
@@ -436,7 +457,7 @@ class TestServerWiring:
         assert payload["live"] == {"reflex": None}
         assert payload["flags"]["dep072"] is False
         assert payload["flags"]["dep074"] is False
-        assert payload["contract_total"] == 9
+        assert payload["contract_total"] == 11
 
     def test_state_for_reads_the_live_counters(self, block):
         payload = _reflex_deadline_state_for(_StubAgent())
@@ -492,8 +513,8 @@ def out(block, tmp_path_factory) -> dict:
 class TestPanelHtml:
     def test_badge_and_contract(self, out):
         assert out["badge"] == "HOLDING"
-        assert out["contract"] == "9/9"
-        assert out["ctbody"].count("PASS") == 9
+        assert out["contract"] == "11/11"
+        assert out["ctbody"].count("PASS") == 11
         assert "FAIL" not in out["ctbody"]
         assert out["warningDisplay"] == "none"
 
@@ -501,7 +522,7 @@ class TestPanelHtml:
         assert "10 ms = 0.01 s" in out["budget"]
         assert "(100 Hz)" in out["budget"]
         assert "isonome/core/reflex_deadline.py" in out["readers"]
-        assert "2" in out["readers"].split(" ")[0]
+        assert "3" in out["readers"].split(" ")[0]
         assert out["fields"] == "budget_s, overrun, period_s, tick, work_s"
         assert "unchanged" in out["run"]
         assert "0 deadline tokens" in out["run"]
@@ -544,11 +565,14 @@ class TestPanelHtml:
         assert "DofMismatchError" in out["dof"]
 
     def test_watchdog_row_reads_cell_d(self, out):
-        assert out["watchdog"].startswith("0 callers")
-        assert "check() after record true" in out["watchdog"]
-        assert "after a 20 ms interval false" in out["watchdog"]
-        assert "emergency_stop() \u2192 ValidationError" in out["watchdog"]
-        assert "is_emergency true" in out["watchdog"]
+        assert out["watchdog"].startswith("armed by tick")
+        assert "budget 10 ms" in out["watchdog"]
+        assert "tripped true" in out["watchdog"]
+        assert "fires 1" in out["watchdog"]
+        assert "stop 7\u00d7zero" in out["watchdog"]
+        assert "healthy fires 0" in out["watchdog"]
+        assert "emergency_stop() \u2192 MotorCommand" in out["watchdog"]
+        assert "1 callers" in out["watchdog"]
 
     def test_estop_row_reads_cell_e(self, out):
         assert "reflex isonome.core.layers.reflex" in out["estop"]
@@ -557,15 +581,15 @@ class TestPanelHtml:
         assert "reflex is a safety stop false" in out["estop"]
         assert "run() catches the safety class true" in out["estop"]
 
-    def test_flags_show_three_clear_and_two_open(self, out):
-        assert out["flags"].count("credit-flag-clear") == 3
-        assert out["flags"].count("credit-flag-active") == 3
+    def test_flags_show_four_clear_and_two_open(self, out):
+        assert out["flags"].count("credit-flag-clear") == 4
+        assert out["flags"].count("credit-flag-active") == 2
         assert "CLEAR \u00b7 DEP-072" in out["flags"]
         assert "CLEAR \u00b7 DEP-073" in out["flags"]
         assert "CLEAR \u00b7 DEP-074" in out["flags"]
-        assert "OPEN \u00b7 DEP-075" in out["flags"]
+        assert "CLEAR \u00b7 DEP-075" in out["flags"]
         assert "OPEN \u00b7 DEP-076" in out["flags"]
-        assert "2 OPEN FOLLOW-UPS" in out["flags"]
+        assert "1 OPEN FOLLOW-UPS" in out["flags"]
 
     def test_tick_table_has_six_rows(self, out):
         assert out["tbody"].count("<tr>") == 6
@@ -579,8 +603,9 @@ class TestPanelHtml:
         assert "DEP-073 fixed, iteration-075" in out["note"]
         assert "DEP-074 fixed, iteration-076" in out["note"]
         assert "DofMismatchError" in out["note"]
-        assert "Cells D/E are the two still-open items" in out["note"]
-        assert "DEP-075" in out["note"]
+        assert "DEP-075 fixed, iteration-077" in out["note"]
+        assert "Cell E is the one still-open item" in out["note"]
+        assert "DEP-076" in out["note"]
 
 
 @pytest.mark.skipif(not _node_available(), reason="node is not installed")

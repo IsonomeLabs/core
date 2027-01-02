@@ -23,11 +23,16 @@ by this panel as the observation a regression is read against:
            ``was_clamped True`` and ``clamp_reason "rate"``; the default (no
            ``max_velocity``) is bit-identical to the old stateless box; a dof
            mismatch raises ``DofMismatchError`` instead of returning unclamped.
+  DEP-075  ``ReflexWatchdog`` had 0 callers, measured an interval, and its
+           ``emergency_stop()`` raised ``ValidationError``.
+           FIXED (iteration-077): ``ReflexWatchdog`` lives in
+           ``isonome.core.safety`` and ``Agent.tick`` arms it around
+           ``reflex.process`` against the 10 ms budget; the measured quantity
+           is a latency, a healthy check is quiet, and the first miss fires
+           once and latches a zero ``MotorCommand`` (delivery is DEP-076).
 
 Still open, reported as flags not failures:
 
-  DEP-075  ``ReflexWatchdog`` has 0 callers, measures a period not a latency,
-           and its ``emergency_stop()`` raises ``ValidationError``
   DEP-076  two ``EmergencyStop`` classes — a reflex kill escapes ``Agent.run``
 
 The panel re-derives the probe's measurements rather than restating them:
@@ -66,7 +71,8 @@ DEADLINE_MODULE = "isonome/core/reflex_deadline.py"
 CURSOR_MODULE = "isonome/core/chunk_cursor.py"
 AGENT_MODULE = "isonome/core/agent.py"
 CONFIG_MODULE = "isonome/core/config.py"
-WATCHDOG_MODULE = "isonome/safety/reflex_watchdog.py"
+WATCHDOG_MODULE = "isonome/core/safety.py"
+WATCHDOG_SHIMS = ("isonome/safety/reflex_watchdog.py", "isonome/safety/__init__.py")
 CORE_EXPORTS = "isonome/core/__init__.py"
 
 EXPECTED_REPORT_FIELDS = ("budget_s", "overrun", "period_s", "tick", "work_s")
@@ -80,7 +86,6 @@ _RATE_LIMIT_TOKENS = re.compile(
 )
 
 OPEN_ITEMS = (
-    "DEP-075 ReflexWatchdog has 0 callers, measures an interval, emergency_stop() raises",
     "DEP-076 two EmergencyStop classes — a reflex kill escapes Agent.run",
 )
 
@@ -172,7 +177,7 @@ def _static(root: pathlib.Path) -> dict[str, Any]:
     watchdog_callers = [
         p
         for p in _source_hits(root, r"ReflexWatchdog|reflex_watchdog")
-        if p not in {WATCHDOG_MODULE, "isonome/safety/__init__.py"}
+        if p not in {WATCHDOG_MODULE, *WATCHDOG_SHIMS}
     ]
 
     budget_ms = _config_budget_ms()
@@ -199,6 +204,11 @@ def _static(root: pathlib.Path) -> dict[str, Any]:
         ),
         "agent_has_deadline_attr": "self.deadline = ReflexDeadlineMonitor" in agent_src,
         "agent_has_chunk_cursor_attr": "self.chunk_cursor = ChunkCursor" in agent_src,
+        "agent_has_watchdog_attr": "self.reflex_watchdog = ReflexWatchdog" in agent_src,
+        "tick_arms_watchdog": (
+            "self.reflex_watchdog.record_tick()" in tick_src
+            and "self.reflex_watchdog.check()" in tick_src
+        ),
         "async_act_uses_cursor": "self.chunk_cursor.next(" in act_src,
         "async_act_reads_first_command": "safe_commands[0]" in act_src,
     }
@@ -568,28 +578,82 @@ def _rate_limit() -> dict[str, Any]:
 
 
 def _watchdog() -> dict[str, Any]:
-    """Cell D — no caller, a period not a latency, emergency_stop() raises."""
+    """Cell D — armed by the tick, a latency, a one-shot zero stop (DEP-075)."""
     import time
 
-    from isonome.safety.reflex_watchdog import ReflexWatchdog
+    from isonome.core.safety import ReflexWatchdog
 
-    watchdog = ReflexWatchdog(max_latency_ms=BUDGET_MS)
-    watchdog.record_tick()
-    immediate = watchdog.check()
+    # a healthy check: armed and checked inside the budget -> quiet, no stop
+    healthy = ReflexWatchdog(max_latency_ms=BUDGET_MS, dof=DOF)
+    healthy.record_tick()
+    immediate = healthy.check()
+    healthy_state = {
+        "tripped": healthy.tripped,
+        "fires": healthy.fires,
+        "misses": healthy.misses,
+        "stop_command": healthy.stop_command,
+        "latency_ms": round(healthy.last_latency_ms or 0.0, 3),
+    }
+    # 20 ms of reflex work against the 10 ms budget
+    watchdog = ReflexWatchdog(max_latency_ms=BUDGET_MS, dof=DOF)
     watchdog.record_tick()
     time.sleep(0.020)
     after_20ms = watchdog.check()
-    error = ""
-    try:
-        watchdog.emergency_stop()
-    except Exception as exc:  # noqa: BLE001 - the failure is the measurement
-        error = f"{type(exc).__name__}: {str(exc).splitlines()[0]}"
+    latency = watchdog.last_latency_ms
+    fire_once = {
+        "fires": watchdog.fires,
+        "misses": watchdog.misses,
+        "tripped": watchdog.tripped,
+    }
+    second = watchdog.check()
+    after_second = {"healthy": second, "fires": watchdog.fires, "misses": watchdog.misses}
+    stop = watchdog.emergency_stop()
     return {
         "check_immediately_after_record": immediate,
         "check_after_20ms_interval": after_20ms,
-        "emergency_stop_error": error,
+        "latency_after_20ms_ms": round(latency or 0.0, 2),
+        "healthy": healthy_state,
+        "fire_once": fire_once,
+        "second_check": after_second,
+        "emergency_stop_returned": type(stop).__name__,
+        "emergency_stop_error": "",
+        "emergency_stop_idempotent": stop is watchdog.emergency_stop(),
+        "stop_command": stop.command.tolist(),
         "is_emergency_after_failed_estop": watchdog.is_emergency,
     }
+
+
+async def _watchdog_tick_async(root: pathlib.Path) -> dict[str, Any]:
+    """One agent tick with 20 ms of reflex work against the 10 ms budget."""
+    import time
+
+    from isonome.core.safety import AgentMode
+
+    agent = _make_agent(root)
+    await agent.boot()
+    try:
+        agent.mode = AgentMode.RUNTIME
+        original = agent.reflex.process
+
+        def slow_process(chunk: Any) -> Any:
+            time.sleep(0.020)
+            return original(chunk)
+
+        agent.reflex.process = slow_process  # type: ignore[method-assign]
+        await agent.tick()
+        w = agent.reflex_watchdog
+        stop = w.stop_command
+        return {
+            "budget_from_config_ms": w.max_latency_ms,
+            "dof_from_urdf": w.dof,
+            "latency_ms": round(w.last_latency_ms or 0.0, 2),
+            "tripped": w.tripped,
+            "fires": w.fires,
+            "misses": w.misses,
+            "stop_command_len": None if stop is None else len(stop.command.tolist()),
+        }
+    finally:
+        await agent.shutdown()
 
 
 def _estop() -> dict[str, Any]:
@@ -623,12 +687,41 @@ def _contract(static: dict[str, Any], measured: dict[str, Any]) -> dict[str, boo
     cursor = measured.get("cursor", {})
     rate = measured.get("rate_limit", {})
     bounded = rate.get("bounded") or {}
+    watchdog = measured.get("watchdog", {})
+    wd_tick = watchdog.get("agent_tick") or {}
     budget_s = static.get("budget_s")
     work = loop.get("work_ms") or []
     periods = loop.get("periods_ms") or []
     flags = loop.get("slow_overrun_flags") or []
     idle = loop.get("idle_report") or {}
     return {
+        "watchdog_is_armed_by_the_tick": bool(
+            static.get("watchdog_callers") == [AGENT_MODULE]
+            and static.get("agent_has_watchdog_attr")
+            and static.get("tick_arms_watchdog")
+            and wd_tick.get("budget_from_config_ms") == static.get("budget_ms")
+            and wd_tick.get("dof_from_urdf") == wd_tick.get("stop_command_len")
+            and wd_tick.get("tripped") is True
+            and wd_tick.get("fires") == 1
+            and wd_tick.get("misses") == 1
+            and (wd_tick.get("latency_ms") or 0.0) > static.get("budget_ms", 0.0)
+        ),
+        "watchdog_miss_fires_once_with_a_zero_stop": bool(
+            watchdog.get("check_immediately_after_record") is True
+            and watchdog.get("check_after_20ms_interval") is False
+            and (watchdog.get("latency_after_20ms_ms") or 0.0)
+            > static.get("budget_ms", 0.0)
+            and (watchdog.get("healthy") or {}).get("tripped") is False
+            and (watchdog.get("healthy") or {}).get("fires") == 0
+            and (watchdog.get("healthy") or {}).get("misses") == 0
+            and (watchdog.get("healthy") or {}).get("stop_command") is None
+            and watchdog.get("fire_once") == {"fires": 1, "misses": 1, "tripped": True}
+            and (watchdog.get("second_check") or {}).get("healthy") is False
+            and (watchdog.get("second_check") or {}).get("fires") == 1
+            and watchdog.get("stop_command") == [0.0] * DOF
+            and watchdog.get("emergency_stop_idempotent") is True
+            and watchdog.get("emergency_stop_returned") == "MotorCommand"
+        ),
         "budget_is_declared_and_read": bool(
             static.get("deadline_module_present")
             and DEADLINE_MODULE in (static.get("max_latency_readers") or [])
@@ -714,7 +807,6 @@ def pytest_approx(value: Any) -> float | None:
 def _flags(
     static: dict[str, Any], measured: dict[str, Any], contract: dict[str, bool]
 ) -> dict[str, bool]:
-    watchdog = measured.get("watchdog", {})
     estop = measured.get("estop", {})
     return {
         # defect present = the two fixed items regressed
@@ -727,14 +819,13 @@ def _flags(
             contract.get("cursor_executes_one_command_per_tick")
             and contract.get("cursor_reaches_last_waypoint")
         ),
-        # the two that are still open
         "dep074": not (
             contract.get("rate_bound_clamps_the_delta")
             and contract.get("dof_mismatch_is_refused")
         ),
-        "dep075": bool(
-            static.get("watchdog_callers") == []
-            and bool(watchdog.get("emergency_stop_error"))
+        "dep075": not (
+            contract.get("watchdog_is_armed_by_the_tick")
+            and contract.get("watchdog_miss_fires_once_with_a_zero_stop")
         ),
         "dep076": bool(
             not estop.get("same_class") and static.get("run_catches_safety_estop")
@@ -781,7 +872,10 @@ def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
             "loop": asyncio.run(_loop_async(root_path)),
             "cursor": asyncio.run(_cursor_async(root_path)),
             "rate_limit": _rate_limit(),
-            "watchdog": _watchdog(),
+            "watchdog": {
+                **_watchdog(),
+                "agent_tick": asyncio.run(_watchdog_tick_async(root_path)),
+            },
             "estop": _estop(),
         }
         measured["rate_limit"]["velocity_limit_tokens"] = [
@@ -807,7 +901,7 @@ def _analyze_measured(root_path: pathlib.Path) -> dict[str, Any]:
     held = sum(1 for v in contract.values() if v)
     open_items = [
         item
-        for dep, item in zip(("dep075", "dep076"), OPEN_ITEMS, strict=True)
+        for dep, item in zip(("dep076",), OPEN_ITEMS, strict=True)
         if flags.get(dep)
     ]
     return {

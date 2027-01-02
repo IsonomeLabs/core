@@ -2749,7 +2749,7 @@
       <span title="cursor remaining when the stream is spent, and whether the next tick re-plans">CURSOR REFILL: <strong id="rd-refill">--</strong></span>
       <span title="DEP-074: JointLimits.max_velocity * dt bounds the per-tick delta — legacy arm vs bounded arm">RATE: <strong id="rd-rate">--</strong></span>
       <span title="DEP-074: a command whose dof differs from the limits is refused, not returned unclamped">DOF: <strong id="rd-dof">--</strong></span>
-      <span title="DEP-075 (open): probe cell D — ReflexWatchdog callers, one interval check, and what emergency_stop() raises">WATCHDOG: <strong id="rd-watchdog">--</strong></span>
+      <span title="DEP-075 (fixed, iteration-077): probe cell D — Agent.tick arms the watchdog around reflex.process against the 10 ms budget; a miss fires once with a zero stop command">WATCHDOG: <strong id="rd-watchdog">--</strong></span>
       <span title="DEP-076 (open): probe cell E — the two EmergencyStop classes, and which one Agent.run catches">ESTOP: <strong id="rd-estop">--</strong></span>
       <span title="the live agent's own deadline counters — the dashboard demo uses IsonomeAgent, which has no reflex loop">LIVE: <strong id="rd-live">--</strong></span>
       <span title="contract statements held / total">CONTRACT: <strong id="rd-contract">--</strong></span>
@@ -7075,11 +7075,13 @@ function renderReflexDeadline(state) {
   const wd = m.watchdog || {};
   const est = m.estop || {};
   const wdCallers = s.watchdog_callers || [];
-  put("rd-watchdog", String(wdCallers.length) + " callers \u00b7 check() after record " +
-      String(wd.check_immediately_after_record) + " \u00b7 after a 20 ms interval " +
-      String(wd.check_after_20ms_interval) + " \u00b7 emergency_stop() \u2192 " +
-      (wd.emergency_stop_error || "no error") + " \u00b7 is_emergency " +
-      String(wd.is_emergency_after_failed_estop));
+  const wdTick = wd.agent_tick || {};
+  put("rd-watchdog", "armed by tick \u00b7 budget " + String(wdTick.budget_from_config_ms) +
+      " ms \u00b7 reflex " + String(wdTick.latency_ms) + " ms \u2192 tripped " +
+      String(wdTick.tripped) + " \u00b7 fires " + String(wdTick.fires) +
+      " \u00b7 stop " + String(wdTick.stop_command_len) + "\u00d7zero \u00b7 healthy fires " +
+      String((wd.healthy || {}).fires) + " \u00b7 emergency_stop() \u2192 " +
+      String(wd.emergency_stop_returned) + " \u00b7 " + String(wdCallers.length) + " callers");
   put("rd-estop", "reflex " + String(est.reflex_stop_module) + " vs safety " +
       String(est.safety_stop_module) + " \u00b7 same class " + String(est.same_class) +
       " \u00b7 reflex is a safety stop " + String(est.reflex_stop_is_safety_stop) +
@@ -7098,7 +7100,7 @@ function renderReflexDeadline(state) {
     chip(!!flags.dep072, "DEP-072", "LOOP IS WORK + SLEEP \u2014 OVERRUNS COUNTED") +
     chip(!!flags.dep073, "DEP-073", "CHUNK CURSOR \u2014 ONE COMMAND PER TICK") +
     chip(!!flags.dep074, "DEP-074", "RATE BOUND \u2014 max_velocity PER TICK, DOF REFUSED") +
-    chip(!!flags.dep075, "DEP-075", "WATCHDOG UNWIRED \u2014 0 CALLERS") +
+    chip(!!flags.dep075, "DEP-075", "WATCHDOG UNARMED \u2014 NO CALLER") +
     chip(!!flags.dep076, "DEP-076", "TWO ESTOP CLASSES \u2014 KILL ESCAPES run()") +
     '<span class="credit-flag ' + (openItems.length ? "credit-flag-active" : "credit-flag-clear") + '">' +
     String(openItems.length) + " OPEN FOLLOW-UPS" + (openItems.length ? ": " +
@@ -7134,6 +7136,8 @@ function renderReflexDeadline(state) {
     period_is_work_plus_sleep: "PERIOD \u00b7 every period exceeds the 10 ms sleep, effective Hz < 100, slip > 0",
     cursor_executes_one_command_per_tick: "CURSOR \u00b7 500 ticks, 500 acts, 500 commands, 1 per tick, 1 interpolation for the chunk, _async_act reads cursor.next()",
     cursor_reaches_last_waypoint: "WAYPOINTS \u00b7 5/5 hit, last == waypoint 4.0, cursor remaining 0, next tick re-plans",
+    watchdog_is_armed_by_the_tick: "WATCHDOG \u00b7 Agent.tick arms it around reflex.process with the 10 ms config budget and the 7-joint URDF dof; a 20 ms reflex work trips it once",
+    watchdog_miss_fires_once_with_a_zero_stop: "WATCHDOG STOP \u00b7 a healthy check is quiet; the first miss fires once (fires 1, misses 1), a second check does not re-fire, and emergency_stop() latches a zero MotorCommand",
     rate_bound_clamps_the_delta: "RATE \u00b7 JointLimits.max_velocity * dt bounds the per-tick delta; legacy arm unchanged (delta 2.0, was_clamped false); bounded step clamps with reason rate and keeps the previous command",
     dof_mismatch_is_refused: "DOF \u00b7 a 4-dof command against 2-wide limits raises DofMismatchError instead of returning 5.0 unclamped; per-joint bound; rate+position both bind; a bound without dt is refused"
   };
@@ -7150,7 +7154,7 @@ function renderReflexDeadline(state) {
       const ok = !!contract[k];
       return "<tr>" +
         "<td>" + escapeHtml(labels[k] || k) + "</td>" +
-        '<td class="credit-dim">static + measured cells A–C</td>' +
+        '<td class="credit-dim">static + measured cells A–E</td>' +
         '<td class="' + (ok ? "credit-ok" : "credit-bad") + '">' + (ok ? "PASS" : "FAIL") + "</td>" +
         "</tr>";
     }).join("");
@@ -7181,9 +7185,12 @@ function renderReflexDeadline(state) {
     "Cell C: JointLimits.max_velocity bounds the per-tick delta to max_velocity \u00b7 dt (1 unit/s at 100 Hz \u2192 0.01, " +
     "was_clamped true, reason rate) and a dof mismatch is refused with DofMismatchError rather than returned unclamped \u2014 " +
     "the default (no max_velocity) is still the stateless position box (DEP-074 fixed, iteration-076). " +
-    "Cells D/E are the two still-open items, rendered as rows from the probe's own readings: WATCHDOG " +
-    "0 callers, check() true right after record and false after a 20 ms interval (it measures an interval, " +
-    "not a latency), emergency_stop() raises; ESTOP two EmergencyStop classes, run() catches only the safety one. " +
+    "Cell D: ReflexWatchdog now lives in isonome.core.safety and Agent.tick arms it around reflex.process " +
+    "with the 10 ms config budget \u2014 the measured quantity is a latency (one tick's reflex work), a healthy " +
+    "check is quiet, and the first miss fires once and latches a zero MotorCommand of the URDF dof " +
+    "(DEP-075 fixed, iteration-077; delivering the stop is the e-stop path). " +
+    "Cell E is the one still-open item, rendered from the probe's own readings: ESTOP two EmergencyStop " +
+    "classes, run() catches only the safety one. " +
     "Open follow-ups, reported not failed: " + (openItems.length ? openItems.join(" \u00b7 ") : "none") + ".";
 }
 
